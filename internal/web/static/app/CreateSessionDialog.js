@@ -16,6 +16,7 @@ import { displayLabelForTool, resolveCreateSessionPickerTools } from './pickerTo
 import {
   CUSTOM_MODEL, effortOptionsForTool, modelOptionsForTool, seedModelSelection,
 } from './modelCatalog.js'
+import { menuModelSignal } from './dataModel.js'
 
 const KIMI_PERMISSION_MODES = [
   { value: 'always-ask', label: 'Always Ask' },
@@ -35,6 +36,8 @@ export function CreateSessionDialog() {
   const [kimiPermissionMode, setKimiPermissionMode] = useState('')
   const [path, setPath] = useState('')
   const [directoryCreation, setDirectoryCreation] = useState(null)
+  // Empty delegates root placement to the server's built-in sessions group.
+  const [groupPath, setGroupPath] = useState('')
   const [error, setError] = useState(null)
   const [submitting, setSubmitting] = useState(false)
   const [seededFor, setSeededFor] = useState(null)
@@ -56,6 +59,7 @@ export function CreateSessionDialog() {
     setTool(seedTool)
     setPath(ctx.defaultPath || '')
     setDirectoryCreation(null)
+    setGroupPath(ctx.groupPath || '')
     // A known id selects its option; an unknown one (newer than this build's
     // list) is carried as a custom id instead of silently dropped (#2388).
     const seeded = seedModelSelection(seedTool, ctx.modelId, modelCatalogSignal.value)
@@ -83,7 +87,7 @@ export function CreateSessionDialog() {
         payload.createDir = true
         payload.createDirPaths = directoryCreation.missing
       }
-      if (ctx.groupPath) payload.groupPath = ctx.groupPath
+      if (groupPath) payload.groupPath = groupPath
       const modelId = selectedModelId()
       if (modelId) payload.modelId = modelId
       if (effectiveEffort) payload.reasoningEffort = effectiveEffort
@@ -117,6 +121,7 @@ export function CreateSessionDialog() {
   // The options change with the model (select or custom id) and with the
   // settings hydration; an effort they no longer offer is never submitted.
   const effectiveEffort = reasoningEfforts.some(e => e.value === reasoningEffort) ? reasoningEffort : ''
+  const groups = menuModelSignal.value.groups || []
   const needsCustomModel = modelId === CUSTOM_MODEL
   const submitDisabled = submitting || !title || !path || (needsCustomModel && !customModel.trim())
 
@@ -145,6 +150,15 @@ export function CreateSessionDialog() {
             <label for="create-session-path">WORKING DIR</label>
             <${PathInput} value=${path} onInput=${e => { setPath(e.target.value); setDirectoryCreation(null) }}/>
             <${DirectoryCreationOption} key=${ctx.groupPath} path=${path} refresh=${error} onChange=${setDirectoryCreation}/>
+          </div>
+          <div class="field">
+            <label>GROUP</label>
+            <select value=${groupPath} onInput=${e => setGroupPath(e.target.value)}>
+          <option value="">DEFAULT GROUP</option>
+              ${groups.filter(g => g.path && g.path !== 'default').map(g => html`
+                <option key=${g.path} value=${g.path}>${g.label || g.path}</option>
+              `)}
+            </select>
           </div>
           <div class="field">
             <label>TOOL</label>

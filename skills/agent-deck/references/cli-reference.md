@@ -74,7 +74,7 @@ agent-deck add -t "Quick" -c claude --attach .   # create → start → drop int
 ```
 
 Notes:
-- Parent auto-link is enabled by default when `AGENT_DECK_SESSION_ID` is present and neither `--parent` nor `--no-parent` is passed. When the calling session is itself a sub-session, the new session starts top-level by default; set `[launch] nest_under_parent = true` to link it under the caller's parent instead (applies to `add` and `launch`, see config-reference.md). Either way, when the calling sub-session is a Claude session, or a `codex` session that is woken for its records (a conductor, or `[inbox] wake_parents = true`, whose wake line tells it to run `agent-deck inbox drain --json <id>`), the new session reports to it (`reports_to`, shown by `session show --json`, `list --json` and the `launch --json`/`add --json` result): its completions, questions, errors and turns go to the caller's inbox and wake it under the same rules as a parent, the caller lists it in `session children`, and, from a Claude caller, the kickoff carries the caller's `[agent-deck from:<id>]` envelope (a Codex caller's kickoff is not tagged, so it is woken through `wake_parents` or its conductor role only). The caller's own parent gets no copy, unless the caller is later removed, when a nested session's records fall back to its tree parent. A shell, another harness, or a Codex sub-session nothing wakes records no `reports_to`. `--no-parent` asks for an explicit peer, and a peer reports to nobody: it records no `reports_to`, so a coordinator that wants its workers' results must not pass it; `--no-transition-notify` keeps the link but sends no records. `session set-parent` and `session unset-parent` drop `reports_to`.
+- Parent auto-link is enabled by default when `AGENT_DECK_SESSION_ID` is present and neither `--parent` nor `--no-parent` is passed. When the calling session is itself a sub-session, the new session starts top-level by default; set `[launch] nest_under_parent = true` to link it under the caller's parent instead (see config-reference.md). `launch` never auto-links: it takes only an explicit `--parent`. Either way, when the calling sub-session is a Claude session, or a `codex` session that is woken for its records (a conductor, or `[inbox] wake_parents = true`, whose wake line tells it to run `agent-deck inbox drain --json <id>`), the new session reports to it (`reports_to`, shown by `session show --json`, `list --json` and the `add --json` result): its completions, questions, errors and turns go to the caller's inbox and wake it under the same rules as a parent, the caller lists it in `session children`, and, from a Claude caller, the kickoff carries the caller's `[agent-deck from:<id>]` envelope (a Codex caller's kickoff is not tagged, so it is woken through `wake_parents` or its conductor role only). The caller's own parent gets no copy, unless the caller is later removed, when a nested session's records fall back to its tree parent. A shell, another harness, or a Codex sub-session nothing wakes records no `reports_to`. `--no-parent` asks for an explicit peer, and a peer reports to nobody: it records no `reports_to`, so a coordinator that wants its workers' results must not pass it; `--no-transition-notify` keeps the link but sends no records. `session set-parent` and `session unset-parent` drop `reports_to`.
 - `--attach` does create → start → attach in one step. Without an interactive terminal (or with `--json`) it exits non-zero with a clear error, leaving the session created and started so you can attach later.
 - `--parent` and `--no-parent` are mutually exclusive.
 - Explicit `-g/--group` overrides inherited parent group.
@@ -976,6 +976,7 @@ agent-deck fleet recover                       # plan only (dry run)
 agent-deck fleet recover --yes                 # actually recover
 agent-deck fleet recover --yes --spacing 8s --limit 10
 agent-deck fleet recover --yes --group agent-deck --json
+agent-deck fleet recover --yes --session-id <full-id> --session-id <full-id>
 ```
 
 Restarts the down sessions **one at a time**, waiting `--spacing` (default 5s,
@@ -985,6 +986,10 @@ forks a shared rotating OAuth refresh token and 401s the whole fleet.
 
 **Dry run by default.** Without `--yes` the command prints the plan (order,
 waits, estimated runtime) and exits without restarting anything.
+
+Use repeatable `--session-id <full-id>` selectors for protected recovery
+identities. A group is only sidebar organization, so group membership never
+enrolls a session in recovery.
 
 Each boot is verified before the next begins: the pane must be back AND the
 session must reach a state only a booted agent produces. A restart that returns
@@ -1018,6 +1023,7 @@ Options:
 --max-dead-boots <n>     Halt after N consecutive boots whose pane died immediately (default 3, 0 disables)
 --auth-halt-after <n>    Halt after N auth-failed boots (default 2, 0 disables)
 --group <path>           Only consider sessions in this group and its descendants
+--session-id <full-id>   Only consider this exact session; repeat for each intended identity
 --include-idle           Also treat status=idle sessions as down
 --confirm-probes <n>     Probes that must agree a session is gone (default 2)
 --confirm-delay <dur>    Delay between confirming probes (default 750ms)
