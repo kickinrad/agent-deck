@@ -853,6 +853,19 @@ func ResolveSession(identifier string, instances []*session.Instance) (*session.
 			return inst, "", ""
 		}
 	}
+	// A conductor is addressed by its bare name: `argus` finds
+	// `conductor-argus` when no session has that exact id or title.
+	if (index < 0 || !exact(index)) && (tiedOn != sessionRefTiedTitle || !exact(tied[0])) {
+		var conductors []*session.Instance
+		for _, inst := range instances {
+			if inst.Title == session.ConductorSessionTitle(identifier) {
+				conductors = append(conductors, inst)
+			}
+		}
+		if len(conductors) == 1 {
+			return conductors[0], "", ""
+		}
+	}
 	if index >= 0 {
 		return instances[index], "", ""
 	}
