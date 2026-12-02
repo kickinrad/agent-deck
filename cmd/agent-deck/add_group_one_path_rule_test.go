@@ -87,8 +87,9 @@ func TestAdd_GroupNameWithSpaceMakesOneGroup(t *testing.T) {
 	}
 }
 
-// With no -g the group comes from the project's parent directory. A directory
-// name with a space made the same two groups; it follows the same path rule.
+// With no -g the fork puts a root in the default group, never in one named
+// after the project directory, so a directory name with a space makes no
+// second group.
 func TestAdd_GroupFromDirectoryWithSpaceMakesOneGroup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess CLI test skipped in short mode")
@@ -104,8 +105,8 @@ func TestAdd_GroupFromDirectoryWithSpaceMakesOneGroup(t *testing.T) {
 		}
 	}
 	rows := groupRows(t, home)
-	if name, ok := rows["My-Proj"]; !ok || name != "My Proj" || len(rows) != 1 {
-		t.Errorf("groups = %v, want only My-Proj named \"My Proj\"", rows)
+	if name, ok := rows[session.DefaultGroupPath]; !ok || name != session.DefaultGroupName || len(rows) != 1 {
+		t.Errorf("groups = %v, want only the default group %q", rows, session.DefaultGroupPath)
 	}
 }
 
@@ -157,10 +158,9 @@ func TestSessionMove_NewGroupFollowsTheAddPathRule(t *testing.T) {
 	}
 }
 
-// `launch` with a parent and no -g took the group from the project directory
-// as found, so "My Proj" was stored next to the "My-Proj" that add and
-// launch --no-parent make: two groups with one name again. With a parent the
-// directory name follows the same path rule.
+// `launch` with a parent and no -g puts the child in its parent's group, and
+// a root goes to the default group, so a project directory with a space in
+// its name makes no group at all.
 func TestLaunch_WithParentGroupFromDirectoryWithSpaceMakesOneGroup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess CLI test skipped in short mode")
@@ -204,14 +204,8 @@ func TestLaunch_WithParentGroupFromDirectoryWithSpaceMakesOneGroup(t *testing.T)
 				t.Fatalf("launch --parent failed (%d)\n%s\n%s", code, stdout, stderr)
 			}
 			rows := groupRows(t, home)
-			if name, ok := rows["My-Proj"]; !ok || name != "My Proj" {
-				t.Errorf("groups = %v, want My-Proj named \"My Proj\"", rows)
-			}
-			if _, raw := rows["My Proj"]; raw {
-				t.Errorf("groups = %v: launch with a parent made a second group at the raw directory name", rows)
-			}
-			if len(rows) != 2 {
-				t.Errorf("groups = %v, want only plain and My-Proj", rows)
+			if name, ok := rows[session.DefaultGroupPath]; !ok || name != session.DefaultGroupName || len(rows) != 1 {
+				t.Errorf("groups = %v, want only the default group %q", rows, session.DefaultGroupPath)
 			}
 		})
 	}

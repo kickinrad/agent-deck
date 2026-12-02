@@ -47,7 +47,7 @@ func TestWebMutatorDeleteGroup_MissingGroupIsNotFound(t *testing.T) {
 }
 
 // The web delete follows the CLI rule: sessions of a deleted subgroup move to
-// the parent group, not to My Sessions.
+// the parent group, not to the default group.
 func TestWebMutatorDeleteGroup_MovesSessionsToTheParentGroup(t *testing.T) {
 	inst := session.NewInstanceWithGroup("s3", "/tmp/p1", "work/sub")
 	home := homeWithGroupedSessions(t, inst)
@@ -96,7 +96,7 @@ func TestHomeDeleteGroup_DialogNamesTheDestinationAndSessionsMoveThere(t *testin
 	if inSub.GroupPath != "work" {
 		t.Errorf("session is in %q after deleting work/sub in the TUI, want the parent group work", inSub.GroupPath)
 	}
-	deleteGroup("solo", "MOVED to the 'My Sessions' group")
+	deleteGroup("solo", "MOVED to the '"+session.DefaultGroupName+"' group")
 	if inRoot.GroupPath != session.DefaultGroupPath {
 		t.Errorf("session is in %q after deleting root group solo, want %q", inRoot.GroupPath, session.DefaultGroupPath)
 	}
