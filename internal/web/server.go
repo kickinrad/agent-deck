@@ -41,7 +41,10 @@ type Config struct {
 	ConfirmLinkOpen *bool
 	// FileLinkRoots are the absolute `[web] file_link_roots` directories
 	// GET /api/files may read (issue #2676). Empty turns the route off.
-	FileLinkRoots       []string
+	FileLinkRoots []string
+	// PhoneView is the effective [web] phone_view (or --phone-view): the
+	// browser switches to the phone layout on a phone-sized screen.
+	PhoneView           bool
 	MenuData            MenuDataLoader
 	PushVAPIDPublicKey  string
 	PushVAPIDPrivateKey string
@@ -58,6 +61,9 @@ func (c Config) confirmLinkOpen() bool {
 
 // Server wraps an HTTP server for Agent Deck web mode.
 type Server struct {
+	stateServerFields
+	remoteForwardFields
+
 	cfg         Config
 	httpServer  *http.Server
 	menuData    MenuDataLoader
@@ -70,12 +76,25 @@ type Server struct {
 	menuSubscribersMu sync.Mutex
 	menuSubscribers   map[chan struct{}]struct{}
 
-	costStore       *costs.Store
-	mutator         SessionMutator
-	skills          SkillsService
-	mcpMgr          MCPManager
-	remoteFleet     RemoteFleetLoader
-	mutationLimiter *rate.Limiter
+	// timelineStreams counts open /timeline/stream handlers, capped at
+	// timelineStreamMax; each handler decrements it when it returns.
+	timelineStreams atomic.Int64
+	timelineSlotsMu sync.Mutex
+	timelineSlots   []*timelineSlot
+
+	costStore   *costs.Store
+	mutator     SessionMutator
+	skills      SkillsService
+	mcpMgr      MCPManager
+	remoteFleet RemoteFleetLoader
+	// remoteTimelineRunner opens a remote's runner for the remote timeline
+	// route; nil means the configured SSH runner. Tests inject a fake.
+	remoteTimelineRunner func(name string) (remoteTimelineRunner, error)
+	// remoteTimelineSlots caps in-flight remote timeline reads per remote.
+	remoteTimelineMu    sync.Mutex
+	remoteTimelineSlots map[string]chan struct{}
+	mutationLimiter     *rate.Limiter
+	systemStats         *systemStatsCache
 
 	// hookStatusLoader returns the latest hook payload for every instance
 	// whose hook file is present on disk. Defaults to defaultLoadHookStatuses
@@ -122,6 +141,7 @@ func NewServer(cfg Config) *Server {
 		mutationLimiter:  mutationLimiter,
 		hookStatusLoader: defaultLoadHookStatuses,
 		annotationReader: &stateDBAnnotationReader{},
+		systemStats:      &systemStatsCache{},
 	}
 	s.annotationLoader = s.annotationReader.load
 	if s.remoteFleet == nil {
@@ -168,6 +188,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/session/", s.handleSessionByID)
 	mux.HandleFunc("/api/sessions", s.handleSessionsCollection)
 	mux.HandleFunc("/api/remotes", s.handleRemotes)
+	mux.HandleFunc("/api/remotes/", s.handleRemoteSessionRoute)
 	// /api/sessions/undelete is a collection-level action (Chrome-style
 	// ctrl+z undo). Register before the subtree pattern so Go 1.22+
 	// ServeMux precedence routes it cleanly instead of treating
@@ -185,6 +206,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/push/unsubscribe", s.handlePushUnsubscribe)
 	mux.HandleFunc("/api/push/presence", s.handlePushPresence)
 	mux.HandleFunc("/events/menu", s.handleMenuEvents)
+	mux.HandleFunc("/events/state", s.handleStateEvents)
 	mux.HandleFunc("/ws/session/", s.handleSessionWS)
 
 	// Feature routes (command center, costs, system, skills, MCPs) register
@@ -251,7 +273,11 @@ func (s *Server) Start() error {
 	if s.push != nil {
 		s.push.Start(s.baseCtx)
 	}
+	s.startVoiceProducer()
+	s.startRemoteStatusForward(s.remoteFwdNames, s.remoteFwdRunner)
 	err := s.listenAndServe()
+	s.stopRemoteStatusForward()
+	s.stopVoiceProducer()
 	if s.hookWatcher != nil {
 		s.hookWatcher.Stop()
 		s.hookWatcher = nil
@@ -318,6 +344,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if f, ok := s.mutator.(pendingDeleteFinalizer); ok {
 		defer finalizePendingDeletesBounded(f, pendingDeleteFinalizeTimeout)
 	}
+	// The voice producer says "off" (reason stopped) before the server
+	// goes: a follower must never keep "listening" from a stopped producer.
+	s.stopVoiceProducer()
 	if s.cancelBase != nil {
 		// Signal long-lived handlers (SSE/WS) to stop promptly.
 		s.cancelBase()
@@ -358,7 +387,8 @@ func isStreamPath(path string) bool {
 			return true
 		}
 	}
-	return false
+	// GET /api/sessions/{id}/timeline/stream, one session's follow frames.
+	return strings.HasPrefix(path, "/api/sessions/") && strings.HasSuffix(path, "/timeline/stream")
 }
 
 // trackInFlight counts requests from handler entry to exit so Idle can

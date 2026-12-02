@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 func setFakeOpenCodePath(t *testing.T, script string, includeSystemPath bool) {
@@ -361,36 +363,13 @@ func TestQueryOpenCodeSession_V2FollowsCursorPastChildOnlyPage(t *testing.T) {
 	}
 }
 
-func TestQueryOpenCodeSession_V2KeepsBoundSessionFoundOnLaterPage(t *testing.T) {
-	pinOpenCodeMajorVersion(t, 2, true)
-	projectPath := t.TempDir()
-	page1 := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_NEWER","parentID":null,"location":{"directory":%q},"time":{"created":5000,"updated":6000}}`+
-		`],"cursor":{"previous":null,"next":"c1"}}`, projectPath)
-	page2 := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_BOUND","parentID":null,"location":{"directory":%q},"time":{"created":1000,"updated":2000}}`+
-		`],"cursor":{"previous":"p1","next":null}}`, projectPath)
-	dir := setFakeOpenCodeServicePages(t, page1, page2)
-
-	inst := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeSessionID: "ses_BOUND"}
-	if got := inst.queryOpenCodeSession(); got != "ses_BOUND" {
-		t.Fatalf("session ID = %q, want ses_BOUND", got)
-	}
-	if got := fakeOpenCodeCallCount(t, dir); got != 2 {
-		t.Fatalf("opencode call count = %d, want 2 (page past the newer sibling)", got)
-	}
-}
-
 func TestQueryOpenCodeSession_V2BoundInstanceSkipsUnboundCachedPage(t *testing.T) {
 	pinOpenCodeMajorVersion(t, 2, true)
 	projectPath := t.TempDir()
 	page1 := fmt.Sprintf(`{"data":[`+
 		`{"id":"ses_NEWER","parentID":null,"location":{"directory":%q},"time":{"created":5000,"updated":6000}}`+
 		`],"cursor":{"previous":null,"next":"c1"}}`, projectPath)
-	page2 := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_BOUND","parentID":null,"location":{"directory":%q},"time":{"created":1000,"updated":2000}}`+
-		`],"cursor":{"previous":"p1","next":null}}`, projectPath)
-	setFakeOpenCodeServicePages(t, page1, page2)
+	setFakeOpenCodeSessionGet(t, page1, movedSessionPayload("ses_BOUND", projectPath))
 
 	unbound := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeStartedAt: fixtureSpawnedAt}
 	if got := unbound.queryOpenCodeSession(); got != "ses_NEWER" {
@@ -399,26 +378,6 @@ func TestQueryOpenCodeSession_V2BoundInstanceSkipsUnboundCachedPage(t *testing.T
 	bound := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeSessionID: "ses_BOUND"}
 	if got := bound.queryOpenCodeSession(); got != "ses_BOUND" {
 		t.Fatalf("bound session ID = %q, want ses_BOUND (unbound page-1 result reused)", got)
-	}
-}
-
-func TestQueryOpenCodeSession_V2DropsResultWhenPageCapHitsBeforeBoundSession(t *testing.T) {
-	pinOpenCodeMajorVersion(t, 2, true)
-	projectPath := t.TempDir()
-	page1 := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_SIB1","parentID":null,"location":{"directory":%q},"time":{"created":5000,"updated":6000}}`+
-		`],"cursor":{"previous":null,"next":"c1"}}`, projectPath)
-	page2 := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_SIB2","parentID":null,"location":{"directory":%q},"time":{"created":3000,"updated":4000}}`+
-		`],"cursor":{"previous":"p1","next":"c1"}}`, projectPath)
-	dir := setFakeOpenCodeServicePages(t, page1, page2)
-
-	inst := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeSessionID: "ses_BOUND"}
-	if got := inst.queryOpenCodeSession(); got != "" {
-		t.Fatalf("session ID = %q, want empty (bound session may sit past the page cap)", got)
-	}
-	if got := fakeOpenCodeCallCount(t, dir); got != openCodeServiceSessionMaxPages {
-		t.Fatalf("opencode call count = %d, want %d", got, openCodeServiceSessionMaxPages)
 	}
 }
 
@@ -441,6 +400,86 @@ func TestQueryOpenCodeSession_V2RunsConfiguredBinary(t *testing.T) {
 	inst := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeStartedAt: fixtureSpawnedAt}
 	if got := inst.queryOpenCodeSession(); got != "ses_CONFIGURED" {
 		t.Fatalf("session ID = %q, want ses_CONFIGURED (discovery must run the configured binary)", got)
+	}
+}
+
+func TestUpdateOpenCodeSession_V2UsesOwnLaunchID(t *testing.T) {
+	skipIfNoTmuxBinary(t)
+	pinOpenCodeMajorVersion(t, 2, true)
+	project := t.TempDir()
+	now := time.Now().UnixMilli()
+	reply := fmt.Sprintf(`{"data":[{"id":"ses_sibling","location":{"directory":%q},"time":{"created":%d,"updated":%d}}]}`, project, now, now)
+	setFakeOpenCodePath(t, "#!/bin/sh\nprintf '%s\\n' '"+reply+"'", true)
+	configureFakeOpenCode(t)
+
+	inst := NewInstanceWithTool("open-code-launch-id", project, "opencode")
+	inst.OpenCodeStartedAt = now - 1000
+	inst.tmuxSession = tmux.NewSession(inst.Title, inst.ProjectPath)
+	if err := inst.tmuxSession.Start("sleep 300"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.tmuxSession.Kill() })
+	if err := inst.tmuxSession.SetEnvironment("OPENCODE_SESSION_ID", "ses_launch"); err != nil {
+		t.Fatal(err)
+	}
+
+	inst.UpdateOpenCodeSession()
+	if inst.OpenCodeSessionID != "ses_launch" || !inst.CanFork() {
+		t.Fatalf("session = %q, canFork = %t; want the launch's own ID and immediate forking", inst.OpenCodeSessionID, inst.CanFork())
+	}
+	for _, target := range []string{"ssh", "sandbox"} {
+		t.Run(target, func(t *testing.T) {
+			targetInst := NewInstanceWithTool("target", project, "opencode2")
+			targetInst.tmuxSession = inst.tmuxSession
+			if target == "ssh" {
+				targetInst.SSHHost = "devbox"
+			} else {
+				targetInst.Sandbox = &SandboxConfig{Enabled: true}
+			}
+			targetInst.SyncOpenCodeLaunchID()
+			if targetInst.OpenCodeSessionID != "" {
+				t.Fatalf("%s launch adopted local tmux ID %q", target, targetInst.OpenCodeSessionID)
+			}
+		})
+	}
+}
+
+// TestQueryOpenCodeSession_V2LaunchIDIgnoresNegativeEnvCache: the launch shell
+// records OPENCODE_SESSION_ID with an external `tmux set-environment`, which
+// cannot clear this handle's environment cache. A discovery pass that read the
+// variable before that write caches a miss; the next pass must still see the
+// launch ID instead of adopting a same-directory sibling.
+func TestQueryOpenCodeSession_V2LaunchIDIgnoresNegativeEnvCache(t *testing.T) {
+	skipIfNoTmuxBinary(t)
+	pinOpenCodeMajorVersion(t, 2, true)
+	project := t.TempDir()
+	now := time.Now().UnixMilli()
+	reply := fmt.Sprintf(`{"data":[{"id":"ses_sibling","location":{"directory":%q},"time":{"created":%d,"updated":%d}}]}`, project, now, now)
+	setFakeOpenCodePath(t, "#!/bin/sh\nprintf '%s\\n' '"+reply+"'", true)
+	configureFakeOpenCode(t)
+
+	inst := NewInstanceWithTool("open-code-cached-miss", project, "opencode")
+	inst.OpenCodeStartedAt = now - 1000
+	inst.tmuxSession = tmux.NewSession(inst.Title, inst.ProjectPath)
+	if err := inst.tmuxSession.Start("sleep 300"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.tmuxSession.Kill() })
+
+	// Cache the miss through the instance's handle, as a pass before the
+	// launch shell writes the ID would.
+	if _, err := inst.tmuxSession.GetEnvironment("OPENCODE_SESSION_ID"); err == nil {
+		t.Fatal("precondition: OPENCODE_SESSION_ID should be absent")
+	}
+	// The launch shell uses its own handle, so this write leaves the cached
+	// miss above intact.
+	launcher := &tmux.Session{Name: inst.tmuxSession.TmuxName(), SocketName: inst.tmuxSession.SocketName}
+	if err := launcher.SetEnvironment("OPENCODE_SESSION_ID", "ses_launch"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := inst.queryOpenCodeSession(); got != "ses_launch" {
+		t.Fatalf("session ID = %q, want the launch-recorded ses_launch over the cached miss", got)
 	}
 }
 
@@ -548,19 +587,5 @@ func TestFindBestOpenCodeSession_V2BoundKeepsSessionOverNewerSibling(t *testing.
 	}
 	if got := findBestOpenCodeSession(sessions, "/project", "ses_ours", 100000, now, true); got != "ses_ours" {
 		t.Fatalf("bound 2.x instance adopted a sibling: got %q, want ses_ours", got)
-	}
-}
-
-func TestQueryOpenCodeSession_V2BoundMissingSessionDoesNotAdoptSibling(t *testing.T) {
-	pinOpenCodeMajorVersion(t, 2, true)
-	projectPath := t.TempDir()
-	page := fmt.Sprintf(`{"data":[`+
-		`{"id":"ses_SIBLING","parentID":null,"location":{"directory":%q},"time":{"created":5000,"updated":6000}}`+
-		`],"cursor":{"previous":null,"next":null}}`, projectPath)
-	setFakeOpenCodeServicePages(t, page, page)
-
-	inst := &Instance{Tool: "opencode", ProjectPath: projectPath, OpenCodeSessionID: "ses_GONE"}
-	if got := inst.queryOpenCodeSession(); got != "" {
-		t.Fatalf("bound 2.x instance whose session is gone adopted a sibling: %q", got)
 	}
 }

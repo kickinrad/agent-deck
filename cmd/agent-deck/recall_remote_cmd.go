@@ -15,6 +15,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/recall/cards"
 	"github.com/asheshgoplani/agent-deck/internal/recall/query"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // Recall phase 4, remote (docs/recall.md "Remote"): the federated query is
@@ -40,7 +41,7 @@ var remoteRecallOptions = map[string]map[string]bool{
 	"context":  {"tier": true, "budget": true, "json": false},
 	"export":   {"since": true, "cards": false, "json": false},
 	"status":   {"json": false},
-	"timeline": {"json": false, "tail": true, "since": true, "before": true, "limit": true, "agent": true, "v1": false, "sessions": true},
+	"timeline": {"json": false, "tail": true, "since": true, "before": true, "limit": true, "agent": true, "v1": false, "sessions": true, "kinds": true, "skip-empty-body": false},
 	"follow":   {"jsonl": false, "after": true, "status": false, "agent": true, "v1": false},
 }
 
@@ -111,14 +112,20 @@ func remoteRecallUnsupported(args []string, code int, stdout, stderr string) (re
 	case strings.Contains(combined, "recall is off"):
 		return reasonRecallOff, true
 	}
-	// A core older than the timeline batch rejects the flag itself; name
-	// it so a client falls back to one id per call.
-	if len(args) > 2 && args[1] == "timeline" && strings.Contains(combined, "flag provided but not defined: -sessions") {
-		return reasonPredatesRecall + " timeline --sessions", true
+	// A core older than the timeline batch or the row filter rejects the
+	// flag itself; name it so a client falls back (one id per call, or
+	// filtering on its side).
+	if len(args) > 2 && args[1] == "timeline" {
+		for _, flag := range []string{"sessions", "kinds", "skip-empty-body"} {
+			if strings.Contains(combined, "flag provided but not defined: -"+flag) {
+				return reasonPredatesRecall + " timeline --" + flag, true
+			}
+		}
 	}
 	const marker = "unknown recall command: "
 	if idx := strings.Index(combined, marker); idx >= 0 {
-		verb := strings.TrimSpace(strings.SplitN(combined[idx+len(marker):], "\n", 2)[0])
+		// The verb is the remote's text and ends up in a printed error.
+		verb := strings.TrimSpace(termtext.CleanField(strings.SplitN(combined[idx+len(marker):], "\n", 2)[0]))
 		if verb != "" {
 			return reasonPredatesRecall + " " + verb, true
 		}
@@ -244,7 +251,7 @@ func queryOneRemote(ctx context.Context, name string, runner remoteSearchRunner,
 			res.Error = remoteRecallUnsupportedMessage(name, version, reason)
 			return res
 		}
-		res.Error = fmt.Sprintf("remote %q: %v", name, err)
+		res.Error = fmt.Sprintf("remote %q: %s", name, termtext.CleanLines(err.Error()))
 		return res
 	}
 	var reply struct {
@@ -257,13 +264,22 @@ func queryOneRemote(ctx context.Context, name string, runner remoteSearchRunner,
 		return res
 	}
 	if !reply.Success && reply.Error != "" {
-		res.Error = fmt.Sprintf("remote %q: %s", name, reply.Error)
+		res.Error = fmt.Sprintf("remote %q: %s", name, termtext.CleanLines(reply.Error))
 		return res
 	}
 	res.Hits, res.Candidates = reply.Result.Hits, reply.Result.Candidates
-	for i := range res.Hits {
-		res.Hits[i].Remote = name
+	// Decoded unchanged, checked and cleaned here: the hits are printed by
+	// recall search --remote.
+	hits := res.Hits[:0]
+	for _, h := range res.Hits {
+		if !remoteHitKeysSafe(h) {
+			continue
+		}
+		cleanRemoteHit(&h)
+		h.Remote = name
+		hits = append(hits, h)
 	}
+	res.Hits = hits
 	return res
 }
 
@@ -469,4 +485,27 @@ stops at the brief tier.`)
 	}
 	fmt.Printf("pulled from %s (host %s): %d session(s), %d card(s), %d artifact(s), %d edge(s)\n",
 		res.Alias, res.HostUID, res.Sessions, res.Cards, res.Artifacts, res.Edges)
+}
+
+// remoteHitKeysSafe reports whether a hit's key fields (harness, profile,
+// native and deck IDs, host uid) hold no control or invisible character. A
+// hit that fails is dropped, not cleaned: a cleaned ID could name a
+// different session (cards.Import drops such rows the same way).
+func remoteHitKeysSafe(h query.Hit) bool {
+	for _, k := range []string{h.Harness, h.Profile, h.NativeID, h.DeckID, h.HostUID} {
+		if !termtext.Safe(k) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanRemoteHit makes the printable display fields of a hit a remote
+// returned safe to print (termtext.CleanField; the snippet keeps its lines).
+// Its keys were checked by remoteHitKeysSafe.
+func cleanRemoteHit(h *query.Hit) {
+	for _, f := range []*string{&h.Title, &h.CWD} {
+		*f = termtext.CleanField(*f)
+	}
+	h.Snippet = termtext.CleanText(h.Snippet)
 }

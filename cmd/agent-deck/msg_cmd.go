@@ -39,8 +39,9 @@ func handleMsg(profile string, args []string) {
 		return
 	}
 	if err := runMsg(os.Stdout, args, profile); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		exitCLI(1)
+		// Resolution errors already carry their own "Error:" prefix.
+		fmt.Fprintln(os.Stderr, "Error:", strings.TrimPrefix(err.Error(), "Error: "))
+		exitCLI(inboxExitCode(err))
 	}
 }
 
@@ -117,7 +118,7 @@ func resolveMsgConsumer(value, explicitProfile string) (string, error) {
 
 // msgNames maps session ids to titles for the text forms (best effort).
 func msgNames() comms.Names {
-	_, instances, _, err := loadSessionData(events.CurrentProfile())
+	instances, err := loadSessionInstances(events.CurrentProfile())
 	if err != nil {
 		return nil
 	}

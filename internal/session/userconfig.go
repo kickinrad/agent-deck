@@ -75,7 +75,7 @@ type UserConfig struct {
 	Health HealthSettings `toml:"health,omitempty"`
 
 	// DefaultTool is the pre-selected AI tool when creating new sessions
-	// Valid values: "claude", "gemini", "opencode", "codex", "pi", or any custom tool name
+	// Valid values: "claude", "gemini", "opencode", "codex", "pi", "kimi", or any custom tool name
 	// If empty or invalid, defaults to "shell" (no pre-selection)
 	DefaultTool string `toml:"default_tool,omitempty"`
 
@@ -191,6 +191,9 @@ type UserConfig struct {
 	// Gemini defines Gemini CLI integration settings
 	Gemini GeminiSettings `toml:"gemini,omitempty"`
 
+	// Antigravity defines Google Antigravity CLI integration settings.
+	Antigravity AntigravitySettings `toml:"antigravity,omitempty"`
+
 	// OpenCode defines OpenCode CLI integration settings
 	OpenCode OpenCodeSettings `toml:"opencode,omitempty"`
 
@@ -214,6 +217,9 @@ type UserConfig struct {
 
 	// Hermes defines Hermes Agent CLI integration settings
 	Hermes HermesSettings `toml:"hermes,omitempty"`
+
+	// Kimi defines Kimi Code CLI integration settings
+	Kimi KimiSettings `toml:"kimi,omitempty"`
 
 	// DeepSeek defines DeepSeek Harness (`dsh`) integration settings
 	DeepSeek DeepSeekSettings `toml:"deepseek,omitempty"`
@@ -348,6 +354,10 @@ type UserConfig struct {
 
 	// Macapp holds the switches for the Mac app surface (docs/macapp-core.md).
 	Macapp MacappSettings `toml:"macapp,omitempty"`
+
+	// Voice holds the voice desk's owner rules (`agent-deck voice do`,
+	// docs/voice.md): whose sessions a spoken command may reach.
+	Voice VoiceSettings `toml:"voice,omitempty"`
 
 	// Browser holds the `agent-deck browser` opt-in (docs/macapp-browser.md).
 	Browser BrowserSettings `toml:"browser,omitempty"`
@@ -611,7 +621,8 @@ type UISettings struct {
 	//   "window" — always open a tmux window (tab) inside the session
 	//   ""       — auto: use iTerm2 split when LC_TERMINAL=iTerm2 or
 	//              TERM_PROGRAM=iTerm.app, otherwise tmux
-	// Default: "" (auto). Issue #1470.
+	// Default: "" (auto). For remote sessions, the controller chooses the
+	// mode and the shell opens on the remote. Issue #1470.
 	ShellSplit string `toml:"shell_split,omitempty"`
 	// RemoteLatencyRefreshSecs sets how often the TUI re-measures the
 	// round-trip latency to each configured remote (issue #1103). Valid
@@ -1102,6 +1113,12 @@ type WebSettings struct {
 	// AllowedHosts adds exact HTTP Host names for reverse proxies and Serve.
 	// An entry may include a port; no port allows any port on that host.
 	AllowedHosts []string `toml:"allowed_hosts,omitempty"`
+
+	// StreamRemotes names remotes whose own session.status frames
+	// `agent-deck web` republishes on this host's bus with data.host, so GET
+	// /events/state carries their status too (followed over ssh). Default
+	// empty (off). The --stream-remotes flag, when given, replaces it.
+	StreamRemotes []string `toml:"stream_remotes,omitempty"`
 	// MutationsEnabled controls whether POST/PATCH/DELETE endpoints accept
 	// requests. nil (omitted) defaults to true. Forced off by --read-only.
 	MutationsEnabled *bool `toml:"mutations_enabled,omitempty"`
@@ -1124,6 +1141,12 @@ type WebSettings struct {
 	// `~` and $VARS expand. Empty (the default) keeps file links off: a click
 	// only copies the path.
 	FileLinkRoots []string `toml:"file_link_roots,omitempty"`
+
+	// PhoneView turns on the phone layout of the web UI: on a phone-sized
+	// screen the browser shows a session list and a Chat or Terminal screen
+	// instead of the desktop panes. nil (omitted) defaults to false. The
+	// --phone-view flag, when given, overrides it for one run.
+	PhoneView *bool `toml:"phone_view,omitempty"`
 }
 
 // SecuritySettings is the [security] table.
@@ -1229,7 +1252,7 @@ type OpenClawSettings struct {
 type RemoteAttachSettings struct {
 	// PasteImages lets Ctrl+V with an image on this machine's clipboard upload
 	// it to the attached remote session and type its host path, when that
-	// session's agent (Claude, Gemini) shows its input composer. Default on;
+	// session's agent (Claude, Gemini, OpenCode) shows its input composer. Default on;
 	// false leaves Ctrl+V to the remote untouched.
 	PasteImages *bool `toml:"paste_images,omitempty"`
 }
@@ -1237,6 +1260,44 @@ type RemoteAttachSettings struct {
 // PasteImagesEnabled reports the [remote] paste_images setting (default true).
 func (s RemoteAttachSettings) PasteImagesEnabled() bool {
 	return s.PasteImages == nil || *s.PasteImages
+}
+
+// VoiceSettings is the [voice] section: the owner rules of the voice desk.
+//
+//	[voice]
+//	owner_groups   = ["team/alex"]   # his groups, each with its subgroups
+//	owner_profiles = ["work"]        # every session of these profiles is his
+//	[voice.people.sam]                # someone else: never a voice target
+//	groups   = ["team/sam"]
+//	profiles = []
+//	names    = ["samuel"]           # other spoken names besides "sam"
+//
+// Default (both owner lists empty): every session that is not listed under
+// a person counts as the owner's. A session in another person's group is
+// refused by name; with owner lists set, a session in nobody's list is not
+// a voice target at all.
+type VoiceSettings struct {
+	// OwnerGroups are the owner's group paths (a group and everything below).
+	OwnerGroups []string `toml:"owner_groups,omitempty"`
+	// OwnerProfiles are profiles whose every session is the owner's.
+	OwnerProfiles []string `toml:"owner_profiles,omitempty"`
+	// Home is the session "Jarvis" talks to by default and "go home"
+	// returns to: a session id or title. Empty: the profile's conductor
+	// session. Read by `agent-deck voice home --json` (and the "home" field
+	// of `voice state --json`), so the daemon, phone and Mac app agree.
+	Home string `toml:"home,omitempty"`
+	// People are other people whose sessions the deck can see.
+	People map[string]VoicePerson `toml:"people,omitempty"`
+}
+
+// VoicePerson is one other person in [voice.people.<name>].
+type VoicePerson struct {
+	// Groups are their group paths (with subgroups).
+	Groups []string `toml:"groups,omitempty"`
+	// Profiles are profiles that are wholly theirs.
+	Profiles []string `toml:"profiles,omitempty"`
+	// Names are other spoken names for them (the key is always one).
+	Names []string `toml:"names,omitempty"`
 }
 
 type RemoteConfig struct {
@@ -2123,6 +2184,19 @@ type InstanceSettings struct {
 	// after returning from attach, and persists the new path.
 	// Default: false
 	FollowCwdOnAttach *bool `toml:"follow_cwd_on_attach,omitempty"`
+
+	// DashboardInTmux runs the dashboard inside its own small tmux server
+	// (tmux -L agent-deck-ui), so typing agent-deck again from any plain
+	// shell reattaches to the running dashboard, for example after a dropped
+	// ssh connection (#3253). The newest terminal takes the dashboard over.
+	// Default: false
+	DashboardInTmux *bool `toml:"dashboard_in_tmux,omitempty"`
+}
+
+// GetDashboardInTmux returns whether the dashboard is hosted in tmux,
+// defaulting to false.
+func (i *InstanceSettings) GetDashboardInTmux() bool {
+	return i.DashboardInTmux != nil && *i.DashboardInTmux
 }
 
 // GetAllowMultiple returns whether multiple instances are allowed, defaulting to false.
@@ -2417,9 +2491,9 @@ func (c *UserConfig) GetSendTransport() string {
 
 // SendSettings is the [send] section.
 type SendSettings struct {
-	// TagSends prefixes a send made from inside an agent-deck session with
-	// one "[agent-deck from:<sender-id>]" line so the receiver's reply is
-	// routed back to the sender (comms redesign PR5). Default true (nil).
+	// TagSends prefixes Claude-to-Claude, Pi-to-Pi and Pi-to-Claude sends
+	// with one "[agent-deck from:<sender-id>]" line. Claude reply routing
+	// is automatic; Pi attribution requires an explicit reply. Default true (nil).
 	TagSends *bool `toml:"tag_sends,omitempty"`
 }
 
@@ -2473,6 +2547,13 @@ type ClaudeSettings struct {
 	// default_model. When empty, the dialog leaves the model unset and Claude
 	// Code falls back to its own default (#1172).
 	DefaultModel string `toml:"default_model,omitempty"`
+
+	// KeepHistory makes agent-deck raise cleanupPeriodDays to 36500 in the
+	// settings.json of every Claude config dir it launches a session into, so
+	// Claude Code never deletes old transcripts (its default is 30 days). A
+	// larger existing value is never lowered. Opt-in.
+	// Default: false (agent-deck writes nothing to settings.json for this)
+	KeepHistory bool `toml:"keep_history,omitempty"`
 
 	// DefaultAccount is the named account slot (a [profiles.<name>.claude]
 	// block with a config_dir) new Claude sessions start on when no slot is
@@ -2887,6 +2968,12 @@ func (c *ClaudeSettings) GetAutoResumeSummary() bool {
 	return *c.AutoResumeSummary
 }
 
+// AntigravitySettings defines Antigravity CLI configuration.
+type AntigravitySettings struct {
+	// Command is an executable, path, or shell command. Defaults to "agy".
+	Command string `toml:"command,omitempty"`
+}
+
 // GeminiSettings defines Gemini CLI configuration
 type GeminiSettings struct {
 	// YoloMode enables --yolo flag for Gemini sessions (auto-approve all actions)
@@ -2940,8 +3027,9 @@ type OpenCodeSettings struct {
 // `launch -capabilities` and reasoning-effort validation.
 type ModelsSettings struct {
 	// Probe asks installed CLIs that can list their own models (today:
-	// `codex debug models` and `opencode models`) for their model and effort
-	// lists, cached per CLI binary, merged in front of the built-in catalog.
+	// `codex debug models`, `opencode models` and `kimi provider list --json`)
+	// for their model and effort lists, cached per CLI binary, merged in front
+	// of the built-in catalog.
 	// Set false to use only the built-in catalog.
 	// Default: true
 	Probe *bool `toml:"probe,omitempty"`
@@ -2952,6 +3040,7 @@ type ModelsSettings struct {
 	Codex    ModelListSettings `toml:"codex,omitempty"`
 	Gemini   ModelListSettings `toml:"gemini,omitempty"`
 	OpenCode ModelListSettings `toml:"opencode,omitempty"`
+	Kimi     ModelListSettings `toml:"kimi,omitempty"`
 }
 
 // ModelListSettings pins or extends one tool's model suggestions.
@@ -2964,7 +3053,7 @@ type ModelListSettings struct {
 }
 
 // ForTool returns the override table for a tool kind ("claude", "codex",
-// "gemini", "opencode"); other kinds have none.
+// "gemini", "opencode", "kimi"); other kinds have none.
 func (m ModelsSettings) ForTool(kind string) ModelListSettings {
 	switch kind {
 	case "claude":
@@ -2975,6 +3064,8 @@ func (m ModelsSettings) ForTool(kind string) ModelListSettings {
 		return m.Gemini
 	case "opencode":
 		return m.OpenCode
+	case "kimi":
+		return m.Kimi
 	}
 	return ModelListSettings{}
 }
@@ -3307,6 +3398,28 @@ type HermesSettings struct {
 	// WorkspaceDir is the base directory for Hermes shared workspace sessions.
 	// Default: "" (uses os.TempDir()/hermes-workspaces)
 	WorkspaceDir string `toml:"workspace_dir,omitempty"`
+}
+
+// KimiSettings defines Kimi Code CLI configuration.
+type KimiSettings struct {
+	// Command is the Kimi CLI command or invocation to use. Default: "kimi".
+	Command string `toml:"command,omitempty"`
+	// ConfigDir is exported as KIMI_CODE_HOME. Empty preserves the ambient environment.
+	ConfigDir string `toml:"config_dir,omitempty"`
+	// EnvFile is sourced before launching Kimi. Optional.
+	EnvFile string `toml:"env_file,omitempty"`
+	// DefaultModel is passed with --model for fresh sessions only. Optional.
+	DefaultModel string `toml:"default_model,omitempty"`
+	// PermissionMode is the default Kimi permission mode: "always-ask"
+	// (default, no flag), "ask-when-needed" (--yolo), or "never-ask" (--auto).
+	PermissionMode string `toml:"permission_mode,omitempty"`
+	// HooksEnabled controls automatic consent prompting for hook installation.
+	// Installed hooks continue to update status when this is false. Default: true.
+	HooksEnabled *bool `toml:"hooks_enabled,omitempty"`
+}
+
+func (c *KimiSettings) GetHooksEnabled() bool {
+	return c.HooksEnabled == nil || *c.HooksEnabled
 }
 
 // CrushSettings defines charmbracelet/crush CLI configuration (Issue #940).
@@ -4608,7 +4721,19 @@ var (
 	userConfigCacheMtime time.Time
 	userConfigCacheErr   error
 	userConfigCacheMu    sync.RWMutex
+
+	// userConfigLoads counts LoadUserConfig calls. Each call stats
+	// config.toml (and resolves its path), so tests use it to pin that a
+	// status pass reads the config once, not once per session.
+	userConfigLoads atomic.Uint64
 )
+
+// UserConfigLoadCount returns how many times LoadUserConfig has been called
+// in this process. It is a diagnostic counter for tests that pin how often a
+// hot path reads config.toml.
+func UserConfigLoadCount() uint64 {
+	return userConfigLoads.Load()
+}
 
 // GetUserConfigPath returns the path to the user config file
 func GetUserConfigPath() (string, error) {
@@ -4621,6 +4746,7 @@ func GetUserConfigPath() (string, error) {
 // editing ~/.agent-deck/config.toml by hand while the TUI is running) are
 // picked up on the next call without a manual ClearUserConfigCache.
 func LoadUserConfig() (*UserConfig, error) {
+	userConfigLoads.Add(1)
 	configPath, pathErr := GetUserConfigPath()
 
 	// Stat the file once up front so both the fast-path and the slow-path
@@ -4962,10 +5088,16 @@ func ClearUserConfigCache() {
 // (session tracking, MCP, skills, hooks, etc.) where custom tools wrapping
 // Claude should get full Claude functionality.
 func IsClaudeCompatible(toolName string) bool {
+	return claudeCompatible(toolName, GetToolDef)
+}
+
+// claudeCompatible is IsClaudeCompatible with the custom-tool lookup passed
+// in, so a status pass can answer from the config it resolved once.
+func claudeCompatible(toolName string, toolDef func(string) *ToolDef) bool {
 	if toolName == "claude" {
 		return true
 	}
-	if def := GetToolDef(toolName); def != nil {
+	if def := toolDef(toolName); def != nil {
 		return strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "claude") || isClaudeCommand(def.Command)
 	}
 	return false
@@ -4988,13 +5120,29 @@ func UsesClaudeDeliveryVerify(toolName string) bool {
 // where custom tools wrapping Codex should get full Codex functionality
 // without losing their configured tool identity.
 func IsCodexCompatible(toolName string) bool {
+	return codexCompatible(toolName, GetToolDef)
+}
+
+// codexCompatible is IsCodexCompatible with the custom-tool lookup passed in
+// (see claudeCompatible).
+func codexCompatible(toolName string, toolDef func(string) *ToolDef) bool {
 	if toolName == "codex" {
 		return true
 	}
-	if def := GetToolDef(toolName); def != nil {
+	if def := toolDef(toolName); def != nil {
 		return strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "codex") || isCodexCommand(def.Command)
 	}
 	return false
+}
+
+// IsAntigravityCompatible reports whether sends must wait for the Antigravity
+// composer rather than accepting any waiting state (which includes menus).
+func IsAntigravityCompatible(toolName string) bool {
+	if toolName == "antigravity" {
+		return true
+	}
+	def := GetToolDef(toolName)
+	return def != nil && strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "antigravity")
 }
 
 // IsDevinCompatible returns true if the tool is "devin" or a custom tool
@@ -5146,6 +5294,9 @@ func GetToolCommand(toolName string) string {
 		if toolName == "deepseek" {
 			return deepSeekBinary
 		}
+		if toolName == "antigravity" {
+			return "agy"
+		}
 		return toolName
 	}
 	switch toolName {
@@ -5157,6 +5308,14 @@ func GetToolCommand(toolName string) string {
 		if config.Gemini.Command != "" {
 			return config.Gemini.Command
 		}
+	case "antigravity":
+		if config.Antigravity.Command != "" {
+			return config.Antigravity.Command
+		}
+		if command := config.Tools["antigravity"].Command; command != "" {
+			return command
+		}
+		return "agy"
 	case "opencode":
 		if config.OpenCode.Command != "" {
 			return config.OpenCode.Command
@@ -5172,6 +5331,10 @@ func GetToolCommand(toolName string) string {
 	case "hermes":
 		if config.Hermes.Command != "" {
 			return config.Hermes.Command
+		}
+	case "kimi":
+		if config.Kimi.Command != "" {
+			return config.Kimi.Command
 		}
 	case "omp":
 		if config.OMP.Command != "" {
@@ -5208,6 +5371,8 @@ func GetToolIcon(toolName string) string {
 		return "🤖"
 	case "gemini":
 		return "✨"
+	case "antigravity":
+		return "🪐"
 	case "opencode":
 		return "🌐"
 	case "codex":
@@ -5222,6 +5387,8 @@ func GetToolIcon(toolName string) string {
 		return "📝"
 	case "hermes":
 		return "☤"
+	case "kimi":
+		return "🌙"
 	case "deepseek":
 		return "🐋"
 	case "pi":
@@ -5242,7 +5409,7 @@ func GetToolIcon(toolName string) string {
 func MergeToolPatterns(toolName string) *tmux.RawPatterns {
 	defaults := tmux.DefaultRawPatterns(toolName)
 	toolDef := GetToolDef(toolName)
-	// Keep in sync with patternOnlyOverride in toolregistry.go, which skips the shadow warning for these entries.
+	// Keep in sync with builtinOverrideFields in toolregistry.go, which decides the shadow warning for these entries.
 	if toolDef == nil && defaults != nil {
 		if config, err := LoadUserConfig(); err == nil && config != nil {
 			if configured, ok := config.Tools[toolName]; ok {
@@ -5346,6 +5513,12 @@ func GetWebAllowedHosts() []string {
 		return nil
 	}
 	return config.Web.AllowedHosts
+}
+
+// GetWebPhoneView returns [web] phone_view, false when unset.
+func GetWebPhoneView() bool {
+	config, err := LoadUserConfig()
+	return err == nil && config != nil && config.Web.PhoneView != nil && *config.Web.PhoneView
 }
 
 // GetWebConfirmLinkOpen reports whether the web terminal confirms before
@@ -5740,6 +5913,15 @@ func GetTmuxSettings() TmuxSettings {
 	return config.Tmux
 }
 
+// ExtendedKeysOff reports whether [tmux.options] extended-keys is "off". The
+// value is compared case-insensitively with surrounding whitespace trimmed,
+// like the other TmuxSettings getters. It must be written as the quoted TOML
+// string "off": the table is map[string]string, so an unquoted false fails the
+// whole config.toml decode.
+func (s TmuxSettings) ExtendedKeysOff() bool {
+	return strings.ToLower(strings.TrimSpace(s.Options["extended-keys"])) == "off"
+}
+
 // SharedViewOverrides is the user's [tmux.options] map for the attach paths
 // that have no Instance at hand (the web bridge, the embedded terminal,
 // Shift+Enter): tmux.ApplySharedViewSize honours the same window-size and
@@ -5878,7 +6060,7 @@ func CreateExampleConfig() error {
 
 # Default AI tool for new sessions
 # When creating a new session (pressing 'n'), this tool will be pre-selected
-# Valid values: "claude", "gemini", "opencode", "codex", "pi", or any custom tool name
+# Valid values: "claude", "gemini", "opencode", "codex", "pi", "kimi", or any custom tool name
 # Leave commented out or empty to default to shell (no pre-selection)
 # default_tool = "claude"
 
@@ -5927,6 +6109,9 @@ func CreateExampleConfig() error {
                            # sessions (issue #1246). Set true to opt in to multiple
                            # instances (e.g. PC + phone-over-SSH); the first instance
                            # (primary) owns the notification bar.
+# dashboard_in_tmux = false  # Opt-in: run the dashboard in its own tmux server so
+                             # typing agent-deck again (e.g. after a dropped ssh
+                             # connection) reattaches to the running dashboard.
 # follow_cwd_on_attach = true
 
 # Preview settings (optional)
@@ -5956,6 +6141,11 @@ func CreateExampleConfig() error {
 # [gemini]
 # Enable --yolo (auto-approve all actions) by default (default: false)
 # yolo_mode = true
+
+# Antigravity CLI integration
+# [antigravity]
+# Override the Antigravity executable or invocation (default: "agy")
+# command = "agy"
 
 # OpenCode CLI integration
 # [opencode]

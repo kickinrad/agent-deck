@@ -10,12 +10,19 @@ import {
 import { Icon, ICONS } from './icons.js'
 import { apiFetch } from './api.js'
 import { PathInput } from './PathInput.js'
+import { backdropDismiss } from './uiState.js'
 import { DirectoryCreationOption } from './DirectoryCreationOption.js'
 import { displayLabelForTool, resolveCreateSessionPickerTools } from './pickerTools.js'
 import {
   CUSTOM_MODEL, effortOptionsForTool, modelOptionsForTool, seedModelSelection,
 } from './modelCatalog.js'
 import { menuModelSignal } from './dataModel.js'
+
+const KIMI_PERMISSION_MODES = [
+  { value: 'always-ask', label: 'Always Ask' },
+  { value: 'ask-when-needed', label: 'Ask When Needed' },
+  { value: 'never-ask', label: 'Never Ask' },
+]
 
 export function CreateSessionDialog() {
   const open = createSessionDialogSignal.value
@@ -26,6 +33,7 @@ export function CreateSessionDialog() {
   const [modelId, setModelId] = useState('')
   const [customModel, setCustomModel] = useState('')
   const [reasoningEffort, setReasoningEffort] = useState('')
+  const [kimiPermissionMode, setKimiPermissionMode] = useState('')
   const [path, setPath] = useState('')
   const [directoryCreation, setDirectoryCreation] = useState(null)
   // Empty delegates root placement to the server's built-in sessions group.
@@ -58,6 +66,7 @@ export function CreateSessionDialog() {
     setModelId(seeded.modelId)
     setCustomModel(seeded.customModel)
     setReasoningEffort('')
+    setKimiPermissionMode('')
     setTitle('')
     setError(null)
     setSeededFor(ctx.groupPath)
@@ -82,6 +91,7 @@ export function CreateSessionDialog() {
       const modelId = selectedModelId()
       if (modelId) payload.modelId = modelId
       if (effectiveEffort) payload.reasoningEffort = effectiveEffort
+      if (tool === 'kimi' && kimiPermissionMode) payload.kimiPermissionMode = kimiPermissionMode
       await apiFetch('POST', '/api/sessions', payload)
       createSessionDialogSignal.value = null
     } catch (err) {
@@ -97,6 +107,7 @@ export function CreateSessionDialog() {
     setModelId('')
     setCustomModel('')
     setReasoningEffort('')
+    setKimiPermissionMode('')
   }
 
   function selectedModelId() {
@@ -105,7 +116,6 @@ export function CreateSessionDialog() {
   }
 
   const close = () => (createSessionDialogSignal.value = null)
-  const handleBackdropClick = (e) => { if (e.target === e.currentTarget) close() }
   const modelIDs = modelOptionsForTool(tool, modelCatalogSignal.value)
   const reasoningEfforts = effortOptionsForTool(tool, selectedModelId(), modelCatalogSignal.value)
   // The options change with the model (select or custom id) and with the
@@ -116,7 +126,7 @@ export function CreateSessionDialog() {
   const submitDisabled = submitting || !title || !path || (needsCustomModel && !customModel.trim())
 
   return html`
-    <div class="overlay path-dialog-overlay" onClick=${handleBackdropClick}>
+    <div class="overlay path-dialog-overlay" ...${backdropDismiss(close)}>
       <form class="dialog path-dialog" onClick=${e => e.stopPropagation()} onSubmit=${handleSubmit}>
         <div class="dh">
           <span class="kicker">NEW</span>
@@ -191,6 +201,18 @@ export function CreateSessionDialog() {
                 <option value="">Tool default</option>
                 ${reasoningEfforts.map(effort => html`
                   <option key=${effort.value} value=${effort.value}>${effort.label} — ${effort.value}</option>
+                `)}
+              </select>
+            </div>
+          `}
+          ${tool === 'kimi' && html`
+            <div class="field">
+              <label for="create-session-kimi-permission">KIMI PERMISSIONS</label>
+              <select id="create-session-kimi-permission" aria-label="Kimi permission mode"
+                      value=${kimiPermissionMode} onInput=${e => setKimiPermissionMode(e.target.value)}>
+                <option value="">Configured default</option>
+                ${KIMI_PERMISSION_MODES.map(mode => html`
+                  <option key=${mode.value} value=${mode.value}>${mode.label}</option>
                 `)}
               </select>
             </div>

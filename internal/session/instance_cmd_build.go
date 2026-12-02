@@ -5,12 +5,14 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
 
 	"github.com/asheshgoplani/agent-deck/internal/logging"
+	"github.com/asheshgoplani/agent-deck/internal/shellwords"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -888,9 +890,9 @@ func (i *Instance) buildOpenCodeCommand(baseCommand string) string {
 
 		// If we already have a session ID, use resume with -s flag.
 		// OPENCODE_SESSION_ID is propagated via host-side SetEnvironment after tmux start.
-		if i.OpenCodeSessionID != "" {
-			return envPrefix + fmt.Sprintf("%s -s %s%s",
-				cmd, shellescape.Quote(i.OpenCodeSessionID), extraFlags)
+		if sessionID, sessionDir := i.openCodeSessionLocation(); sessionID != "" {
+			return envPrefix + fmt.Sprintf("%s -s %s%s%s",
+				cmd, shellescape.Quote(sessionID), extraFlags, i.openCodeResumeDirArg(sessionDir))
 		}
 
 		// Start OpenCode fresh - session ID will be captured async after startup
@@ -1310,6 +1312,64 @@ func redactEmbeddedSpawnPrompt(command, prompt string) string {
 	return command
 }
 
+func (i *Instance) antigravityCommand() string {
+	command := strings.TrimSpace(i.Command)
+	if command == "" {
+		return GetToolCommand("antigravity")
+	}
+	first := strings.Fields(command)[0]
+	if strings.EqualFold(first, "antigravity") {
+		return GetToolCommand("antigravity") + command[len(first):]
+	}
+	return i.Command
+}
+
+func (i *Instance) buildAntigravityCommandWithPrompt(prompt string) (string, bool) {
+	// Start from the resume command: an initial message must continue the
+	// bound conversation instead of opening a fresh one beside it.
+	command := i.buildAntigravityResumeCommand()
+	if i.Wrapper != "" || strings.TrimSpace(prompt) == "" {
+		// A wrapper's argv shape is the user's, so the shared post-start
+		// delivery path types the prompt at the composer instead.
+		return command, false
+	}
+	// Embed when the command is one simple agy invocation, including
+	// option-bearing and custom-path ones (`agy --mode plan`, `/opt/bin/agy`):
+	// the prompt then never touches the composer, so `launch -m ... --no-wait`
+	// returns without waiting and cannot type into a sign-in or trust menu.
+	// Pipes, redirections, comments and other shell syntax keep ownership of
+	// the appended text, so they use the composer-gated path instead.
+	if !antigravityBareLauncher(command) {
+		return command, false
+	}
+	return command + " --prompt-interactive " + shellescape.Quote(prompt), true
+}
+
+// antigravityBareLauncher reports whether command is exactly one simple
+// command whose executable is agy, so appending an argument reaches agy
+// itself rather than a comment, a pipe, or another program.
+func antigravityBareLauncher(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	commands, ok := shellwords.Commands(trimmed)
+	if !ok || len(commands) != 1 || commands[0] != trimmed {
+		return false
+	}
+	words, ok := shellwords.Split(trimmed)
+	if !ok {
+		return false
+	}
+	// Commands does not split a standalone &, so `agy &` would leave the
+	// appended prompt as a second command. Reject any unquoted-looking & token
+	// rather than risk that shape.
+	for _, word := range words {
+		if strings.Contains(word, "&") {
+			return false
+		}
+	}
+	words = shellwords.CommandWords(words)
+	return len(words) > 0 && path.Base(words[0]) == "agy"
+}
+
 func (i *Instance) buildCodexCommandWithPrompt(baseCommand, prompt string) (string, bool) {
 	command := i.buildCodexCommand(baseCommand)
 	if strings.TrimSpace(prompt) == "" {
@@ -1588,7 +1648,15 @@ func (i *Instance) buildClaudeResumeCommand() string {
 	safePath := logging.SanitizeValue(i.ProjectPath)
 
 	useResume := canResumeClaudeSession(i, i.ClaudeSessionID)
+	// #3326: EnterWorktree may have moved the conversation into a worktree
+	// below the working dir. Exactly one worktree holding the exact id is
+	// resumed from that dir; anything less certain leaves moved.Dir empty
+	// and, when copies exist, sets moved.Notice for the fallback below.
+	var moved movedClaudeConversation
 	if !useResume && i.ClaudeSessionID != "" && i.TranscriptIsResolvableLocally() {
+		moved = i.locateMovedClaudeConversation(i.ClaudeSessionID)
+	}
+	if !useResume && moved.Dir == "" && i.ClaudeSessionID != "" && i.TranscriptIsResolvableLocally() {
 		time.Sleep(resumeCheckRetryDelay)
 		useResume = canResumeClaudeSession(i, i.ClaudeSessionID)
 		sessionLog.Debug(
@@ -1597,6 +1665,9 @@ func (i *Instance) buildClaudeResumeCommand() string {
 			slog.Duration("wait", resumeCheckRetryDelay),
 			slog.Bool("use_resume_after_retry", useResume),
 		)
+		if useResume {
+			moved = movedClaudeConversation{}
+		}
 	}
 	sessionLog.Debug(
 		"session_data_build_resume",
@@ -1609,13 +1680,29 @@ func (i *Instance) buildClaudeResumeCommand() string {
 	// buildClaudeResumeCommand call — NOT sync.Once'd. See CONTEXT Decision 2.
 	// Every Start / StartWithMessage / Restart dispatch that routes through
 	// this helper produces exactly one "resume: id=<id> reason=<why>" line.
-	if useResume {
+	switch {
+	case useResume:
 		sessionLog.Info("resume: id="+safeSID+" reason=conversation_data_present",
 			slog.String("instance_id", safeInstID),
 			slog.String("claude_session_id", safeSID),
 			slog.String("path", safePath),
 			slog.String("reason", "conversation_data_present"))
-	} else {
+	case moved.Dir != "":
+		// #3326: logValue (claude_worktree_resume.go) on every value here.
+		sessionLog.Info("resume: reason=conversation_moved_to_worktree",
+			slog.String("instance_id", logValue(i.ID)),
+			slog.String("claude_session_id", logValue(i.ClaudeSessionID)),
+			slog.String("path", logValue(i.ProjectPath)),
+			slog.String("resume_dir", logValue(moved.Dir)),
+			slog.String("reason", "conversation_moved_to_worktree"))
+	case moved.Notice != "":
+		sessionLog.Warn("resume: reason=conversation_elsewhere_not_resumable",
+			slog.String("instance_id", logValue(i.ID)),
+			slog.String("claude_session_id", logValue(i.ClaudeSessionID)),
+			slog.String("path", logValue(i.ProjectPath)),
+			slog.String("notice", logValue(moved.Notice)),
+			slog.String("reason", "conversation_elsewhere_not_resumable"))
+	default:
 		sessionLog.Info("resume: id="+safeSID+" reason=session_id_flag_no_jsonl",
 			slog.String("instance_id", safeInstID),
 			slog.String("claude_session_id", safeSID),
@@ -1635,11 +1722,41 @@ func (i *Instance) buildClaudeResumeCommand() string {
 	// after the tmux session is restarted. No inline tmux set-environment in the shell string
 	// (which silently fails inside Docker sandbox containers).
 	if useResume {
-		return fmt.Sprintf("%s%sexec %s --resume %s%s",
-			envPrefix, bashExportPrefix, claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
+		// #3326 review: a copy under the session's own folder wins exactly as
+		// before, but when a worktree also holds this id (an earlier blank
+		// --session-id restart leaves exactly that), say so in the pane.
+		resumeNotice := ""
+		if i.TranscriptIsResolvableLocally() && IsBareClaudeSessionUUID(i.ClaudeSessionID) {
+			if other := i.locateMovedClaudeConversation(i.ClaudeSessionID); other.Dir != "" || other.Notice != "" {
+				where := other.Dir
+				if where == "" {
+					where = other.Notice
+				}
+				sessionLog.Warn("resume_conversation_also_in_worktree",
+					slog.String("instance_id", logValue(i.ID)),
+					slog.String("claude_session_id", logValue(i.ClaudeSessionID)),
+					slog.String("other_copy", logValue(where)))
+				resumeNotice = fmt.Sprintf("printf '%%s\\n' %s >&2; ", shellescape.Quote(
+					"agent-deck: resuming the copy of this conversation in the session folder; a Claude worktree may hold another copy: "+where))
+			}
+		}
+		return fmt.Sprintf("%s%s%sexec %s --resume %s%s",
+			envPrefix, bashExportPrefix, resumeNotice, claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
+	}
+	if moved.Dir != "" {
+		// `claude --resume` reads the project dir of its own cwd (#3326).
+		return fmt.Sprintf("%s%scd %s && exec %s --resume %s%s",
+			envPrefix, bashExportPrefix, shellescape.Quote(moved.Dir), claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
 	}
 	// Session was never interacted with - use --session-id to create fresh session.
 	i.launchesFresh.Store(freshStartObservable(claudeCmd))
-	return fmt.Sprintf("%s%sexec %s --session-id %s%s",
-		envPrefix, bashExportPrefix, claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
+	notice := ""
+	if moved.Notice != "" {
+		// #3326: a copy of this conversation exists that cannot be resumed
+		// safely. Start as before, but say so in the pane: never silently.
+		notice = fmt.Sprintf("printf '%%s\\n' %s >&2; ",
+			shellescape.Quote("agent-deck: starting a new conversation: "+moved.Notice))
+	}
+	return fmt.Sprintf("%s%s%sexec %s --session-id %s%s",
+		envPrefix, bashExportPrefix, notice, claudeCmd, shellescape.Quote(i.ClaudeSessionID), extraFlags)
 }

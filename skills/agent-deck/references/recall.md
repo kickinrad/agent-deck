@@ -1,6 +1,6 @@
 # Recall
 
-> Part of the agent-deck skill. Record and later find what an agent-deck session was for, across harnesses, and hand a past conversation to the current one. Use when the user says "remember what this session was for", "tag this session", "annotate", "mark the outcome", "ticket for this session", "find the session where we...", "what did we decide about", "which Codex/pi/Gemini session did X", "bring that conversation into this session", "search the other machine's sessions", or wants to search past conversations. Available: hints and tags (add/launch --hint, session annotate, remote annotate), the transcript index over Claude, Codex, pi, Gemini, OpenCode and Hermes (recall search/sessions/show/timeline/follow/open/backfill/sweep/status/gc/rebuild, the TUI G key, hook-driven freshness), recall context --into current, the derived artifacts (recall enrich; lost_time, session_kind, outcome), federated remote search (--remote/--all-remotes), opt-in card sync (export/pull/import) and the MCP server (recall mcp); all behind [recall] enabled = true.
+> Part of the agent-deck skill. Record and later find what an agent-deck session was for, across harnesses, and hand a past conversation to the current one. Use when the user says "remember what this session was for", "tag this session", "annotate", "mark the outcome", "ticket for this session", "find the session where we...", "what did we decide about", "which Codex/pi/Gemini session did X", "bring that conversation into this session", "search the other machine's sessions", or wants to search past conversations. Available: hints and tags (add/launch --hint, session annotate, remote annotate), the transcript index over Claude, Codex, pi, Gemini, OpenCode and Hermes (recall search/sessions/show/timeline/follow/open/backfill/sweep/status/gc/rebuild, the TUI G key, hook-driven freshness), recall context --into current, the derived artifacts (recall enrich; lost_time, session_kind, outcome), federated remote search (--remote/--all-remotes), opt-in card sync (export/pull/import) and the MCP server (recall mcp); all behind [recall] enabled = true, except the rows commands (recall timeline/follow, no --v1) which a local run serves with recall off; a non-interactive ssh exec still needs it unless AGENTDECK_LOCAL_READ=1 (an egress default, not an access-control boundary).
 
 Recall is agent-deck's memory of what every session was for and what
 happened in it. Human intent (hints, tags) lives in the profile's state.db
@@ -137,14 +137,25 @@ supersedes the messages before it (they stay readable and searchable).
 ```bash
 agent-deck recall timeline <session> --json --tail 50                # ordered typed turns, with a resume cursor
 agent-deck recall timeline <session> --json --since <cursor>         # only what changed after that cursor
+agent-deck recall timeline <session> --json --kinds user,assistant --tail 50   # only these row kinds; resume with next_cursor
 agent-deck recall follow <session> --after <cursor|end> --jsonl      # stream new turns as JSONL frames (--status adds status frames)
 ```
 
-Both read the native transcript directly (Claude or Codex), whatever the
+Both read the native transcript directly (Claude, Codex or Pi), whatever the
 index state; `--agent <id>` picks one Claude sub-agent sidechain and
-`--transcript <file> --harness claude|codex` reads a file instead of a
+`--transcript <file> --harness claude|codex|pi` reads a file instead of a
 session. Frames: `row`, `update`, `remove`, `status`, `delivery`,
-`resync_required`.
+`resync_required`. `--kinds a,b` and `--skip-empty-body` filter timeline rows
+on the host that owns the transcript; a filtered answer carries `next_cursor`,
+the cursor to pass to `--since` next.
+
+`agent-deck web` serves the same timeline over HTTP at
+`GET /api/sessions/{id}/timeline` (parameters `tail`, `limit`, `since`,
+`before`, `agent`, `kinds`, `skip-empty-body`), streams follow frames as
+SSE at `GET /api/sessions/{id}/timeline/stream?after=<cursor|end>`, and
+serves a remote session's timeline at
+`GET /api/remotes/{name}/sessions/{id}/timeline` (run on the remote over
+SSH); see `docs/recall-timeline.md`.
 
 ### Continue one: `recall open`
 

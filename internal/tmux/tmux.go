@@ -299,6 +299,10 @@ func toolForExecutable(base string) string {
 		return "claude"
 	case "gemini":
 		return "gemini"
+	case "agy", "antigravity":
+		return "antigravity"
+	case "kimi":
+		return "kimi"
 	case "opencode", "opencode2", "open-code":
 		return "opencode"
 	case "codex":
@@ -607,6 +611,10 @@ type Session struct {
 	// lastSubstateDetail is free-text detail for lastSubstate when the
 	// classifier captured one (the codex usage-limit retry time); "" otherwise.
 	lastSubstateDetail string
+	// lastSubstateAt is when lastSubstate was last set from the pane (a
+	// classified frame, or a pane found absent or dead); zero until then.
+	// The cached status feed reports it as substate_observed_at (#3220).
+	lastSubstateAt time.Time
 
 	// completedTurnIdle / completedTurnSampledAt: the completed-turn verdict
 	// (finished Claude turn at an idle prompt) of the last classified pane
@@ -1099,6 +1107,10 @@ func (s *Session) Start(command string) error {
 	//
 	// workDir was resolved and validated at the top of Start (#1713).
 	launcher, args := s.startCommandSpec(workDir, command)
+	// This spawn may start the socket's server: a no-server proof recorded
+	// before it must not answer for the session it creates.
+	forgetNoServerProof(s.SocketName)
+	defer forgetNoServerProof(s.SocketName)
 	// newSpawnCommand (not bare execCommand) so the spawn — and any tmux server
 	// it starts — runs from SpawnBaseDir and can never inherit a directory that
 	// is later deleted. See workdir_guard.go.
@@ -1254,10 +1266,10 @@ func (s *Session) Start(command string) error {
 	themeStyle := currentTmuxThemeStyle()
 
 	startArgs := make([]string, 0, 40)
-	if _, ok := s.OptionOverrides["window-style"]; !ok {
+	if _, ok := s.OptionOverrides["window-style"]; !ok && themeStyle.windowStyle != "" {
 		startArgs = append(startArgs, "set-option", "-t", s.Name, "window-style", themeStyle.windowStyle, ";")
 	}
-	if _, ok := s.OptionOverrides["window-active-style"]; !ok {
+	if _, ok := s.OptionOverrides["window-active-style"]; !ok && themeStyle.windowActiveStyle != "" {
 		startArgs = append(startArgs, "set-option", "-t", s.Name, "window-active-style", themeStyle.windowActiveStyle, ";")
 	}
 	// #730: users opt out of mouse capture via [tmux].mouse = false so
@@ -1463,12 +1475,17 @@ func ProbeSessionOnSocket(socketName, name string) (bool, error) {
 		return false, fmt.Errorf("tmux has-session probe for %q did not complete: %w", name, err)
 	}
 	stderr := strings.TrimSpace(string(exitErr.Stderr))
-	if strings.HasPrefix(stderr, "can't find session:") ||
-		strings.HasPrefix(stderr, "no server running on ") ||
-		(strings.Contains(stderr, "error connecting to") && strings.Contains(stderr, "No such file or directory")) {
+	noteNoServerStderr(socketName, stderr)
+	if tmuxSessionMissing(stderr) {
 		return false, nil
 	}
 	return false, fmt.Errorf("tmux has-session probe for %q was inconclusive: %w", name, err)
+}
+
+func tmuxSessionMissing(stderr string) bool {
+	return strings.HasPrefix(stderr, "can't find session:") ||
+		strings.HasPrefix(stderr, "no server running on ") ||
+		(strings.Contains(stderr, "error connecting to") && strings.Contains(stderr, "No such file or directory"))
 }
 
 // Exists checks if the tmux session exists
@@ -1503,6 +1520,12 @@ func (s *Session) existsProbe() bool {
 	// busy server cannot hang the status path. What each probe outcome means
 	// for a "must not call a live session dead" caller — timeout, protocol
 	// mismatch, killed client — is owned by hasSessionProbeAssumesAlive.
+	//
+	// A socket another client just found serverless answers without the fork:
+	// this has-session would exit non-zero and read as gone (no_server_proof.go).
+	if hasSessionProvenGone(s.SocketName) {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
 	defer cancel()
 	err := commandRun(s.tmuxCmdContext(ctx, "has-session", "-t", s.TmuxName()))
@@ -1631,8 +1654,8 @@ func (s *Session) ExistsCached() bool {
 
 // IsPaneDead returns true if the session's pane process has exited.
 // Uses the cached pane info (refreshed once per tick) for zero-cost lookups.
-// Falls back to a direct tmux query targeting pane 0.0 (the primary pane)
-// to avoid false positives in multi-pane layouts.
+// Falls back to a direct tmux query of the primary pane to avoid false
+// positives in multi-pane layouts.
 func (s *Session) IsPaneDead() bool {
 	if info, ok := GetCachedPaneInfo(s.TmuxName()); ok {
 		return info.Dead
@@ -1645,11 +1668,68 @@ func (s *Session) IsPaneDead() bool {
 	// live pane as dead would flip the session to an error state.
 	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
 	defer cancel()
-	out, err := commandOutput(s.tmuxCmdContext(ctx, "list-panes", "-t", s.TmuxName()+":0.0", "-F", "#{pane_dead}"))
+	out, err := s.primaryPaneFormat(ctx, "#{pane_dead}")
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(out)) == "1"
+	return out == "1"
+}
+
+// primaryPaneFormat expands format for the first pane of the exact-named session, whatever its base-index.
+func (s *Session) primaryPaneFormat(ctx context.Context, format string) (string, error) {
+	out, err := commandOutput(s.tmuxCmdContext(ctx, "list-panes", "-t", "="+s.primaryWindowTarget(), "-F", format))
+	if err != nil {
+		return "", err
+	}
+	first, _, _ := strings.Cut(string(out), "\n")
+	return strings.TrimSpace(first), nil
+}
+
+// AllPanesDead reports whether every pane of the session is dead
+// (#{pane_dead} = 1). With remain-on-exit on, tmux keeps a session whose
+// process has exited, so has-session (Exists) still succeeds although
+// nothing is left running in it. Unlike IsPaneDead, which looks only at the
+// primary pane 0.0, this checks every pane in every window: a session with
+// any live pane is still running.
+//
+// An error, a timeout or an empty listing reads as "not all dead": a caller
+// that uses this to skip a safety check must not call a live session dead.
+func (s *Session) AllPanesDead() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
+	defer cancel()
+	out, err := commandOutput(s.tmuxCmdContext(ctx, "list-panes", "-s", "-t", exactSessionTarget(s.TmuxName()), "-F", "#{pane_dead}"))
+	if err != nil {
+		return false
+	}
+	return allPanesDeadFromList(string(out))
+}
+
+// exactSessionTarget turns a plain session name into a target for commands
+// that take a target-pane or target-window (list-panes, display-message).
+// A bare "-t NAME" there is tried as a window of the current session before
+// a session, so a window named like another session wins; "=NAME" alone is
+// still read as a window name. "=NAME:" pins the lookup to the session named
+// exactly NAME (its current window and pane), with no prefix match.
+func exactSessionTarget(name string) string {
+	return "=" + name + ":"
+}
+
+// allPanesDeadFromList interprets one "#{pane_dead}" line per pane. It is
+// true only when there is at least one pane and every line is "1". Pure so
+// the parsing is unit-testable.
+func allPanesDeadFromList(raw string) bool {
+	panes := 0
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if line != "1" {
+			return false
+		}
+		panes++
+	}
+	return panes > 0
 }
 
 // PaneDeadExitStatus returns the exit code of the process that ran in the
@@ -1666,18 +1746,18 @@ func (s *Session) IsPaneDead() bool {
 func (s *Session) PaneDeadExitStatus() (int, bool) {
 	// A session the listing shows absent has no pane to report on; skip the
 	// fork that would only fail.
-	if s.AbsentFromCache() {
+	if s.AbsentFromCache() || hasSessionProvenGone(s.SocketName) {
 		return 0, false
 	}
 	// Bounded like IsPaneDead: this runs on the notify-daemon poll loop, so a
 	// wedged tmux server must not stall it.
 	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
 	defer cancel()
-	out, err := commandOutput(s.tmuxCmdContext(ctx, "list-panes", "-t", s.TmuxName()+":0.0", "-F", "#{pane_dead}|#{pane_dead_status}"))
+	out, err := s.primaryPaneFormat(ctx, "#{pane_dead}|#{pane_dead_status}")
 	if err != nil {
 		return 0, false
 	}
-	return parsePaneDeadStatus(string(out))
+	return parsePaneDeadStatus(out)
 }
 
 // parsePaneDeadStatus interprets the "#{pane_dead}|#{pane_dead_status}" line
@@ -1828,8 +1908,13 @@ func (s *Session) getPaneProcessTree() (panePID int, allPIDs []int) {
 	return panePID, allPIDs
 }
 
+// ErrPaneTargetGone means tmux confirmed that the requested pane, window,
+// session or server was absent.
+var ErrPaneTargetGone = errors.New("tmux pane target is gone")
+
 // PanePID returns the pane's initial process id, or an error when the probe is
-// indeterminate.
+// indeterminate. An error wrapping ErrPaneTargetGone means tmux confirmed the
+// target is absent.
 //
 // #1873: the ownership receipt is claimed from this pid the instant a spawn
 // commits, so the caller needs the probe outcome, not a degraded 0. A 0 with no
@@ -1849,7 +1934,7 @@ func (s *Session) PrimaryPanePID() (int, error) {
 // AllPanePIDs lists the pane pid of every pane in every window of the
 // session.
 func (s *Session) AllPanePIDs() ([]int, error) {
-	out, err := runBoundedOutput(s.SocketName, "list-panes", "-s", "-t", s.TmuxName(), "-F", "#{pane_pid}")
+	out, err := runBoundedOutput(s.SocketName, "list-panes", "-s", "-t", exactSessionTarget(s.TmuxName()), "-F", "#{pane_pid}")
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return nil, err
 	}
@@ -1871,7 +1956,21 @@ func PanePIDOfSession(socketName, sessionName string) (int, error) {
 	if strings.TrimSpace(sessionName) == "" {
 		return 0, fmt.Errorf("no tmux session name")
 	}
-	out, err := runBoundedOutput(socketName, "list-panes", "-t", sessionName+":", "-F", "#{pane_pid}")
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxPollTimeout)
+	defer cancel()
+	out, err := commandOutput(tmuxExecContext(ctx, socketName, "list-panes", "-t", sessionName+":", "-F", "#{pane_pid}"))
+	err = annotateDeadline(ctx.Err(), err)
+	var exitErr *exec.ExitError
+	if !errors.Is(err, errTmuxTimeout) && errors.As(err, &exitErr) && exitErr.Exited() {
+		stderr := strings.TrimSpace(string(exitErr.Stderr))
+		if tmuxSessionMissing(stderr) || stderr == "no sessions" ||
+			strings.HasPrefix(stderr, "can't find window:") || strings.HasPrefix(stderr, "can't find pane:") {
+			return 0, fmt.Errorf("%w: tmux list-panes: %s: %w", ErrPaneTargetGone, stderr, err)
+		}
+		if stderr != "" {
+			return 0, fmt.Errorf("tmux list-panes: %s: %w", stderr, err)
+		}
+	}
 	return parsePanePID(out, err)
 }
 
@@ -2316,7 +2415,7 @@ func (s *Session) GetWorkDir() string {
 
 	// Bounded: a wedged server / destroyed target must not hang this poll (see
 	// tmuxPollTimeout). Bare .Output() here was one of the orphan-spin sources.
-	output, err := s.runBoundedOutput("display-message", "-t", s.TmuxName(), "-p", "#{pane_current_path}")
+	output, err := s.runBoundedOutput("display-message", "-t", exactSessionTarget(s.TmuxName()), "-p", "#{pane_current_path}")
 	if err != nil {
 		return ""
 	}
@@ -2335,7 +2434,7 @@ func (s *Session) GetWorkDir() string {
 // query. On error it returns (false, err); the caller preserves the pager on
 // error rather than silently disabling a configured feature.
 func (s *Session) IsAltScreen() (bool, error) {
-	output, err := s.runBoundedOutput("display-message", "-t", s.TmuxName(), "-p", "#{alternate_on}")
+	output, err := s.runBoundedOutput("display-message", "-t", exactSessionTarget(s.TmuxName()), "-p", "#{alternate_on}")
 	if err != nil {
 		return false, err
 	}

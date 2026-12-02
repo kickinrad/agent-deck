@@ -15,6 +15,7 @@ import "strings"
 var hookStatusToolNames = map[string]bool{
 	"gemini": true,
 	"hermes": true,
+	"kimi":   true,
 	"cursor": true,
 	// pi (pi-coding-agent) emits through the agent-deck extension that
 	// `agent-deck pi-hooks install` writes into pi's extensions dir (#2222).
@@ -27,7 +28,13 @@ var hookStatusToolNames = map[string]bool{
 // a FRESH hook sample over pane-regex content detection; when the sample is
 // missing or stale, control falls through to content detection as before.
 func HookStatusTool(tool string) bool {
-	if IsClaudeCompatible(tool) || IsCodexCompatible(tool) {
+	return hookStatusTool(tool, GetToolDef)
+}
+
+// hookStatusTool is HookStatusTool with the custom-tool lookup passed in
+// (see claudeCompatible).
+func hookStatusTool(tool string, toolDef func(string) *ToolDef) bool {
+	if claudeCompatible(tool, toolDef) || codexCompatible(tool, toolDef) {
 		return true
 	}
 	return hookStatusToolNames[strings.ToLower(strings.TrimSpace(tool))]

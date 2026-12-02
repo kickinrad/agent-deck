@@ -8,6 +8,7 @@ const (
 	ErrCodeForbidden        = "MUTATIONS_DISABLED"
 	ErrCodeCSRF             = "CROSS_ORIGIN_BLOCKED"
 	ErrCodeNotFound         = "NOT_FOUND"
+	ErrCodeAlreadyExists    = "ALREADY_EXISTS"
 	ErrCodeBadRequest       = "INVALID_REQUEST"
 	ErrCodeMethodNotAllowed = "METHOD_NOT_ALLOWED"
 	ErrCodeRateLimited      = "RATE_LIMITED"
@@ -15,18 +16,28 @@ const (
 	ErrCodeNotImplemented   = "NOT_IMPLEMENTED"
 	ErrCodeReadOnly         = "READ_ONLY"
 	ErrCodeFileLinkRefused  = "FILE_LINK_REFUSED"
+	// ErrCodeRecallDisabled: the timeline route while [recall] enabled is
+	// false, the gate `agent-deck recall timeline` applies.
+	ErrCodeRecallDisabled = "RECALL_DISABLED"
+	// ErrCodeResyncRequired: a since/before cursor that no longer describes
+	// the session's transcript; the client reloads without it.
+	ErrCodeResyncRequired = "RESYNC_REQUIRED"
+	// ErrCodeRemoteOffline: a remote route while the fleet scan sees that
+	// remote offline.
+	ErrCodeRemoteOffline = "REMOTE_OFFLINE"
 )
 
 // CreateSessionRequest is the body for POST /api/sessions.
 type CreateSessionRequest struct {
-	Title           string   `json:"title"`
-	Tool            string   `json:"tool"`
-	ProjectPath     string   `json:"projectPath"`
-	CreateDir       bool     `json:"createDir,omitempty"`
-	CreateDirPaths  []string `json:"createDirPaths,omitempty"`
-	GroupPath       string   `json:"groupPath,omitempty"`
-	ModelID         string   `json:"modelId,omitempty"`
-	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
+	Title              string   `json:"title"`
+	Tool               string   `json:"tool"`
+	ProjectPath        string   `json:"projectPath"`
+	CreateDir          bool     `json:"createDir,omitempty"`
+	CreateDirPaths     []string `json:"createDirPaths,omitempty"`
+	GroupPath          string   `json:"groupPath,omitempty"`
+	ModelID            string   `json:"modelId,omitempty"`
+	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
+	KimiPermissionMode string   `json:"kimiPermissionMode,omitempty"`
 }
 
 // CreateGroupRequest is the body for POST /api/groups.
@@ -155,6 +166,9 @@ type SettingsResponse struct {
 	// (what `ls --hyperlink` emits) is this machine's file only when the
 	// host matches.
 	FileLinkHost string `json:"fileLinkHost"`
+	// PhoneView is the effective [web] phone_view (or --phone-view). The
+	// page itself carries it too, in index.html's agentdeck-phone-view meta.
+	PhoneView bool `json:"phoneView"`
 
 	// ModelCatalog carries the same model and effort lists the TUI dialog
 	// uses, keyed by picker tool name, so the web dialog shows models the

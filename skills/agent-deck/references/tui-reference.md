@@ -23,9 +23,9 @@ panes are untouched: they receive the raw bytes exactly as typed.
 A fresh install (no `config.toml`, no sessions) opens a **Welcome** instead of
 the setup wizard. It shows once; `Esc` skips it and it does not come back.
 
-- It lists Claude Code, Codex, Gemini CLI and Pi as installed or not, with the
-  install command for each missing one, and offers a plain shell when none is
-  installed.
+- It lists Claude Code, Codex, Gemini CLI, Antigravity CLI and Pi as installed
+  or not, with the install command for each missing one, and offers a plain
+  shell when none is installed.
 - For Claude and Codex it shows whether you are signed in, from the tool's own
   status command (`claude auth status`, `codex login status`; only the exit
   code is read). `l` on a tool that is not signed in starts a session running
@@ -46,11 +46,11 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 |-----|--------|
 | `j` / `↓` | Move down |
 | `k` / `↑` | Move up |
+| `Ctrl+p` / `Ctrl+n` | Move up / down |
 | `Ctrl+u` / `Ctrl+d` | Half page up / down |
 | `PgUp` / `PgDn` | Half page up / down |
 | `Ctrl+f` / `Ctrl+b` | Full page up / down |
-| `Home` / `End` | Jump to first / last item |
-| `gg` | Jump to top |
+| `Home` / `End` | Jump to first / last item (there is no `gg`: `g` creates a group) |
 | `G` | Recall search (see [Search & Filter](#search--filter)) |
 | `h` / `←` | Collapse group, fold a parent session's child list, or go to parent |
 | `l` / `→` / `Tab` | Toggle expand/collapse group, or a parent session's child list |
@@ -76,11 +76,14 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 |-----|--------|
 | `Enter` | Attach to session OR toggle group |
 | `n` / `N` | New session / quick create (**rebindable**) |
+| `z` | Quick open: pick a recent directory (recents, group defaults, zoxide) and start a session there |
 | `r` | Rename session or group (**rebindable**) |
 | `R` | Restart session, reloads MCPs (**rebindable**) |
 | `T` | Restart with a new session ID (**rebindable**) |
 | `d` | Delete session or group (**rebindable**) |
 | `D` | Close session process (**rebindable**) |
+| `X` | Remove a stopped or errored session from the list, after a confirm; nothing is killed, no files or worktrees are deleted |
+| `Ctrl+X` | Remove all errored sessions from the list, after a confirm |
 | `Ctrl+Z` | Undo delete (**rebindable**) |
 | `A` | Archive session — stops tmux, hides from default list; conversations/metadata untouched (**rebindable**) |
 | `Shift+U` | Unarchive session; does NOT auto-start tmux (**rebindable**) |
@@ -100,15 +103,16 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `C` | Inspect full context — everything the agent is being sent, ranked by cost (`context_inspector`, **rebindable**) |
 | `I` | Insert mode: keystrokes go straight to the selected session's pane until `Esc`; `Enter` submits. Insert mode is raw by design: it can submit unsent composer text, whatever is in the composer, including an operator's unsent draft |
 | `y` | Toggle YOLO mode (**rebindable**) |
+| `Ctrl+G` | Choose the Gemini model (Gemini sessions) |
 | `+` / `K` / `Shift+↑` | Move item up (auto-promotes a sub-session to top-level at the parent's first child) |
 | `-` / `J` / `Shift+↓` | Move item down (auto-promotes a sub-session to top-level at the parent's last child) |
 | `Shift+→` / `Shift+←` | Indent / outdent within current group (single-level nesting) |
 | `,` | Pin (cycles off -> top -> bottom -> off) |
-| `f` / `F` | Quick fork / fork with options (Claude/OpenCode/Pi/Codex/Oh My Pi) (**rebindable**) |
+| `f` / `F` | Quick fork / fork with options (Claude/OpenCode/Pi/Codex/Oh My Pi/Antigravity) (**rebindable**) |
 | `x` | Send output to another session (**rebindable**) |
 | `alt+l` | Hand a reference to another session: pick this one, move to the target, `Enter` (or `alt+l`) drops, `Esc` cancels. Types a one-line pointer to the picked session (title, id, path, status, `agent-deck session output <id> -q`) into the target's composer and never presses Enter. Group rows, the same session and remote sessions are refused in place; nothing moves (**rebindable**: `[hotkeys].session_ref`) |
 | `E` | Exec shell in sandbox container (**rebindable**) |
-| `H` | Open shell in session's worktree, split pane / window (**rebindable**) |
+| `H` | Open a shell in a local or remote session's worktree (or project directory), split pane / window (**rebindable**) |
 | `p` | Edit multi-repo paths (**rebindable**) |
 | `P` | Edit session settings — title / color / ... (**rebindable**) |
 | `e` | Edit notes; hidden when notes are disabled (**rebindable**) |
@@ -116,9 +120,11 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `W` | Finish worktree — merge + cleanup (**rebindable**) |
 | `w` | Watcher panel (**rebindable**) |
 
+On a running remote session, `H` opens the shell on that host and attaches using the configured SSH or mosh transport. The controller's `[ui].shell_split` setting still applies: `tmux` and `window` attach inline, while `iterm` opens the attach in a local iTerm2 split. The remote must also run an agent-deck version that supports `session attach --shell`.
+
 For remote group headers, `Enter`/`Tab` toggles collapse and `h`/Left collapses or moves to the parent. A remote host header shows `v1.15.0 ↑` after its count when the remote runs an older agent-deck than this controller (the version is asked once per hour per remote on the session poll); `u` on that header opens "Update remote <name> from v<old> to v<new>?" and runs the same verified deploy as `agent-deck remote update <name>`. A remote session whose parent (for example its conductor) is in the same remote group is shown one level under it, as local sub-sessions are; with the parent absent it is shown flat. Remote-session reorder keys move only within the current remote group (a child only among its parent's children); the order is saved on the viewing machine, while remote group headers remain name-sorted.
 
-Local parent rows with sub-sessions (for example a conductor and the sessions it spawned) carry a `▾N`/`▸N` child-fold badge after the row title. `Tab`/`l`/`→` toggles just that child list; `h`/`←` folds it shut, and on an already-folded parent continues to the window fold or the group collapse. Unfolding a parent also reopens its window rows, and a search jump or focus request to a hidden child unfolds its parent. Folded parents keep their own row, mirroring a collapsed group header, and the fold state persists per machine alongside the other view preferences.
+Local parent rows with sub-sessions (for example a conductor and the sessions it spawned) carry a `▾N`/`▸N` child-fold badge after the row title. `Tab`/`l`/`→` toggles just that child list; `h`/`←` folds it shut, and on an already-folded parent continues to the window fold or the group collapse. Unfolding a parent also reopens its window rows, and a search jump or focus request to a hidden child unfolds its parent. Folded parents keep their own row, mirroring a collapsed group header, and the fold state persists per machine alongside the other view preferences. A remote parent row with children nested under it folds the same way, with the same badge in the classic list; on an already-folded remote parent `h`/`←` collapses its remote group. Remote folds are kept per remote, so the same session ID on two remotes folds independently, and a `session focus --remote` request to a hidden child unfolds its parent.
 
 ### Copy & Text Selection
 
@@ -179,7 +185,7 @@ its own mouse capture regardless.
 | `t` | Cycle group view: active-on-top / populated-on-top (**rebindable**). Active-on-top puts running/waiting/starting sessions above an `idle / done` divider; set `[ui] active_includes_idle = true` to keep idle sessions with a live pane on top as well (divider becomes `stopped / done`) |
 | `*` | Cycle time filter: today / 3 days / 7 days / 30 days / all (**rebindable**) |
 
-Inside the search prompt, `/waiting`, `/running` and `/idle` filter by status.
+Inside the search prompt, the words `waiting`, `running`, `idle`, `error` and `stopped` filter by status; a leading slash (`/waiting`) is accepted too.
 
 ### Global
 
@@ -203,6 +209,7 @@ Inside the search prompt, `/waiting`, `/running` and `/idle` filter by status.
 | `Alt+W` | Show me around: "What you can do" (sessions, switching, send, conductor, remotes, each with its key), then `Tab` for your agents and sign-in (`show_around`, **rebindable**) |
 | `Alt+N` | What's new: this version's highlights and any of your reports it fixed, each with "Is it fixed for you?" (`y`/`n`, optional comment, then the exact public comment and the GitHub account that posts it; posted only after you press `y`, never while gh is not logged in). Also opens by itself on the first start after an update (`whats_new`, **rebindable**) |
 | `q` / `Ctrl+C` | Quit (**rebindable**) |
+| `Esc` `Esc` | Quit (twice within half a second) |
 
 ### Worktree Shortcuts
 
@@ -246,12 +253,13 @@ completion content are never rendered.
 
 **Fields (order: Name → Tool → Model → Reasoning effort → Path):**
 - Session name (optional: left empty, it is the folder name, made unique and cut to 50 characters; the empty field previews that exact name). With a worktree on, an empty name's branch is taken from that name
-- Command (claude/gemini/opencode/codex/custom) — the dialog remembers the last-used tool (persisted per profile, never written to config.toml; an explicit `default_tool` in config wins)
-- Model ID (claude/codex/gemini/opencode): empty means the tool default; `↓` or `Space` opens the list of known IDs, or type any ID (CLI: `--model`)
+- Command (claude/gemini/opencode/codex/kimi/custom) — the dialog remembers the last-used tool (persisted per profile, never written to config.toml; an explicit `default_tool` in config wins)
+- Model ID (claude/codex/gemini/opencode/kimi): empty means the tool default; `↓` or `Space` opens the list of known IDs, or type any ID (CLI: `--model`)
 - Reasoning effort (claude/codex): `←`/`→` or `Space` cycles the levels (CLI: `--effort`)
 - Project path (required, supports `~/`)
 - Parent group (auto-selected)
 - Claude options (when Claude is selected): permission mode, Chrome, teammate mode, extra args, start query, and the account row (CLI: `--account`; hidden when no named accounts are configured; starts on `[claude].default_account`, labelled `(default)`, when one is set)
+- Kimi options (when Kimi is selected): a three-way Permission mode choice - Always Ask (no flag), Ask When Needed (`--yolo`: routine work runs, risky actions still ask), or Never Ask (`--auto`: everything runs automatically) - defaulting from `[kimi].permission_mode`; the choice is per-session and does not rewrite the global default. The model field defaults from `[kimi].default_model`. Managed models show friendly names such as `K3.1 Pro`, `K3`, and `K2.8`; launching still passes the corresponding `kimi-code/...` alias to Kimi
 - `[ Create session ]` button (last row)
 
 **Controls:** `Enter` creates from any row with what is filled in | `Tab`/`Shift+Tab` and `↓`/`↑` move between rows (inside the Claude options row by row) | `↓`/`Space` open the model list, `Space`/`→` browse paths; while a list is open `Enter` picks | `Ctrl+S` creates too | `Esc` back out of a list, then cancel
@@ -391,6 +399,7 @@ Before the restart is armed (by the key or on its own) the TUI checks the file i
 | Codex | 💻 | Cyan |
 | Cursor | 📝 | Blue |
 | Shell | 🐚 | Default |
+| Kimi Code | 🌙 | Purple |
 
 ## Color Scheme (Tokyo Night)
 

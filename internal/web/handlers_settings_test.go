@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,15 @@ func TestSettingsGET(t *testing.T) {
 	}
 	if !strings.Contains(body, `"work"`) {
 		t.Errorf("expected profile value 'work', got: %s", body)
+	}
+	var settings SettingsResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"gemini", "antigravity"} {
+		if !slices.Contains(settings.PickerTools, tool) {
+			t.Errorf("web picker is missing %q: %v", tool, settings.PickerTools)
+		}
 	}
 }
 
@@ -247,6 +257,22 @@ func TestSettingsFileLinkRoots(t *testing.T) {
 		var host string
 		if err := json.Unmarshal(got["fileLinkHost"], &host); err != nil {
 			t.Errorf("fileLinkHost = %s, want a string", got["fileLinkHost"])
+		}
+	}
+}
+
+func TestSettingsReportsPhoneView(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		srv := NewServer(Config{ListenAddr: "127.0.0.1:0", Profile: "default", PhoneView: on})
+		srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/settings", nil))
+		var got SettingsResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || rr.Code != http.StatusOK {
+			t.Fatalf("settings: %d %v", rr.Code, err)
+		}
+		if got.PhoneView != on {
+			t.Errorf("phoneView = %v, want %v", got.PhoneView, on)
 		}
 	}
 }

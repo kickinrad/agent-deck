@@ -14,21 +14,25 @@ import (
 // deliberately excluded. Unknown protocol versions fail closed.
 type RemoteCreationCatalog struct {
 	// Legacy is controller-only state, never part of the catalog protocol.
-	Legacy      bool                             `json:"-"`
-	Defaults    map[string]bool                  `json:"defaults"`
-	Version     int                              `json:"version"`
-	Commands    map[string][]RemoteCreationField `json:"commands"`
-	Tools       []RemoteCreationTool             `json:"tools"`
-	DefaultTool string                           `json:"default_tool"`
-	Accounts    []string                         `json:"accounts"`
-	MCPs        []string                         `json:"mcps"`
-	Conductors  []RemoteCreationConductor        `json:"conductors"`
+	Legacy             bool                             `json:"-"`
+	Defaults           map[string]bool                  `json:"defaults"`
+	Version            int                              `json:"version"`
+	Commands           map[string][]RemoteCreationField `json:"commands"`
+	Tools              []RemoteCreationTool             `json:"tools"`
+	DefaultTool        string                           `json:"default_tool"`
+	KimiPermissionMode string                           `json:"kimi_permission_mode,omitempty"`
+	Accounts           []string                         `json:"accounts"`
+	MCPs               []string                         `json:"mcps"`
+	Conductors         []RemoteCreationConductor        `json:"conductors"`
 }
 
 type RemoteCreationField struct {
 	Name       string   `json:"name"`
 	Aliases    []string `json:"aliases,omitempty"`
 	TakesValue bool     `json:"takes_value"`
+	// Repeatable marks a flag that may be given more than once
+	// (--instructions-file, #3206).
+	Repeatable bool `json:"repeatable,omitempty"`
 }
 
 type RemoteCreationTool struct {
@@ -71,6 +75,7 @@ func (r *SSHRunner) FetchCreationCatalog(ctx context.Context) (*RemoteCreationCa
 		sessionLog.Warn("unsupported remote creation catalog", "output", string(data))
 		return nil, fmt.Errorf("unsupported remote creation catalog version %d; update the remote", catalog.Version)
 	}
+	catalog.sanitize()
 	return &catalog, nil
 }
 

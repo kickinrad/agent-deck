@@ -35,6 +35,7 @@ type hookPayload struct {
 	HookEventName  string          `json:"hook_event_name"`
 	SessionID      string          `json:"session_id"`
 	ConversationID string          `json:"conversation_id"`
+	ClientType     string          `json:"client_type"`
 	Source         string          `json:"source"`
 	Matcher        json.RawMessage `json:"matcher,omitempty"`
 	// Cwd is the session's working directory (PROJECT_DIR) as reported by
@@ -124,6 +125,9 @@ func rawString(raw json.RawMessage) string {
 // aborted or failed run) it is a status edge. Every other harness is
 // status-only in P1.
 func commsSpoolEdge(p hookPayload) (harness, edge, text, prompt string) {
+	if isKimiHookPayload(p) {
+		return "", "", "", ""
+	}
 	turnID := rawString(p.TurnID)
 	switch normalizeHookEventKey(p.HookEventName) {
 	case "userpromptsubmit":
@@ -346,7 +350,11 @@ type hookStatusFile struct {
 	// binds the entry's Hermes session. omitempty keeps other agents' files
 	// unchanged.
 	Platform string `json:"platform,omitempty"`
+	// ClientType identifies Kimi's native hook payload so later status readers
+	// can bind only events from the official CLI.
+	ClientType string `json:"client_type,omitempty"`
 
+	kimiOwnedSessionID string
 	// hermesOwnedSessionID is never written to the status file: it is the
 	// Hermes session id this event records as the entry's own (#2582), saved
 	// to the entry's sidecar once the event passes the generation check.
@@ -379,6 +387,24 @@ func normalizeHookEventKey(event string) string {
 
 func isStopHookEvent(event string) bool {
 	return normalizeHookEventKey(event) == "stop"
+}
+
+func isKimiHookPayload(p hookPayload) bool {
+	return strings.TrimSpace(p.ClientType) == "kimi_code_cli"
+}
+
+func mapHookEventToStatus(p hookPayload) string {
+	if isKimiHookPayload(p) {
+		switch normalizeHookEventKey(p.HookEventName) {
+		case "turnstarted":
+			return "running"
+		case "interrupt", "stopfailure":
+			return "waiting"
+		case "posttooluse", "posttoolusefailure":
+			return "running"
+		}
+	}
+	return mapEventToStatus(p.HookEventName)
 }
 
 // mapEventToStatus maps a hook event to an agent-deck status string.
@@ -490,7 +516,7 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	}
 	// Issue #2683: a Claude background/supervisor worker carries the env of
 	// whichever pane first started it; never credit its hooks to that pane.
-	if hookFromClaudeBackgroundWorker() {
+	if !isKimiHookPayload(payload) && hookFromClaudeBackgroundWorker() {
 		bgSessionID := strings.TrimSpace(payload.SessionID)
 		if bgSessionID == "" {
 			bgSessionID = strings.TrimSpace(payload.ConversationID)
@@ -555,7 +581,7 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	}
 
 	// Map event to status
-	status := mapEventToStatus(payload.HookEventName)
+	status := mapHookEventToStatus(payload)
 
 	// Special handling for Notification events: only map to "waiting" if
 	// the matcher indicates a permission prompt or elicitation dialog
@@ -592,7 +618,7 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	}
 
 	scan := doneScanResult{}
-	if isStopHookEvent(payload.HookEventName) {
+	if !isKimiHookPayload(payload) && isStopHookEvent(payload.HookEventName) {
 		scan = detectDoneSentinel(data)
 	}
 	var pi piRunInfo
@@ -605,7 +631,10 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	if claudeTurnEdge(payload) == "prompt" {
 		promptFrom = session.PromptSender(rawString(payload.Prompt))
 	}
-	writeHookStatusFull(instanceID, status, sessionID, payload.HookEventName, payload.Source, payload.Cwd, hookPayloadPlatform(payload), scan, receivedAt, pi, promptFrom)
+	writeHookStatusFull(instanceID, status, sessionID, payload.HookEventName, payload.Source, payload.Cwd, hookPayloadPlatform(payload), payload.ClientType, scan, receivedAt, pi, promptFrom)
+	if isKimiHookPayload(payload) {
+		return
+	}
 	if payload.HookEventName == "PreToolUse" {
 		// This high-frequency edge only publishes activity. Lifecycle hooks
 		// still own metadata reconciliation, costs, and Recall indexing.
@@ -832,7 +861,7 @@ func writeHookStatusWithSource(instanceID, status, sessionID, event, source, cwd
 	if len(done) > 0 {
 		scan.signal = &done[0]
 	}
-	writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, "", scan, time.Time{}, piRunInfo{}, "")
+	writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, "", "", scan, time.Time{}, piRunInfo{}, "")
 }
 
 // writeHookStatusWithScan is writeHookStatus plus the full Stop-edge scan
@@ -840,11 +869,17 @@ func writeHookStatusWithSource(instanceID, status, sessionID, event, source, cwd
 // unflushed tail persists as transcript_path so the daemon can finish the
 // scan (issue #1186 flush race).
 func writeHookStatusWithScan(instanceID, status, sessionID, event, cwd string, scan doneScanResult) {
-	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, "", scan, time.Time{}, piRunInfo{}, "")
+	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, "", "", scan, time.Time{}, piRunInfo{}, "")
 }
 
 func writeHookStatusReceivedAt(instanceID, status, sessionID, event, cwd string, scan doneScanResult, receivedAt time.Time) {
-	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, "", scan, receivedAt, piRunInfo{}, "")
+	writeHookStatusReceivedAtPlatform(instanceID, status, sessionID, event, cwd, "", scan, receivedAt)
+}
+
+// writeHookStatusReceivedAtPlatform also records the payload's platform
+// (Hermes extra.platform), used to keep delegate events from binding.
+func writeHookStatusReceivedAtPlatform(instanceID, status, sessionID, event, cwd, platform string, scan doneScanResult, receivedAt time.Time) {
+	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, platform, "", scan, receivedAt, piRunInfo{}, "")
 }
 
 // piRunInfo is what a pi extension's turn_start and turn_end say about their
@@ -867,7 +902,7 @@ func rawBool(raw json.RawMessage) bool {
 // events from binding, pi carries the pi extension's run fields, and
 // promptFrom is the sender of a tagged Claude prompt (UserPromptSubmit
 // only; "" otherwise).
-func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, platform string, scan doneScanResult, receivedAt time.Time, pi piRunInfo, promptFrom string) {
+func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, platform, clientType string, scan doneScanResult, receivedAt time.Time, pi piRunInfo, promptFrom string) {
 	if instanceID == "" || status == "" {
 		return
 	}
@@ -885,23 +920,27 @@ func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, plat
 	sessionID = strings.TrimSpace(sessionID)
 
 	statusFile := hookStatusFile{
-		Status:    status,
-		SessionID: sessionID,
-		Event:     event,
-		Source:    strings.TrimSpace(source),
-		Timestamp: time.Now().Unix(),
-		Cwd:       strings.TrimSpace(cwd),
-		ClaudePID: hookClaudeProcessPID(),
-		Platform:  platform,
-		Settles:   pi.Settles,
-		PiRunID:   pi.RunID,
-		piSource:  pi.Source,
+		Status:     status,
+		SessionID:  sessionID,
+		Event:      event,
+		Source:     strings.TrimSpace(source),
+		Timestamp:  time.Now().Unix(),
+		Cwd:        strings.TrimSpace(cwd),
+		ClaudePID:  hookClaudeProcessPID(),
+		Platform:   platform,
+		ClientType: strings.TrimSpace(clientType),
+		Settles:    pi.Settles,
+		PiRunID:    pi.RunID,
+		piSource:   pi.Source,
 
 		PromptFromID: strings.TrimSpace(promptFrom),
 	}
 	if os.Getenv("AGENTDECK_TOOL") == "hermes" && session.HermesHookRecordsOwnSession(event, platform, sessionID) {
 		statusFile.hermesOwnedSessionID = sessionID
 		statusFile.hermesPlatformKnown = strings.TrimSpace(platform) != ""
+	}
+	if os.Getenv("AGENTDECK_TOOL") == "kimi" && isKimiHookPayload(hookPayload{ClientType: clientType}) && normalizeHookEventKey(event) == "sessionstart" {
+		statusFile.kimiOwnedSessionID = sessionID
 	}
 	if scan.signal != nil {
 		statusFile.DoneStatus = scan.signal.Status
@@ -1101,14 +1140,27 @@ func writeHookStatusFileLocked(instanceID string, statusFile hookStatusFile, mut
 			return false
 		}
 		hermesCwdRoots = control.CwdRoots
+		eventKey := normalizeHookEventKey(statusFile.Event)
+		kimiEvent := statusFile.ClientType == "kimi_code_cli"
+		if mutateAnchor && statusFile.kimiOwnedSessionID != "" {
+			if err := session.WriteKimiOwnedSessionID(instanceID, statusFile.kimiOwnedSessionID, statusFile.Cwd, hermesCwdRoots); err != nil {
+				hookHandlerLog.Warn("kimi_owned_session_write_failed",
+					slog.String("instance", instanceID),
+					slog.String("error", err.Error()),
+				)
+			}
+		}
 		// StartWithMessage stays running until the agent-level completion edge.
-		if normalizeHookEventKey(statusFile.Event) == "onsessionstart" && control.InitialMessagePending {
+		if eventKey == "onsessionstart" && control.InitialMessagePending {
 			return false
+		}
+		if kimiEvent && eventKey == "sessionstart" && control.InitialMessagePending {
+			statusFile.Status = "running"
 		}
 		control.NextSequence++
 		statusFile.HookGeneration, statusFile.Sequence = generation, control.NextSequence
-		completionEvent := normalizeHookEventKey(statusFile.Event)
-		if completionEvent == "postllmcall" || completionEvent == "onsessionend" {
+		if eventKey == "postllmcall" || eventKey == "onsessionend" ||
+			(kimiEvent && (eventKey == "stop" || eventKey == "interrupt" || eventKey == "stopfailure" || eventKey == "sessionend")) {
 			control.InitialMessagePending = false
 		}
 		statusFile.InitialMessagePending = control.InitialMessagePending
@@ -1378,7 +1430,7 @@ func handleHooks(args []string) {
 	case "uninstall":
 		handleHooksUninstall()
 	case "status":
-		handleHooksStatus()
+		runHooksStatus(hooksStatusWantsJSON(args[1:]))
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown hooks subcommand: %s\n", args[0])
 		printClaudeHooksUsage(os.Stderr)
@@ -1395,11 +1447,12 @@ func printClaudeHooksUsage(w io.Writer) {
 	fmt.Fprintln(w, "  help         Show this help")
 	fmt.Fprintln(w, "  install      Install or upgrade agent-deck Claude Code hooks")
 	fmt.Fprintln(w, "  uninstall    Remove agent-deck Claude Code hooks")
-	fmt.Fprintln(w, "  status       Show current hook install status")
+	fmt.Fprintln(w, "  status       Show current hook install status (--json for machine output)")
 }
 
 func handleHooksInstall() {
 	configDir := getClaudeConfigDirForHooks()
+	session.EnsureClaudeKeepsHistory(configDir) // no-op unless [claude] keep_history = true
 	installed, err := session.InjectClaudeHooks(configDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error installing hooks: %v\n", err)
@@ -1559,7 +1612,9 @@ func handleHooksUninstall() {
 	}
 }
 
-func handleHooksStatus() {
+func handleHooksStatus() { runHooksStatus(false) }
+
+func runHooksStatus(asJSON bool) {
 	// Clean up stale hook files while checking status
 	cleanStaleHookFiles()
 
@@ -1567,7 +1622,19 @@ func handleHooksStatus() {
 	// Review round 3 (finding 2): status is read-only. It never touches
 	// settings.json; the self-heal runs at daemon start and on an explicit
 	// `hooks install`, and only from a binary in a known install directory.
-	printClaudeHooksStatus(os.Stdout, session.ClaudeHooksStatus(configDir, Version))
+	report := session.ClaudeHooksStatus(configDir, Version)
+	if asJSON {
+		st := hooksStatusJSON{Kind: "claude", State: "not-installed", Config: filepath.Join(configDir, "settings.json"), Version: report.Version, Details: report.Problems()}
+		switch {
+		case report.Installed && len(st.Details) == 0:
+			st.State = "installed"
+		case report.Present:
+			st.State = "needs-reinstall"
+		}
+		printHooksStatusJSON(st)
+		return
+	}
+	printClaudeHooksStatus(os.Stdout, report)
 	if config, err := session.LoadUserConfig(); err == nil && config != nil {
 		feeds := session.UsageFeedStatuses(config)
 		now := time.Now()

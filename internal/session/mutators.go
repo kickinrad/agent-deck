@@ -16,20 +16,21 @@ import (
 // Field names accepted by SetField. Kept as raw strings to match the
 // `agent-deck session set <field>` CLI surface verbatim.
 const (
-	FieldTitle             = "title"
-	FieldPath              = "path"
-	FieldCommand           = "command"
-	FieldTool              = "tool"
-	FieldWrapper           = "wrapper"
-	FieldChannels          = "channels"
-	FieldPlugins           = "plugins"
-	FieldExtraArgs         = "extra-args"
-	FieldColor             = "color"
-	FieldNotes             = "notes"
-	FieldClaudeSessionID   = "claude-session-id"
-	FieldGeminiSessionID   = "gemini-session-id"
-	FieldOpenCodeSessionID = "opencode-session-id"
-	FieldCodexSessionID    = "codex-session-id"
+	FieldTitle                = "title"
+	FieldPath                 = "path"
+	FieldCommand              = "command"
+	FieldTool                 = "tool"
+	FieldWrapper              = "wrapper"
+	FieldChannels             = "channels"
+	FieldPlugins              = "plugins"
+	FieldExtraArgs            = "extra-args"
+	FieldColor                = "color"
+	FieldNotes                = "notes"
+	FieldClaudeSessionID      = "claude-session-id"
+	FieldGeminiSessionID      = "gemini-session-id"
+	FieldAntigravitySessionID = "antigravity-session-id"
+	FieldOpenCodeSessionID    = "opencode-session-id"
+	FieldCodexSessionID       = "codex-session-id"
 	// FieldToolSessionID binds a custom [tools.*] conversation id so restart
 	// after reboot can pass resume_flag <id>. Alias of the tool_data key
 	// generic_session_id.
@@ -54,6 +55,11 @@ const (
 	// clears the override (back to group/global resolution). See
 	// Instance.EffectiveContextLevel.
 	FieldContextLevel = "context-level"
+	// FieldInstructionsFile replaces the per-session list of instruction
+	// files (issue #3206): comma-separated absolute paths (~ and $VAR
+	// expanded); empty clears. Read at every spawn and appended to the
+	// identity block. See instructions_files.go.
+	FieldInstructionsFile = "instructions-file"
 	// FieldPromptSuggestions persists the per-session override for Claude
 	// Code prompt suggestions: children-off, on or off. Empty clears it (back
 	// to the profile/[launch] config). See prompt_suggestions.go.
@@ -89,6 +95,7 @@ var ValidMutableFields = []string{
 	FieldNotes,
 	FieldClaudeSessionID,
 	FieldGeminiSessionID,
+	FieldAntigravitySessionID,
 	FieldOpenCodeSessionID,
 	FieldCodexSessionID,
 	FieldToolSessionID,
@@ -101,6 +108,7 @@ var ValidMutableFields = []string{
 	FieldPin,
 	FieldModel,
 	FieldContextLevel,
+	FieldInstructionsFile,
 	FieldPromptSuggestions,
 	FieldWaitTimeout,
 	FieldFavorite,
@@ -126,7 +134,7 @@ const (
 func RestartPolicyFor(field string) FieldRestartPolicy {
 	switch field {
 	case FieldCommand, FieldWrapper, FieldTool, FieldChannels, FieldPlugins, FieldExtraArgs, FieldPath,
-		FieldSkipPermissions, FieldAutoMode, FieldAccount, FieldModel, FieldContextLevel, FieldPromptSuggestions,
+		FieldSkipPermissions, FieldAutoMode, FieldAccount, FieldModel, FieldContextLevel, FieldInstructionsFile, FieldPromptSuggestions,
 		// Resume flags are baked into the next spawn command.
 		FieldToolSessionID:
 		return FieldRestartRequired
@@ -165,6 +173,13 @@ func normalizeToolSessionID(field, value string) (string, error) {
 			return "", &MutationError{
 				Field: field,
 				Msg:   fmt.Sprintf("invalid codex session id %q — expected UUID format", trimmed),
+			}
+		}
+	case FieldAntigravitySessionID:
+		if !antigravitySessionIDPattern.MatchString(trimmed) {
+			return "", &MutationError{
+				Field: field,
+				Msg:   fmt.Sprintf("invalid antigravity session id %q — expected a shell-safe identifier", trimmed),
 			}
 		}
 	}
@@ -386,6 +401,23 @@ func SetField(inst *Instance, field, value string, extraArgsTokens []string) (ol
 		inst.GeminiDetectedAt = time.Now()
 		postCommit = makeSessionEnvPostCommit(inst, "GEMINI_SESSION_ID", value)
 
+	case FieldAntigravitySessionID:
+		oldValue = inst.AntigravitySessionID
+		normalized, err := normalizeToolSessionID(field, value)
+		if err != nil {
+			return oldValue, nil, err
+		}
+		inst.AntigravitySessionID = normalized
+		if normalized == "" {
+			inst.AntigravityDetectedAt = time.Time{}
+			inst.antigravitySessionCleared = true
+		} else {
+			inst.AntigravityDetectedAt = time.Now()
+			inst.antigravitySessionCleared = false
+		}
+		inst.persistAntigravitySessionBinding(normalized, inst.AntigravityDetectedAt)
+		postCommit = makeSessionEnvPostCommit(inst, "ANTIGRAVITY_SESSION_ID", normalized)
+
 	case FieldOpenCodeSessionID:
 		oldValue = inst.OpenCodeSessionID
 		normalized, err := normalizeToolSessionID(field, value)
@@ -537,6 +569,17 @@ func SetField(inst *Instance, field, value string, extraArgsTokens []string) (ol
 			}
 			inst.ContextLevel = norm
 		}
+
+	case FieldInstructionsFile:
+		// #3206: the value replaces the whole list; empty clears it.
+		// Restart-required — the files are read into the identity block at
+		// the next spawn.
+		oldValue = strings.Join(inst.InstructionsFiles, ",")
+		files, perr := NormalizeInstructionsFiles([]string{value})
+		if perr != nil {
+			return oldValue, nil, &MutationError{Field: field, Msg: perr.Error()}
+		}
+		inst.InstructionsFiles = files
 
 	case FieldPromptSuggestions:
 		// Restart-required: the setting is an env var in the spawn command.

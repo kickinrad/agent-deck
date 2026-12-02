@@ -6,6 +6,8 @@
 
 Manage agent-deck instances running on remote SSH servers from your local terminal. Remote sessions report coarse live status and use the same nested group layout as local sessions; remote groups can be collapsed, and `K`/`J` reorder sessions within a remote group. Session identity includes its location, so the same title can safely exist locally and on different remote host/path pairs.
 
+Fresh, unselected remote sessions use bold titles for running and waiting sessions and underlined titles for errors, matching local rows.
+
 ```bash
 # Register a remote
 agent-deck remote add dev user@dev-box
@@ -117,6 +119,12 @@ server's VAPID key, and keeps the subscription across reloads; notifications
 only fire while the tab is unfocused. The switch is hidden when the server runs
 without `--push` or the browser has no Push API. Push needs a secure context:
 `http://127.0.0.1` or `localhost`, or HTTPS (for example Tailscale Serve).
+
+On a touch-only device (a phone, or a tablet without a mouse) the session
+terminal is a cropped view of the shared tmux window: it does not resize the
+window for desktop viewers of the same session. This needs tmux 3.2 or newer
+on the session's socket. On an older tmux the touch device sizes the window
+like any other viewer.
 
 The browser UI includes the live Command Center, session terminal, costs, archive, and settings views. See [Command Center](../../docs/COMMAND-CENTER.md) for the fleet view; use `--read-only` when browser clients should not mutate sessions.
 

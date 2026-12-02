@@ -15,7 +15,7 @@ import (
 // fakeMutator is a test double for SessionMutator that delegates to function fields.
 // If a function field is nil, the method returns an error indicating it is unconfigured.
 type fakeMutator struct {
-	createSessionFn    func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error)
+	createSessionFn    func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error)
 	startSessionFn     func(id string) error
 	stopSessionFn      func(id string) error
 	restartSessionFn   func(id string) error
@@ -37,11 +37,11 @@ type fakeMutator struct {
 	finishWorktreeFn   func(id string, opts WorktreeFinishOptions) (WorktreeFinishResult, error)
 }
 
-func (f *fakeMutator) CreateSession(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+func (f *fakeMutator) CreateSession(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 	if f.createSessionFn == nil {
 		return "", fmt.Errorf("createSession not configured")
 	}
-	return f.createSessionFn(title, tool, projectPath, groupPath, modelID, reasoningEffort)
+	return f.createSessionFn(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode)
 }
 
 func (f *fakeMutator) StartSession(id string) error {
@@ -217,7 +217,7 @@ func TestSessionsCollectionPOSTCreatesSession(t *testing.T) {
 	srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
 	var gotGroup string
 	srv.mutator = &fakeMutator{
-		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 			gotGroup = groupPath
 			return "new-id", nil
 		},
@@ -249,7 +249,7 @@ func TestSessionsCollectionPOSTForwardsModelID(t *testing.T) {
 
 	var gotModel string
 	srv.mutator = &fakeMutator{
-		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 			gotModel = modelID
 			return "new-id", nil
 		},
@@ -269,6 +269,89 @@ func TestSessionsCollectionPOSTForwardsModelID(t *testing.T) {
 	}
 }
 
+func TestSessionsCollectionPOSTCreatesKimiSession(t *testing.T) {
+	srv := NewServer(Config{
+		ListenAddr:   "127.0.0.1:0",
+		WebMutations: true,
+	})
+	srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
+
+	var gotTool, gotModel string
+	srv.mutator = &fakeMutator{
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
+			gotTool = tool
+			gotModel = modelID
+			return "kimi-id", nil
+		},
+	}
+
+	body := strings.NewReader(`{"title":"Kimi web","tool":"kimi","projectPath":"/tmp","modelId":"kimi-code/kimi-for-coding"}`)
+	req := newLocalRequest(http.MethodPost, "/api/sessions", body)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusCreated, rr.Code, rr.Body.String())
+	}
+	if gotTool != "kimi" {
+		t.Fatalf("tool = %q, want kimi", gotTool)
+	}
+	if gotModel != "kimi-code/kimi-for-coding" {
+		t.Fatalf("modelID = %q, want kimi-code/kimi-for-coding", gotModel)
+	}
+	if !strings.Contains(rr.Body.String(), `"sessionId":"kimi-id"`) {
+		t.Fatalf("expected Kimi session id in response, got: %s", rr.Body.String())
+	}
+}
+
+func TestSessionsCollectionPOSTForwardsKimiPermissionMode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "explicit always ask",
+			body: `{"title":"Kimi web","tool":"kimi","projectPath":"/tmp","kimiPermissionMode":"always-ask"}`,
+			want: session.KimiPermissionAlwaysAsk,
+		},
+		{
+			name: "omitted override",
+			body: `{"title":"Kimi web","tool":"kimi","projectPath":"/tmp"}`,
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(Config{
+				ListenAddr:   "127.0.0.1:0",
+				WebMutations: true,
+			})
+			srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
+
+			var gotMode string
+			srv.mutator = &fakeMutator{
+				createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
+					gotMode = kimiPermissionMode
+					return "kimi-id", nil
+				},
+			}
+
+			req := newLocalRequest(http.MethodPost, "/api/sessions", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusCreated {
+				t.Fatalf("expected status %d, got %d: %s", http.StatusCreated, rr.Code, rr.Body.String())
+			}
+			if gotMode != tc.want {
+				t.Fatalf("kimiPermissionMode = %q, want %q", gotMode, tc.want)
+			}
+		})
+	}
+}
+
 func TestSessionsCollectionPOSTForwardsReasoningEffort(t *testing.T) {
 	srv := NewServer(Config{
 		ListenAddr:   "127.0.0.1:0",
@@ -278,7 +361,7 @@ func TestSessionsCollectionPOSTForwardsReasoningEffort(t *testing.T) {
 
 	var gotEffort string
 	srv.mutator = &fakeMutator{
-		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 			gotEffort = reasoningEffort
 			return "new-id", nil
 		},
@@ -305,7 +388,7 @@ func TestSessionsCollectionPOSTRejectsInvalidReasoningEffort(t *testing.T) {
 	})
 	srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
 	srv.mutator = &fakeMutator{
-		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 			t.Fatal("mutator called for invalid reasoning effort")
 			return "", nil
 		},
@@ -900,6 +983,32 @@ func TestSessionPatchUpdatesTitle(t *testing.T) {
 	}
 }
 
+// A rename onto a title another session holds at the same location is the
+// CLI's ALREADY_EXISTS refusal: 409, not a 500 and not a silent 200.
+func TestSessionPatchTitleTakenIsConflict(t *testing.T) {
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0", WebMutations: true})
+	srv.menuData = &fakeMenuDataLoader{snapshot: &MenuSnapshot{}}
+	srv.mutator = &fakeMutator{
+		updateSessionFn: func(id string, updates map[string]string) ([]string, bool, error) {
+			return nil, false, &session.TitleConflictError{Title: updates["title"], Location: session.LocalLocation("/tmp/alpha"), ConflictID: "sess-000"}
+		},
+	}
+
+	req := newLocalRequest(http.MethodPatch, "/api/sessions/sess-001", strings.NewReader(`{"title":"Alpha API"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusConflict, rr.Code, rr.Body.String())
+	}
+	for _, want := range []string{`"code":"ALREADY_EXISTS"`, `session with title \"Alpha API\" already exists at`, `(id: sess-000)`} {
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("body %s lacks %s", rr.Body.String(), want)
+		}
+	}
+}
+
 func TestSessionPatchForwardsAllSupportedFields(t *testing.T) {
 	srv := NewServer(Config{
 		ListenAddr:   "127.0.0.1:0",
@@ -1283,7 +1392,7 @@ func TestSessionsCollectionPOSTForwardsGroupPath(t *testing.T) {
 
 	var gotGroup string
 	srv.mutator = &fakeMutator{
-		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort string) (string, error) {
+		createSessionFn: func(title, tool, projectPath, groupPath, modelID, reasoningEffort, kimiPermissionMode string) (string, error) {
 			gotGroup = groupPath
 			return "new-id", nil
 		},

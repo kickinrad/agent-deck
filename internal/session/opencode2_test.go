@@ -135,7 +135,7 @@ func TestOpenCode2RemoteDisplayIdentity(t *testing.T) {
 		{"opencode", "", "opencode"},
 		{"claude", "opencode2", "claude"},
 	} {
-		payload, err := json.Marshal(map[string]string{"tool": tc.tool, "command": tc.command})
+		payload, err := json.Marshal(map[string]string{"id": "oc2-1", "tool": tc.tool, "command": tc.command})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,6 +187,36 @@ fi
 		t.Fatal(err)
 	}
 	return string(calls)
+}
+
+func TestOpenCode2FreshLaunchCreatesSessionWithoutOverrides(t *testing.T) {
+	isolateOpenCodeConfig(t, "opencode")
+	inst := NewInstanceWithTool("fork-probe", t.TempDir(), "opencode2")
+	command := inst.buildOpenCodeCommand(inst.Command)
+	calls := runOpenCode2Launch(t, inst, command, `{"id":"ses_fork_probe"}`, false)
+	want := []string{"api\tsession.create", `"title":"fork-probe"`, "CALL\t-s\tses_fork_probe"}
+	for _, arg := range want {
+		if !strings.Contains(calls, arg) {
+			t.Errorf("launch missing %q:\n%s", arg, calls)
+		}
+	}
+}
+
+func TestOpenCode2FreshLaunchWithoutOverridesOnTarget(t *testing.T) {
+	isolateOpenCodeConfig(t, "opencode")
+	for _, target := range []string{"ssh", "sandbox"} {
+		t.Run(target, func(t *testing.T) {
+			inst := NewInstanceWithTool("target", t.TempDir(), "opencode2")
+			if target == "ssh" {
+				inst.SSHHost = "devbox"
+			} else {
+				inst.Sandbox = &SandboxConfig{Enabled: true}
+			}
+			if got := inst.buildOpenCodeV2Command(inst.Command); got != "opencode2" {
+				t.Fatalf("launch = %q, want bare opencode2", got)
+			}
+		})
+	}
 }
 
 func TestOpenCode2FreshLaunchAppliesOptions(t *testing.T) {
@@ -353,7 +383,7 @@ func TestOpenCode2DiscoveryUsesSelectedLauncherAndNestedAPITimes(t *testing.T) {
 	project := t.TempDir()
 	bin := t.TempDir()
 	marker := filepath.Join(bin, "args")
-	response := fmt.Sprintf(`{"data":[{"id":"ses_child","parentID":"ses_parent","location":{"directory":%q},"time":{"created":1000,"updated":2000}},{"id":"ses_v2","location":{"directory":%q},"time":{"created":1000,"updated":2000}}],"cursor":{}}`, project, project)
+	response := fmt.Sprintf(`{"data":{"id":"ses_v2","location":{"directory":%q},"time":{"created":1000,"updated":2000}}}`, project)
 	stub := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %s\nprintf '%%s\\n' %s\n", shellescape.Quote(marker), shellescape.Quote(response))
 	if err := os.WriteFile(filepath.Join(bin, "opencode2"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
@@ -372,7 +402,7 @@ func TestOpenCode2DiscoveryUsesSelectedLauncherAndNestedAPITimes(t *testing.T) {
 		t.Fatal("discovered v2 session must enable fork and quick fork")
 	}
 	args, err := os.ReadFile(marker)
-	if err != nil || !strings.Contains(string(args), "session.list") || !strings.Contains(string(args), "directory="+project) {
+	if err != nil || !strings.Contains(string(args), "session.get") || !strings.Contains(string(args), "sessionID=ses_v2") {
 		t.Fatalf("API args: %s, error %v", args, err)
 	}
 	// The same directory queried through v1 must not receive v2's cached IDs.

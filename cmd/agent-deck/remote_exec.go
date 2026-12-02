@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // remoteCommandArgs accepts only commands with a meaningful server-side scope.
@@ -33,6 +34,14 @@ func remoteCommandArgs(args []string) ([]string, error) {
 			if len(args) > 1 {
 				switch args[1] {
 				case "show", "output", "send", "send-status", "image-upload", "start", "stop", "restart", "fork", "archive", "unarchive", "set", "context", "metrics", "viewers", "annotate":
+					return append([]string(nil), args...), nil
+				case "send-keys":
+					// One key or one literal text per call: how the app's
+					// Stop button (Escape) and its workflow keys reach a
+					// session on a remote.
+					if err := validateRemoteSendKeysArgs(args[2:]); err != nil {
+						return nil, err
+					}
 					return append([]string(nil), args...), nil
 				case "queue":
 					if remoteQueueArgs(args) {
@@ -77,7 +86,9 @@ func remoteCommandArgs(args []string) ([]string, error) {
 		case "group":
 			if len(args) > 1 {
 				switch args[1] {
-				case "list", "reorder":
+				// show is read-only: voice reads a remote group's
+				// default folder before it asks to launch there.
+				case "list", "reorder", "show":
 					return append([]string(nil), args...), nil
 				}
 			}
@@ -99,6 +110,18 @@ func remoteCommandArgs(args []string) ([]string, error) {
 				return nil, err
 			}
 			return append([]string(nil), args...), nil
+		case "voice":
+			// Read-only snapshot of the remote's voice state (`voice state
+			// [--json]`): the Mac app reads it when it starts following a
+			// host. relay, mirror-in and result-publish never travel.
+			if len(args) > 1 && args[1] == "state" {
+				for _, a := range args[2:] {
+					if a != "--json" && a != "-json" {
+						return nil, fmt.Errorf("unsupported option %q for remote voice state (only --json)", a)
+					}
+				}
+				return append([]string(nil), args...), nil
+			}
 		case "recall":
 			// Read-only forwards over the remote's own index; the option
 			// set is closed (remoteRecallOptions) so a delivery (--into),
@@ -110,6 +133,65 @@ func remoteCommandArgs(args []string) ([]string, error) {
 		}
 	}
 	return nil, fmt.Errorf("unsupported remote command %q; run 'agent-deck remote' for supported commands", strings.Join(args, " "))
+}
+
+// remoteSendKeysOptions is the closed option set forwarded for `session
+// send-keys`. true marks an option that takes a value. --stream is left out:
+// it reads a key stream from the caller's stdin for the TUI's insert mode,
+// which opens its own connection.
+var remoteSendKeysOptions = map[string]bool{"text": true, "named-key": true, "enter": false, "primary": false, "json": false, "q": false}
+
+// validateRemoteSendKeysArgs checks the arguments of `session send-keys`
+// before they are forwarded: one session and the documented one-shot options.
+// "--" ends the options; what follows it counts as positional.
+// A help request passes through so the remote's own usage text answers.
+func validateRemoteSendKeysArgs(args []string) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") { //nolint:gosec // G602: guarded by len(args) == 1
+		return nil
+	}
+	sessions := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			// End of options, as the local command parses it: everything
+			// after it is positional, so "-- -worker" names a session.
+			sessions += len(args) - i - 1
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			sessions++
+			continue
+		}
+		name, value, inline := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if name == "stream" {
+			return errors.New("unsupported remote command: session send-keys --stream is not forwarded; send one --text, --named-key or --enter per call")
+		}
+		takesValue, known := remoteSendKeysOptions[name]
+		if !known {
+			return fmt.Errorf("unsupported option %q for remote session send-keys", arg)
+		}
+		if !takesValue {
+			if inline {
+				return fmt.Errorf("option --%s takes no value", name)
+			}
+			continue
+		}
+		if !inline {
+			rest := args[i+1:]
+			if len(rest) == 0 {
+				return fmt.Errorf("option --%s needs a value", name)
+			}
+			value = rest[0]
+			i++
+		}
+		if value == "" {
+			return fmt.Errorf("option --%s needs a value", name)
+		}
+	}
+	if sessions != 1 {
+		return fmt.Errorf("remote session send-keys expects 1 session, got %d", sessions)
+	}
+	return nil
 }
 
 // remoteSwitchOptions is the closed option set forwarded for each switch verb.
@@ -335,7 +417,8 @@ func wantsJSON(args []string) bool {
 func handleRemoteExec(name string, args []string) {
 	code, err := runRemoteExec(name, args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
+		// The error may quote the remote's own text.
+		fmt.Fprintln(os.Stderr, "Error:", termtext.CleanLines(err.Error()))
 	}
 	if code != 0 {
 		exitCLI(code)
@@ -370,8 +453,14 @@ func runRemoteExec(name string, args []string) (int, error) {
 	runner := session.NewSSHRunner(name, rc)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Everything the remote prints reaches the terminal through
+	// terminalSafe (pipes and files get it unchanged).
+	safeOut, flushOut := terminalSafe(os.Stdout)
+	safeErr, flushErr := terminalSafe(os.Stderr)
+	defer flushErr()
+	defer flushOut()
 	if publish {
-		return runRemotePublishIO(ctx, runner, name, publishPayload, os.Stdout, os.Stderr, args)
+		return runRemotePublishIO(ctx, runner, name, publishPayload, safeOut, safeErr, args)
 	}
 	if remoteGuardedSend(args) {
 		if err := requireRemoteGuardSupport(ctx, runner, name); err != nil {
@@ -379,7 +468,7 @@ func runRemoteExec(name string, args []string) (int, error) {
 		}
 	}
 	if isRemoteReadCapability(args) {
-		return runRemoteRead(ctx, runner, name, input, args)
+		return runRemoteReadIO(ctx, runner, name, input, safeOut, safeErr, args)
 	}
 	interactive, err := preflightRemoteCreationMode(ctx, runner, args)
 	if err != nil {
@@ -396,8 +485,8 @@ func runRemoteExec(name string, args []string) (int, error) {
 	// clear line instead of raw remote output. annotate also buffers stdout:
 	// the older remote prints its session usage there, which must not reach
 	// a --json caller.
-	var stdout io.Writer = os.Stdout
-	var stderr io.Writer = os.Stderr
+	var stdout = safeOut
+	var stderr = safeErr
 	var capturedOut, capturedErr bytes.Buffer
 	if isSessionMetricsArgs(args) || isSessionPrimerArgs(args) || isSessionAnnotateArgs(args) || isRecallArgs(args) || isRemoteLimitsArgs(args) || isSessionQueueArgs(args) {
 		stderr = &capturedErr
@@ -462,8 +551,8 @@ func runRemoteExec(name string, args []string) (int, error) {
 	if remoteFailed {
 		outBytes, errBytes = relabelRemotePluginsOff(name, rc.Host, args, exitErr.ExitCode(), outBytes, errBytes)
 	}
-	_, _ = os.Stdout.Write(outBytes)
-	_, _ = os.Stderr.Write(errBytes)
+	_, _ = safeOut.Write(outBytes)
+	_, _ = safeErr.Write(errBytes)
 	if remoteFailed {
 		return exitErr.ExitCode(), nil // SSH already forwarded the diagnostic.
 	}

@@ -53,7 +53,7 @@ func (i *Instance) buildPiForkCommandForTarget(target *Instance, baseCommand str
 func SupportsNativeFork(tool string) bool {
 	tool = CanonicalToolName(tool)
 	return IsClaudeCompatible(tool) || tool == "pi" || tool == "opencode" ||
-		IsCodexCompatible(tool) || tool == "omp"
+		IsCodexCompatible(tool) || tool == "omp" || tool == "antigravity"
 }
 
 // CanFork returns true if this session currently has the source state needed
@@ -62,6 +62,12 @@ func (i *Instance) CanFork() bool {
 	// Gemini CLI doesn't support forking
 	if i.Tool == "gemini" {
 		return false
+	}
+
+	// Antigravity CLI sessions fork from a bound or explicit --conversation ID
+	// via `agy --conversation <id>` + `/fork`.
+	if i.Tool == "antigravity" {
+		return i.CanForkAntigravity()
 	}
 
 	// DeepSeek Harness 0.1.0-rc.6 has no fork/branch command: the launcher owns
@@ -397,6 +403,7 @@ func (i *Instance) createForkedClaudeInstance(
 		projectPath = opts.WorkDir
 	}
 	forked := NewInstance(newTitle, projectPath)
+	forked.InstructionsFiles = append([]string(nil), i.InstructionsFiles...) // #3206: a fork keeps its source's instruction files
 	forked.Account = i.Account
 	if newGroupPath != "" {
 		forked.GroupPath = newGroupPath
@@ -491,6 +498,8 @@ func (i *Instance) CreateForkedInstanceForToolUnder(newTitle, newGroupPath strin
 		forked, cmd, err = i.CreateForkedOMPInstanceWithOptions(newTitle, newGroupPath, opts)
 	case IsCodexCompatible(i.Tool):
 		forked, cmd, err = i.CreateForkedCodexInstanceWithOptions(newTitle, newGroupPath, opts)
+	case i.Tool == "antigravity":
+		forked, cmd, err = i.CreateForkedAntigravityInstanceWithOptions(newTitle, newGroupPath, opts)
 	default:
 		return i.createForkedClaudeInstance(newTitle, newGroupPath, opts, parent)
 	}
@@ -519,6 +528,7 @@ func (i *Instance) CreateForkedPiInstanceWithOptions(
 	}
 
 	forked := NewInstance(newTitle, projectPath)
+	forked.InstructionsFiles = append([]string(nil), i.InstructionsFiles...) // #3206: a fork keeps its source's instruction files
 	if newGroupPath != "" {
 		forked.GroupPath = newGroupPath
 	} else {
@@ -605,7 +615,16 @@ func (i *Instance) buildCodexForkCommandForTarget(target *Instance, baseCommand 
 		}
 		envPrefix += "CODEX_HOME=" + shellescape.Quote(codexHome) + " "
 	}
-	return envPrefix + fmt.Sprintf("%s%s%s%s fork %s", command, yoloFlag, modelFlag, reasoningFlag, shellescape.Quote(i.CodexSessionID)), nil
+	// A codex fork's first spawn carries only AGENTDECK_IDENTITY_FILE, no
+	// developer_instructions (its later restarts do carry them). A fork with
+	// instruction files (#3206) gets the override on this spawn too, so its
+	// standing instructions reach the model from the start; without them the
+	// command is unchanged.
+	identityFlag := ""
+	if len(target.InstructionsFiles) > 0 {
+		identityFlag = target.codexIdentityFlag(target.codexHomeForCommand(command), target.EffectiveWorkingDir())
+	}
+	return envPrefix + fmt.Sprintf("%s%s%s%s%s fork %s", command, yoloFlag, modelFlag, reasoningFlag, identityFlag, shellescape.Quote(i.CodexSessionID)), nil
 }
 
 // CreateForkedCodexInstanceWithOptions creates a forked Codex instance. Mirrors
@@ -621,6 +640,7 @@ func (i *Instance) CreateForkedCodexInstanceWithOptions(
 	}
 
 	forked := NewInstance(newTitle, projectPath)
+	forked.InstructionsFiles = append([]string(nil), i.InstructionsFiles...) // #3206: a fork keeps its source's instruction files
 	if newGroupPath != "" {
 		forked.GroupPath = newGroupPath
 	} else {

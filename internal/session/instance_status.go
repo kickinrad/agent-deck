@@ -58,7 +58,13 @@ func (i *Instance) hookHeldByTerminalEventLocked() bool {
 }
 
 func hookFastPathFreshnessForTool(tool, hookStatus string) time.Duration {
-	if !IsCodexCompatible(tool) {
+	return hookFastPathFreshness(IsCodexCompatible(tool), hookStatus)
+}
+
+// hookFastPathFreshness is hookFastPathFreshnessForTool for a caller that
+// already knows whether the tool is Codex-compatible (a status pass).
+func hookFastPathFreshness(codexCompatible bool, hookStatus string) time.Duration {
+	if !codexCompatible {
 		return hookFastPathWindow
 	}
 
@@ -96,11 +102,11 @@ func hookFastPathFreshnessForTool(tool, hookStatus string) time.Duration {
 //   - A dead pane (#{pane_dead}) means the command already exited.
 //   - A snapshot taken before this instance's last start describes a previous
 //     same-name session (kill+recreate within the TTL), not this one.
-func (i *Instance) shellForegroundRunning() bool {
+func (i *Instance) shellForegroundRunning(pass *StatusUpdatePass) bool {
 	if i.tmuxSession == nil {
 		return false
 	}
-	cfg, _ := LoadUserConfig()
+	cfg := pass.UserConfig()
 	if cfg == nil || !cfg.Status.ShellRunningIndicator {
 		return false
 	}
@@ -130,9 +136,56 @@ func (i *Instance) shellForegroundRunning() bool {
 //     session has a non-zero lastStartTime and must surface as error
 //     (lifecycle_regression_test.go phase5).
 //  3. The status is still the pristine post-add state (idle or starting).
+//
+// A session reloaded from storage (every CLI call, the web server, the TUI
+// after a restart) qualifies through storedNeverStarted instead of (1).
 func (i *Instance) neverStarted() bool {
-	return i.addedThisProcess && i.lastStartTime.IsZero() &&
-		(i.Status == StatusIdle || i.Status == StatusStarting)
+	if !i.lastStartTime.IsZero() {
+		return false
+	}
+	if i.addedThisProcess {
+		return i.Status == StatusIdle || i.Status == StatusStarting
+	}
+	return i.storedNeverStarted()
+}
+
+// storedNeverStarted reports whether a session reloaded from storage carries
+// no durable trace of ever having run (caller holds i.mu). Without it, a
+// session added by one process and read by another (`add` then `list`, the
+// web menu, the phone) turned from idle into error/unknown-exit once the
+// grace period passed, and that error was then written back to storage.
+//
+// Every one of these must be empty: the persisted start stamp
+// (LastStartedAt, written by every Start/Restart since #1704), an attach
+// (LastAccessedAt), durable agent activity, a hook record and every
+// tool conversation id. A session that ran under a binary older than the
+// start stamp still carries one of the others, so it keeps its error.
+// The stored status must still be the pristine post-add one (idle or
+// starting): a stored error with no start stamp is a start that failed
+// before tmux existed (spawn failure, failed queued start), which must
+// stay error.
+func (i *Instance) storedNeverStarted() bool {
+	if i.Status != StatusIdle && i.Status != StatusStarting {
+		return false
+	}
+	if !i.LastStartedAt.IsZero() || !i.LastAccessedAt.IsZero() {
+		return false
+	}
+	if !i.lastActivityAt.IsZero() && i.lastActivityAt.After(i.CreatedAt) {
+		return false
+	}
+	if i.hookStatus != "" || !i.hookLastUpdate.IsZero() {
+		return false
+	}
+	for _, id := range []string{
+		i.ClaudeSessionID, i.GeminiSessionID, i.OpenCodeSessionID, i.CodexSessionID,
+		i.PiSessionID, i.CopilotSessionID, i.GenericSessionID,
+	} {
+		if id != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // UpdateStatus updates the session status by checking tmux.
@@ -188,11 +241,17 @@ func (i *Instance) LiveStatusPrior() (status Status, flipPending bool, sampled b
 }
 
 // shouldDebounceTmuxFlipForTool is deliberately narrower than HookStatusTool:
-// pi has hooks (#2222) but is excluded here on purpose, like shell and "".
+// pi has hooks (#2222) but is excluded here on purpose, like shell.
 // The call site in updateStatus explains why.
 func shouldDebounceTmuxFlipForTool(tool string) bool {
-	return tool == "" || IsClaudeCompatible(tool) || IsCodexCompatible(tool) ||
-		tool == "gemini" || tool == "hermes" || tool == "cursor"
+	return shouldDebounceTmuxFlipForPass(nil, tool)
+}
+
+// shouldDebounceTmuxFlipForPass is shouldDebounceTmuxFlipForTool answered
+// from the pass's config (a nil pass reads it per call, as before).
+func shouldDebounceTmuxFlipForPass(pass *StatusUpdatePass, tool string) bool {
+	return tool == "" || pass.IsClaudeCompatible(tool) || pass.IsCodexCompatible(tool) ||
+		tool == "gemini" || tool == "hermes" || tool == "kimi" || tool == "cursor"
 }
 
 // setCodexGenerationEvidence copies the durable notify edge pair into the
@@ -299,6 +358,12 @@ func (i *Instance) invalidateCodexCompletionOnRunning() {
 // applyTerminatedPaneStatus, which drops i.mu around the query. This method is
 // safe to call under i.mu only when i.tmuxSession is nil (no subprocess runs).
 func (i *Instance) terminatedPaneStatus() Status {
+	return i.terminatedPaneStatusFor(nil)
+}
+
+// terminatedPaneStatusFor is terminatedPaneStatus answering the tool checks
+// from pass's config (nil: read per call).
+func (i *Instance) terminatedPaneStatusFor(pass *StatusUpdatePass) Status {
 	exitCode, haveExitCode := 0, false
 	if i.tmuxSession != nil {
 		exitCode, haveExitCode = i.tmuxSession.PaneDeadExitStatus()
@@ -306,7 +371,7 @@ func (i *Instance) terminatedPaneStatus() Status {
 	if !haveExitCode {
 		exitCode, haveExitCode = i.trackedCommandExitReceipt()
 	}
-	status, substate := classifyTerminatedPane(exitCode, haveExitCode, i.Tool, i.hookStatus)
+	status, substate := classifyTerminatedPaneFor(pass, exitCode, haveExitCode, i.Tool, i.hookStatus)
 	status, substate = i.classifyCustomCommandExit(status, substate, exitCode, haveExitCode)
 	i.terminatedPaneSubstate = substate
 	i.setTerminatedPaneExitCode(exitCode, haveExitCode)
@@ -327,13 +392,14 @@ func (i *Instance) terminatedPaneStatus() Status {
 // Stop()), so the stopped-state guard is re-evaluated after reacquiring: a
 // session the user stopped mid-query must not be clobbered with error/stopped.
 func (i *Instance) applyTerminatedPaneStatus() {
-	i.applyTerminatedPaneStatusOf(i.tmuxSession)
+	i.applyTerminatedPaneStatusOf(nil, i.tmuxSession)
 }
 
 // applyTerminatedPaneStatusOf is applyTerminatedPaneStatus with the tmux
 // session to ask for the exit status; nil skips that probe, for a session a
-// listing already proved gone (no pane left to hold an exit status).
-func (i *Instance) applyTerminatedPaneStatusOf(tmuxSession *tmux.Session) {
+// listing already proved gone (no pane left to hold an exit status). pass
+// answers the tool checks from its config (nil: read per call).
+func (i *Instance) applyTerminatedPaneStatusOf(pass *StatusUpdatePass, tmuxSession *tmux.Session) {
 	tool := i.Tool
 	receiptPath := i.trackedCommandExitReceiptPath()
 	paneDeadExitStatus := i.paneDeadExitStatusForTest
@@ -350,7 +416,7 @@ func (i *Instance) applyTerminatedPaneStatusOf(tmuxSession *tmux.Session) {
 	if !haveExitCode && receiptPath != "" {
 		exitCode, haveExitCode = readCommandExitReceipt(receiptPath)
 	}
-	status, substate := classifyTerminatedPane(exitCode, haveExitCode, tool, hookStatus)
+	status, substate := classifyTerminatedPaneFor(pass, exitCode, haveExitCode, tool, hookStatus)
 	i.mu.Lock()
 
 	if i.Status != StatusStopped {
@@ -425,6 +491,12 @@ func (i *Instance) ExitCode() *int {
 //     is a guess, not a fact (see pattern_unknown_as_first_class_state) —
 //     callers must not treat it as a confirmed crash for e.g. auto-restart.
 func classifyTerminatedPane(exitCode int, haveExitCode bool, tool string, hookStatus string) (Status, Substate) {
+	return classifyTerminatedPaneFor(nil, exitCode, haveExitCode, tool, hookStatus)
+}
+
+// classifyTerminatedPaneFor is classifyTerminatedPane answering HookStatusTool
+// from pass's config (nil: read per call).
+func classifyTerminatedPaneFor(pass *StatusUpdatePass, exitCode int, haveExitCode bool, tool string, hookStatus string) (Status, Substate) {
 	if haveExitCode {
 		if exitCode == 0 {
 			return StatusStopped, SubstateNone
@@ -436,7 +508,7 @@ func classifyTerminatedPane(exitCode int, haveExitCode bool, tool string, hookSt
 	}
 	// Only a hook-emitting tool records a hookStatus that means anything here:
 	// it is the turn-end-edge evidence the doc comment above describes.
-	if HookStatusTool(tool) {
+	if pass.HookStatusTool(tool) {
 		switch hookStatus {
 		case "waiting", "idle":
 			return StatusStopped, SubstateNone

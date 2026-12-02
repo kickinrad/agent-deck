@@ -753,6 +753,61 @@ func BenchmarkDetectToolIgnoresScreenText(b *testing.B) {
 	}
 }
 
+func TestAntigravityPaneStatus(t *testing.T) {
+	frame := "────────────────\n>\n────────────────\n"
+	for _, tt := range []struct {
+		name, pane    string
+		busy, waiting bool
+	}{
+		{"idle", frame + "? for shortcuts    Gemini Flash\n\n", false, true},
+		{"busy", frame + "esc to cancel    Gemini Flash", true, false},
+		{"busy status row", frame + "Gemini Flash · (Esc to cancel)\nActive items: 1", true, false},
+		{"old busy footer", frame + "esc to cancel\n" + frame + "? for shortcuts", false, true},
+		{"old ready footer", frame + "? for shortcuts\n" + frame + "(Esc to cancel)", true, false},
+		{"multiline draft", "  ────────────\n  > first line\n\n    third line\n  ────────────\nGemini Flash · ? for shortcuts\nToast below the footer", false, true},
+		{"login menu", " Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project", false, true},
+		{"trust menu", "Trust this folder?\nDo you trust the contents of this project?\n> Yes\n  No", false, true},
+		{"appearance menu", "Select a color scheme\n> Dark\n  Light", false, true},
+		{"rendering menu", "Select a rendering mode\n> Default\n  Alternate", false, true},
+		{"footer quoted in transcript", "? for shortcuts\n> A previous turn", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewSession("antigravity-status", t.TempDir())
+			s.Command = "agy"
+			if got := s.hasBusyIndicator(tt.pane); got != tt.busy {
+				t.Errorf("busy = %v, want %v", got, tt.busy)
+			}
+			if got := s.hasPromptIndicator(tt.pane); got != tt.waiting {
+				t.Errorf("waiting = %v, want %v", got, tt.waiting)
+			}
+		})
+	}
+}
+
+// A stale composer left above a person-facing menu must not read as ready:
+// typing the startup message there and pressing Enter could grant workspace
+// trust or pick a sign-in option.
+func TestAntigravityReadyRejectsMenuUnderStaleComposer(t *testing.T) {
+	frame := "────────────────\n>\n────────────────\n? for shortcuts\n"
+	for _, tt := range []struct {
+		name, pane string
+		ready      bool
+	}{
+		{"trust menu below a stale composer", frame + "Trust this folder?\n> Yes\n  No\n", false},
+		{"login menu below a stale composer", frame + "Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project\n", false},
+		{"appearance menu below a stale composer", frame + "Select a color scheme\n> Dark\n  Light\n", false},
+		{"rendering menu below a stale composer", frame + "Select a rendering mode\n> Default\n  Alternate\n", false},
+		{"toast below the footer stays ready", frame + "Toast: settings saved\n", true},
+		{"status row below the footer stays ready", frame + "Gemini Flash · 12% context\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NewPromptDetector("antigravity").HasPrompt(tt.pane); got != tt.ready {
+				t.Errorf("HasPrompt = %v, want %v", got, tt.ready)
+			}
+		})
+	}
+}
+
 func TestDetectToolFromCommand(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -761,6 +816,9 @@ func TestDetectToolFromCommand(t *testing.T) {
 	}{
 		{name: "claude", command: "claude", want: "claude"},
 		{name: "gemini", command: "gemini --yolo", want: "gemini"},
+		{name: "antigravity", command: "agy --model gemini-flash", want: "antigravity"},
+		{name: "antigravity absolute path", command: "/opt/bin/agy --conversation abc", want: "antigravity"},
+		{name: "antigravity not an argument", command: "echo agy", want: ""},
 		{name: "opencode", command: "open-code --continue", want: "opencode"},
 		{name: "codex", command: "codex --dangerously-bypass-approvals-and-sandbox", want: "codex"},
 		{name: "pi", command: "pi --model fast", want: "pi"},
@@ -3340,9 +3398,10 @@ func TestStartCommandSpec_WrapsNonBashCommands(t *testing.T) {
 }
 
 func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
-	// Use temp HOME with no config so we fall through to auto-detection.
+	// theme = "system" is the explicit opt-in to auto-detection.
 	tempDir := t.TempDir()
 	t.Setenv("HOME", tempDir)
+	writeThemeConfig(t, tempDir, "system")
 
 	tests := []struct {
 		name      string
@@ -3364,6 +3423,57 @@ func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
 			assert.Equal(t, tt.want, got, "COLORFGBG=%q", tt.colorfgbg)
 		})
 	}
+}
+
+func writeThemeConfig(t *testing.T, home, body string) {
+	t.Helper()
+	dir := filepath.Join(home, ".agent-deck")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	content := ""
+	if body != "" {
+		content = "theme = \"" + body + "\"\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(content), 0600))
+}
+
+// A fresh install has no theme key. The host's appearance (macOS light mode,
+// or a light COLORFGBG) must never become a forced window background, since the
+// attaching terminal (e.g. over ssh) may be dark.
+func TestCurrentTmuxThemeStyle_UnsetThemeSetsNoWindowBackground(t *testing.T) {
+	for _, tc := range []struct{ name, cfg, fgbg string }{
+		{"no config file", "-", ""},
+		{"empty config", "", ""},
+		{"empty config, light COLORFGBG", "", "0;15"},
+		{"no config file, light COLORFGBG", "-", "0;15"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("COLORFGBG", tc.fgbg)
+			if tc.cfg != "-" {
+				writeThemeConfig(t, home, tc.cfg)
+			}
+			st := currentTmuxThemeStyle()
+			assert.Empty(t, st.windowStyle)
+			assert.Empty(t, st.windowActiveStyle)
+		})
+	}
+}
+
+func TestCurrentTmuxThemeStyle_ExplicitThemesUnchanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("COLORFGBG", "")
+
+	writeThemeConfig(t, home, "light")
+	st := currentTmuxThemeStyle()
+	assert.Equal(t, "bg=#f9f9f9", st.windowStyle)
+	assert.Equal(t, "bg=#f9f9f9", st.windowActiveStyle)
+
+	writeThemeConfig(t, home, "dark")
+	st = currentTmuxThemeStyle()
+	assert.Equal(t, "default", st.windowStyle)
+	assert.Equal(t, "default", st.windowActiveStyle)
 }
 
 func TestResolvedAgentDeckTheme_ExplicitConfigOverridesCOLORFGBG(t *testing.T) {
@@ -3501,4 +3611,29 @@ func TestGatedTmuxKeyOptionArgs(t *testing.T) {
 	if len(all) != 0 {
 		t.Errorf("expected no forced args when all keys overridden, got: %s", joined(all))
 	}
+}
+
+// The duplicate sweep must not kill a session stamped with another profile
+// even when it shares the tool-session or instance id (#3270). A duplicate in
+// the keeper's own profile (or an unstamped legacy one) still dies.
+func TestKillSessionsWithEnvValue_KeepsOtherProfiles(t *testing.T) {
+	keep := createTestSessionStrict(t, "prof-keep")
+	foreign := createTestSessionStrict(t, "prof-foreign")
+	same := createTestSessionStrict(t, "prof-same")
+	legacy := createTestSessionStrict(t, "prof-legacy")
+
+	id := "test-prof-" + generateShortID()
+	for name, profile := range map[string]string{keep: "personal", foreign: "work", same: "personal", legacy: ""} {
+		require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "CLAUDE_SESSION_ID", id).Run())
+		if profile != "" {
+			require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "AGENTDECK_PROFILE", profile).Run())
+		}
+	}
+
+	KillSessionsWithEnvValue("CLAUDE_SESSION_ID", id, keep)
+
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", foreign).Run(), "another profile's session must survive")
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", keep).Run(), "kept session must survive")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", same).Run(), "same-profile duplicate should be killed")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", legacy).Run(), "unstamped duplicate should be killed")
 }

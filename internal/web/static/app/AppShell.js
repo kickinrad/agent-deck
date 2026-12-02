@@ -24,10 +24,8 @@ import {
 import {
   selectedIdSignal, selectedGroupSignal, selectSession, selectGroup, createSessionDialogSignal, confirmDialogSignal,
   groupNameDialogSignal, mutationsEnabledSignal, infoDrawerOpenSignal, editSessionDialogSignal, toastHistoryOpenSignal,
-  profilesSignal, systemStatsSignal,
-  toolFilterSignal, visibleToolsSignal, toolFilterFallbackSignal,
-  hiddenToolsSignal, pickerToolsSignal, modelCatalogSignal,
-  trustedDomainsSignal, confirmLinkOpenSignal, fileLinkRootsSignal, fileLinkHostSignal,
+  profilesSignal, systemStatsSignal, sessionsLoadedSignal,
+  applySettings,
 } from './state.js'
 import {
   activeTabSignal, paletteOpenSignal, tweaksOpenSignal,
@@ -68,8 +66,29 @@ function WorkHead() {
     `
   }
 
-  const session = sessions.find(s => s.id === selected) || sessions[0]
-  if (!session) return null
+  // Only the session the user selected owns the head. With nothing selected
+  // (or a /s/{id} link to an id that is not in the list) the head must not
+  // borrow sessions[0]: its Start/Stop/Restart would act on a session the
+  // user never chose.
+  const session = selected ? sessions.find(s => s.id === selected) : null
+  if (!session) {
+    return html`
+      <div class="work-head" data-testid="work-head-empty">
+        <div class="path">
+          <span class="cur">No session selected</span>
+          ${selected && sessionsLoadedSignal.value && html`<span class="seg">· "${selected}" not found</span>`}
+        </div>
+        <span class="spacer"/>
+        ${canMutate && html`
+          <div class="actions">
+            <button class="btn primary" onClick=${() => openCreateSessionForGroup(currentGroupPath())}>
+              <${Icon} d=${ICONS.plus} size=${12}/>New <span class="kbd">n</span>
+            </button>
+          </div>
+        `}
+      </div>
+    `
+  }
 
   const kindLabel = (session.kind || 'agent').toUpperCase()
   const modelLabel = session.model
@@ -210,49 +229,12 @@ export function AppShell() {
     return () => { if (vanillaApp) vanillaApp.style.display = '' }
   }, [])
 
-  // WEB-P0-4 prevention layer: hydrate webMutations gate from /api/settings.
-  // Also hydrates the show_only_installed_tools filter (issue #1259) so the
-  // new-session dialog can hide tools whose command is not on PATH.
+  // WEB-P0-4 prevention layer: hydrate the settings signals (applySettings in
+  // state.js) from /api/settings.
   useEffect(() => {
     fetch('/api/settings', { headers: authHeaders() })
       .then(r => r.ok ? r.json() : null)
-      .then(data => {
-        if (!data) return
-        if (typeof data.webMutations === 'boolean') {
-          mutationsEnabledSignal.value = data.webMutations
-        }
-        if (typeof data.toolFilter === 'boolean') {
-          toolFilterSignal.value = data.toolFilter
-        }
-        if (Array.isArray(data.visibleTools)) {
-          visibleToolsSignal.value = data.visibleTools
-        }
-        if (typeof data.toolFilterFallback === 'boolean') {
-          toolFilterFallbackSignal.value = data.toolFilterFallback
-        }
-        if (Array.isArray(data.hiddenTools)) {
-          hiddenToolsSignal.value = data.hiddenTools
-        }
-        if (Array.isArray(data.pickerTools) && data.pickerTools.length > 0) {
-          pickerToolsSignal.value = data.pickerTools
-        }
-        if (data.modelCatalog && typeof data.modelCatalog === 'object' && !Array.isArray(data.modelCatalog)) {
-          modelCatalogSignal.value = data.modelCatalog
-        }
-        // Terminal link-open policy (issue #1682).
-        if (Array.isArray(data.trustedDomains)) {
-          trustedDomainsSignal.value = data.trustedDomains
-        }
-        if (typeof data.confirmLinkOpen === 'boolean') {
-          confirmLinkOpenSignal.value = data.confirmLinkOpen
-        }
-        if (Array.isArray(data.fileLinkRoots)) {
-          fileLinkRootsSignal.value = data.fileLinkRoots
-        }
-        if (typeof data.fileLinkHost === 'string') {
-          fileLinkHostSignal.value = data.fileLinkHost
-        }
-      })
+      .then(data => { if (data) applySettings(data) })
       .catch(() => {})
   }, [])
 
@@ -452,10 +434,13 @@ export function AppShell() {
           else openRenameGroupDialog(g)
           return
         }
-        // Web has no session-rename API yet (matrix gap); surface the gap
-        // honestly instead of silently no-op'ing.
+        // On a selected session, `r` opens the Edit dialog, whose title field
+        // renames it (PATCH /api/sessions/{id}), like the TUI's `r`.
         const s = focusedSession()
-        if (s) addToast(`Rename "${s.title}": use the TUI (web rename API not implemented yet)`, 'info')
+        if (!s) return
+        e.preventDefault()
+        if (!mutationsEnabledSignal.value) addToast('mutations disabled')
+        else editSessionDialogSignal.value = { sessionId: s.id }
       } else if (e.key === 'D') {
         // Shift+D — non-destructive close of focused session. Mirrors
         // TUI's `D` (closeSession): kills the tmux process but keeps the

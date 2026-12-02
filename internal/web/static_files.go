@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -77,6 +78,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// unchanged. In prod mode, each placeholder resolves to the hashed
 	// output path emitted by bundle.go.
 	substituted := getWebAssets().SubstitutePlaceholders(string(index))
+	substituted = strings.Replace(substituted, "{{PHONE_VIEW}}", strconv.FormatBool(s.cfg.PhoneView), 1)
 
 	// Defense-in-depth: prevent the auth token from leaking via the Referer
 	// header to any external resources loaded by the page. The JavaScript

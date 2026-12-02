@@ -235,6 +235,8 @@ func (h *Home) handleNewDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			yolo := h.newDialog.GetHermesYoloMode()
 			hermesOpts := &session.HermesOptions{YoloMode: &yolo}
 			toolOptionsJSON, _ = session.MarshalToolOptions(hermesOpts)
+		} else if command == "kimi" {
+			toolOptionsJSON, _ = session.MarshalToolOptions(h.newDialog.GetKimiOptions())
 		} else if command == "omp" {
 			toolOptionsJSON, _ = session.MarshalToolOptions(h.newDialog.GetOMPOptions())
 		}
@@ -506,32 +508,51 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return h, nil
 
-	case ConfirmInstallHooks, ConfirmInstallHermesHooks:
+	case ConfirmInstallHooks, ConfirmInstallHermesHooks, ConfirmInstallKimiHooks:
 		switch msg.String() {
 		case "y", "Y":
-			if h.confirmDialog.GetConfirmType() == ConfirmInstallHermesHooks {
+			switch h.confirmDialog.GetConfirmType() {
+			case ConfirmInstallHermesHooks:
 				return h, h.confirmInstallHermesHooks()
-			}
-			return h, h.confirmInstallHooks()
-		case "enter":
-			if h.confirmDialog.GetFocusedButton() == 0 {
-				if h.confirmDialog.GetConfirmType() == ConfirmInstallHermesHooks {
-					return h, h.confirmInstallHermesHooks()
-				}
+			case ConfirmInstallKimiHooks:
+				return h, h.confirmInstallKimiHooks()
+			default:
 				return h, h.confirmInstallHooks()
 			}
-			if h.confirmDialog.GetConfirmType() == ConfirmInstallHermesHooks {
+		case "enter":
+			accept := h.confirmDialog.GetFocusedButton() == 0
+			switch h.confirmDialog.GetConfirmType() {
+			case ConfirmInstallHermesHooks:
+				if accept {
+					return h, h.confirmInstallHermesHooks()
+				}
 				return h, h.declineInstallHermesHooks()
+			case ConfirmInstallKimiHooks:
+				if accept {
+					return h, h.confirmInstallKimiHooks()
+				}
+				return h, h.declineInstallKimiHooks()
+			default:
+				if accept {
+					return h, h.confirmInstallHooks()
+				}
+				return h, h.declineInstallHooks()
 			}
-			return h, h.declineInstallHooks()
 		case "n", "N", "esc":
-			if h.confirmDialog.GetConfirmType() == ConfirmInstallHermesHooks {
+			switch h.confirmDialog.GetConfirmType() {
+			case ConfirmInstallHermesHooks:
 				return h, h.declineInstallHermesHooks()
+			case ConfirmInstallKimiHooks:
+				if msg.String() == "esc" {
+					return h, h.laterInstallKimiHooks()
+				}
+				return h, h.declineInstallKimiHooks()
+			default:
+				if msg.String() == "esc" {
+					return h, h.laterInstallHooks()
+				}
+				return h, h.declineInstallHooks()
 			}
-			if msg.String() == "esc" {
-				return h, h.laterInstallHooks()
-			}
-			return h, h.declineInstallHooks()
 		}
 		return h, nil
 
@@ -733,6 +754,12 @@ func (h *Home) confirmAction() tea.Cmd {
 			h.confirmDialog.Hide()
 			return h.removeSession(inst)
 		}
+	case ConfirmRemoveRemoteSession:
+		sessionID := h.confirmDialog.GetTargetID()
+		remoteName := h.confirmDialog.GetRemoteName()
+		title := h.confirmDialog.targetName
+		h.confirmDialog.Hide()
+		return h.removeRemoteSession(remoteName, sessionID, title)
 	case ConfirmBulkRemoveErrored:
 		h.confirmDialog.Hide()
 		return h.bulkRemoveErrored()
@@ -900,7 +927,7 @@ func (h *Home) applyClaudeHooksDecision(install bool) {
 	}
 	// Start the status file watcher (once; unit tests run without workers).
 	if h.hookWatcher == nil && homeBackgroundWorkersEnabled {
-		hookWatcher, err := session.NewStatusFileWatcher(nil)
+		hookWatcher, err := session.NewStatusFileWatcher(h.hookChangedNotify)
 		if err != nil {
 			uiLog.Warn("hook_watcher_init_failed", slog.String("error", err.Error()))
 		} else {
@@ -968,6 +995,9 @@ func (h *Home) laterInstallHooks() tea.Cmd {
 func (h *Home) showPendingHooksPrompt() {
 	if h.pendingHermesHooksPrompt {
 		h.confirmDialog.ShowInstallHermesHooks(filepath.Join(session.GetHermesConfigDir(), "config.yaml"), session.HermesHookEventsForInstall())
+	} else if h.pendingKimiHooksPrompt {
+		h.kimiHooksBoxShown = true
+		h.confirmDialog.ShowInstallKimiHooks(filepath.Join(session.GetKimiConfigDir(), "config.toml"), session.KimiHookEventsForInstall())
 	} else {
 		return
 	}
@@ -986,7 +1016,7 @@ func (h *Home) confirmInstallHermesHooks() tea.Cmd {
 		_ = db.SetMeta("hermes_hooks_prompted", "accepted")
 	}
 	if h.hookWatcher == nil {
-		if hookWatcher, err := session.NewStatusFileWatcher(nil); err != nil {
+		if hookWatcher, err := session.NewStatusFileWatcher(h.hookChangedNotify); err != nil {
 			uiLog.Warn("hook_watcher_init_failed", slog.String("error", err.Error()))
 		} else {
 			h.hookWatcher = hookWatcher
@@ -1004,6 +1034,47 @@ func (h *Home) declineInstallHermesHooks() tea.Cmd {
 		_ = db.SetMeta("hermes_hooks_prompted", "declined")
 	}
 	h.showPendingHooksPrompt()
+	return nil
+}
+
+func (h *Home) confirmInstallKimiHooks() tea.Cmd {
+	h.confirmDialog.Hide()
+	configDir := session.GetKimiConfigDir()
+	if _, err := session.InjectKimiHooks(configDir); err != nil {
+		uiLog.Warn("kimi_hooks_install_failed", slog.String("error", err.Error()))
+		h.setError(fmt.Errorf("failed to install Kimi hooks: %w", err))
+		h.showPendingHooksPrompt()
+		h.confirmDialog.SetHookInstallError(h.err.Error())
+		return nil
+	}
+	h.pendingKimiHooksPrompt = false
+	if db := statedb.GetGlobal(); db != nil {
+		_ = db.SetMeta("kimi_hooks_prompted", "accepted")
+	}
+	if h.hookWatcher == nil {
+		if hookWatcher, err := session.NewStatusFileWatcher(nil); err != nil {
+			uiLog.Warn("hook_watcher_init_failed", slog.String("error", err.Error()))
+		} else {
+			h.hookWatcher = hookWatcher
+			go hookWatcher.Start()
+		}
+	}
+	h.showPendingHooksPrompt()
+	return nil
+}
+
+func (h *Home) declineInstallKimiHooks() tea.Cmd {
+	h.confirmDialog.Hide()
+	h.pendingKimiHooksPrompt = false
+	if db := statedb.GetGlobal(); db != nil {
+		_ = db.SetMeta("kimi_hooks_prompted", "declined")
+	}
+	h.showPendingHooksPrompt()
+	return nil
+}
+
+func (h *Home) laterInstallKimiHooks() tea.Cmd {
+	h.confirmDialog.Hide()
 	return nil
 }
 
@@ -1269,6 +1340,18 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		hadRestartRequired := false
 		var postCommits []func()
 		h.instancesMu.Lock()
+		// Same guard as the CLI rename and the r-hotkey rename, before any
+		// field is written.
+		for _, c := range orderedChanges {
+			if c.Field != session.FieldTitle {
+				continue
+			}
+			if err := session.CheckTitleConflict(h.instances, inst, c.Value); err != nil {
+				h.instancesMu.Unlock()
+				h.editSessionDialog.SetError(err.Error())
+				return h, nil
+			}
+		}
 		for _, c := range orderedChanges {
 			_, postCommit, err := session.SetField(inst, c.Field, c.Value, nil)
 			if err != nil {
@@ -1714,7 +1797,11 @@ func (h *Home) handleGroupDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					var setErr error
 					h.instancesMu.Lock()
 					if inst := h.getInstanceByID(sessionID); inst != nil {
-						_, postCommit, setErr = session.SetField(inst, session.FieldTitle, newName, nil)
+						// The CLI's guard: a title another session holds at
+						// the same location is refused, here too.
+						if setErr = session.CheckTitleConflict(h.instances, inst, newName); setErr == nil {
+							_, postCommit, setErr = session.SetField(inst, session.FieldTitle, newName, nil)
+						}
 						locked = inst.TitleLocked
 						telCmd = telemetryFeatureFromTUI("rename", setErr != nil)
 					}

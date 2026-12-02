@@ -41,7 +41,7 @@ func NewHome() *Home {
 
 // NewHomeWithProfile creates a new home model with the specified profile.
 func NewHomeWithProfile(profile string) *Home {
-	return NewHomeWithProfileAndMode(profile)
+	return NewHomeWithProfileAndMode(profile, false)
 }
 
 // TestMain disables eager workers for unit tests. Production keeps the default
@@ -87,6 +87,10 @@ func shouldPromptHermesHooks(installed bool, decision string) bool {
 	return !installed && decision == ""
 }
 
+func shouldPromptKimiHooks(installed bool, decision string) bool {
+	return !installed && decision == ""
+}
+
 // claudeHooksStartup is what the TUI does about Claude hooks at startup.
 type claudeHooksStartup struct {
 	prompt    bool // ask the user to install
@@ -124,7 +128,9 @@ func claudeHooksStartupDecision(present, installed bool, prompted string) claude
 
 // NewHomeWithProfileAndMode creates a new Home with the specified profile.
 // All instances manage the notification bar equally via shared SQLite state.
-func NewHomeWithProfileAndMode(profile string) *Home {
+// headless is `web --no-tui`: set before any worker starts, and it keeps the
+// process out of the instance heartbeats (#3268).
+func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 	// Read (and unset) what a predecessor left for us before anything else
 	// in this process can spawn a child (restart.go).
 	restartHandoff := consumeRestartEnv()
@@ -145,10 +151,13 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 	// Ensure StateDB global is set for cross-package status writes.
 	// Registration and election happen in main.go before NewHome is called.
 	// This fallback handles CLI paths (e.g., NewHomeWithProfile) that skip main.go setup.
+	// A headless web server registers on neither path (#3268).
 	if storage != nil && statedb.GetGlobal() == nil {
 		if db := storage.GetDB(); db != nil {
 			statedb.SetGlobal(db)
-			_ = db.RegisterInstance(false)
+			if !headless {
+				_ = db.RegisterInstance(false)
+			}
 		}
 	}
 
@@ -164,6 +173,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 	}
 
 	h := &Home{
+		headless:                  headless,
 		restartHandoff:            restartHandoff,
 		profile:                   actualProfile,
 		storage:                   storage,
@@ -202,8 +212,11 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 		watcherPanel:              NewWatcherPanel(),
 		agentsPanel:               NewAgentsPanel(),
 		deadLetterPanel:           NewDeadLetterPanel(),
+		todosPanel:                NewTodosPanel(actualProfile),
 		triggersFeed:              stateDBTriggersFeed{},
 		voiceReader:               voicestate.NewReader(voicestate.DefaultDir()),
+		hookChanged:               make(chan struct{}, 1),
+		statusRepaint:             make(chan struct{}, 1),
 		toolVisibilityPanel:       NewToolVisibilityPanel(),
 		insertBatchDuration:       defaultInsertBatchDuration,
 		insertOpenKeySender:       defaultInsertOpenKeySender,
@@ -484,7 +497,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 			logUsageFeedResults(session.HealUsageFeeds(userConfig))
 		}
 		if decision.watch {
-			hookWatcher, err := session.NewStatusFileWatcher(nil)
+			hookWatcher, err := session.NewStatusFileWatcher(h.hookChangedNotify)
 			if err != nil {
 				uiLog.Warn("hook_watcher_init_failed", slog.String("error", err.Error()))
 			} else {
@@ -520,7 +533,33 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 					h.pendingHermesHooksPrompt = true
 				}
 				if installed && h.hookWatcher == nil {
-					if hookWatcher, err := session.NewStatusFileWatcher(nil); err == nil {
+					if hookWatcher, err := session.NewStatusFileWatcher(h.hookChangedNotify); err == nil {
+						h.hookWatcher = hookWatcher
+						go hookWatcher.Start()
+					}
+				}
+			}
+		}
+	}
+
+	if kimiCmd := strings.TrimSpace(session.GetToolCommand("kimi")); homeBackgroundWorkersEnabled && kimiCmd != "" {
+		if kimiFields := strings.Fields(kimiCmd); len(kimiFields) > 0 {
+			if _, err := exec.LookPath(kimiFields[0]); err == nil {
+				kimiConfigDir := session.GetKimiConfigDir()
+				installed := session.CheckKimiHooksInstalled(kimiConfigDir)
+				if userConfig == nil || userConfig.Kimi.GetHooksEnabled() {
+					decision := ""
+					if db := statedb.GetGlobal(); db != nil {
+						decision, _ = db.GetMeta("kimi_hooks_prompted")
+					}
+					if shouldPromptKimiHooks(installed, decision) {
+						h.pendingKimiHooksPrompt = true
+					}
+				}
+				if installed && h.hookWatcher == nil {
+					if hookWatcher, err := session.NewStatusFileWatcher(nil); err != nil {
+						uiLog.Warn("hook_watcher_init_failed", slog.String("error", err.Error()))
+					} else {
 						h.hookWatcher = hookWatcher
 						go hookWatcher.Start()
 					}
@@ -546,7 +585,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 					uiLog.Info("cursor_hooks_installed", slog.String("config_dir", cursorConfigDir))
 				}
 				if h.hookWatcher == nil {
-					if hookWatcher, err := session.NewStatusFileWatcher(nil); err == nil {
+					if hookWatcher, err := session.NewStatusFileWatcher(h.hookChangedNotify); err == nil {
 						h.hookWatcher = hookWatcher
 						go hookWatcher.Start()
 					}

@@ -42,11 +42,18 @@ func sessionShowStatusFields(inst *session.Instance) map[string]interface{} {
 }
 
 // handleSessionShow shows session details
+// showQueueCap bounds the "queue" array of `session show --json`. A conductor
+// can accumulate thousands of finished sends (one had 14,929, 4.2 MB). The
+// newest entries are kept, still oldest first; queue_count has the total and
+// --queue-full or `session queue list` returns everything.
+const showQueueCap = 100
+
 func handleSessionShow(profile string, args []string) {
 	fs := flag.NewFlagSet("session show", flag.ContinueOnError)
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
+	queueFull := fs.Bool("queue-full", false, fmt.Sprintf("With --json, list every queued send instead of the newest %d (see 'session queue list')", showQueueCap))
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session show [id|title] [options]")
@@ -162,6 +169,10 @@ func handleSessionShow(profile string, args []string) {
 	if archivedAt := inst.ArchivedAtThreadSafe(); !archivedAt.IsZero() {
 		jsonData["archived_at"] = archivedAt
 	}
+	// Issue #3165: the launcher this session reports to, when it has one.
+	if inst.ReportsTo != "" {
+		jsonData["reports_to"] = inst.ReportsTo
+	}
 	// Durable queued sends, the same entries as `session queue list --json`.
 	if *jsonOutput {
 		queue, err := sessionQueueEntries(storage, inst.ID)
@@ -169,7 +180,13 @@ func handleSessionShow(profile string, args []string) {
 			out.Error(fmt.Sprintf("cannot list queued sends: %v", err), ErrCodeInvalidOperation)
 			exitCLI(1)
 		}
+		total := len(queue)
+		if !*queueFull && total > showQueueCap {
+			queue = queue[total-showQueueCap:]
+		}
 		jsonData["queue"] = queue
+		jsonData["queue_count"] = total
+		jsonData["queue_truncated"] = len(queue) < total
 	}
 	for k, v := range statusFields {
 		jsonData[k] = v
@@ -192,6 +209,13 @@ func handleSessionShow(profile string, args []string) {
 	// ambiguous with absence-of-value, and here that ambiguity cost a user a
 	// bug report against the wrong component.
 	jsonData["wrapper"] = inst.Wrapper
+	// #3206: instruction files and what the next spawn makes of each.
+	// Omitted when the session has none.
+	var instructionsFiles []session.InstructionsFileStatus
+	if len(inst.InstructionsFiles) > 0 {
+		_, instructionsFiles = inst.InstructionsFilesReport()
+		jsonData["instructions_files"] = instructionsFiles
+	}
 	if inst.Favorite {
 		jsonData["favorite"] = true
 	}
@@ -215,6 +239,9 @@ func handleSessionShow(profile string, args []string) {
 	}
 	if inst.Tool == "opencode" {
 		jsonData["opencode_session_id"] = inst.OpenCodeSessionID
+	}
+	if inst.Tool == "antigravity" {
+		jsonData["antigravity_session_id"] = inst.AntigravitySessionID
 	}
 	if session.IsClaudeCompatible(inst.Tool) {
 		jsonData["claude_session_id"] = inst.ClaudeSessionID
@@ -394,6 +421,9 @@ func handleSessionShow(profile string, args []string) {
 	if inst.NoTransitionNotify {
 		sb.WriteString("Notify:  transition events suppressed\n")
 	}
+	for _, f := range instructionsFiles {
+		sb.WriteString(fmt.Sprintf("Instructions: %s\n", formatInstructionsFileStatus(f)))
+	}
 	sb.WriteString(fmt.Sprintf("Created: %s\n", inst.CreatedAt.Format("2006-01-02 15:04:05")))
 
 	if !inst.LastAccessedAt.IsZero() {
@@ -465,10 +495,12 @@ func handleSessionSet(profile string, args []string) {
 		fmt.Println("  claude-session-id  Claude conversation ID")
 		fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 		fmt.Println("  gemini-session-id  Gemini conversation ID")
+		fmt.Println("  antigravity-session-id  Antigravity CLI conversation ID (empty clears and starts fresh)")
 		fmt.Println("  tool-session-id    Custom [tools.*] conversation ID (for resume_flag after reboot)")
 		fmt.Println("  account            Named account slot (#924) — resolves via [profiles.<account>.claude].config_dir; restart required")
 		fmt.Println("  idle-timeout       Auto-stop after no tmux output for this duration (#1143; Go duration: 30m, 1h, 24h; 0 disables)")
 		fmt.Println("  context-level      Harness context-level override: none, primer, or full (#2260; empty clears; global < group < session; see `session primer`); restart required")
+		fmt.Println("  instructions-file  Instruction files appended to the identity block: comma-separated absolute paths, replaces the list (#3206; empty clears; see `session primer`); restart required")
 		fmt.Println("  prompt-suggestions Claude prompt suggestions: children-off (off when the session has a parent), on, or off (empty clears; session > profile > [launch]); restart required")
 		fmt.Println("  wait-timeout       Wait timer (claude): after a question with a \"(Recommended)\" option under the cursor has waited this long, take that option; never permission/trust prompts (Go duration >= 1m, e.g. 5m; off disables; empty uses [sessions] wait_timeout)")
 		fmt.Println("  order              0-based position in the group (see `session show --json` .order); clamps to the end")
@@ -495,6 +527,8 @@ func handleSessionSet(profile string, args []string) {
 		fmt.Println("  agent-deck session set my-project color \"\"              # clear (opt-out)")
 		fmt.Println("  agent-deck session set my-project context-level primer")
 		fmt.Println("  agent-deck session set my-project context-level \"\"       # clear (inherit group/global)")
+		fmt.Println("  agent-deck session set my-project instructions-file \"$HOME/team/roles/review.md,$HOME/team/rules.md\"")
+		fmt.Println("  agent-deck session set my-project instructions-file \"\"   # clear")
 		fmt.Println("  agent-deck session set my-project wait-timeout 5m        # take the recommended option after 5 minutes")
 		fmt.Println("  agent-deck session set my-project account work --intended \"acme blocked\" --intended-for 48h")
 		fmt.Println("  agent-deck session set my-project model opus --intended \"Fable weekly cap\"")
@@ -752,13 +786,17 @@ func findSessionByTmuxAcrossProfiles() (*session.Instance, string) {
 	}
 
 	for _, p := range profiles {
-		_, instances, _, err := loadSessionDataReadOnly(p)
+		instances, releaseStore, err := openSessionInstancesReadOnly(p)
 		if err != nil {
 			continue
 		}
 		if inst := findSessionByTmux(instances); inst != nil {
+			// The matching profile's store stays open with the instance it
+			// returns: the caller reads its status, which can write evidence
+			// back through it.
 			return inst, p
 		}
+		releaseStore()
 	}
 	return nil, ""
 }
@@ -965,6 +1003,9 @@ func handleSessionSetParent(profile string, args []string) {
 	// Set parent (with project path for --add-dir access). Group is only
 	// rewritten on explicit --inherit-group opt-in; see #786.
 	inst.SetParentWithPath(parentInst.ID, parentInst.ProjectPath)
+	// A parent the user links explicitly replaces the launcher launch
+	// recorded (issue #3165): records go to the parent named here.
+	inst.ClearReportsTo()
 	if *inheritGroup {
 		inst.GroupPath = parentInst.GroupPath
 	}
@@ -1065,7 +1106,9 @@ func handleSessionUnsetParent(profile string, args []string) {
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session unset-parent <session>")
 		fmt.Println()
-		fmt.Println("Remove the sub-session link from a session.")
+		fmt.Println("Remove the sub-session link from a session, and the launcher it")
+		fmt.Println("reports to (reports_to), so nobody receives its records.")
+		fmt.Println("A top-level worker that only reports to a launcher is detached too.")
 		fmt.Println("The session will remain in its current group.")
 		fmt.Println()
 		fmt.Println("Options:")
@@ -1100,23 +1143,37 @@ func handleSessionUnsetParent(profile string, args []string) {
 		return // unreachable, satisfies staticcheck SA5011
 	}
 
-	// Check if it's actually a sub-session
-	if !inst.IsSubSession() {
-		out.Error(fmt.Sprintf("session '%s' is not a sub-session", inst.Title), ErrCodeInvalidOperation)
+	// Refuse only a session with neither link: a top-level worker that
+	// reports to its launcher (issue #3165) has no tree parent, and
+	// unset-parent is how it is detached.
+	formerReportsTo := inst.ReportsTo
+	if !inst.IsSubSession() && formerReportsTo == "" {
+		out.Error(fmt.Sprintf("session '%s' is not a sub-session and reports to no launcher", inst.Title), ErrCodeInvalidOperation)
 		exitCLI(1)
 	}
 
-	// Get parent title for output
-	var parentTitle string
-	for _, other := range instances {
-		if other.ID == inst.ParentSessionID {
-			parentTitle = other.Title
-			break
+	// Get parent and launcher titles for output
+	titleOf := func(id string) string {
+		if id == "" {
+			return ""
 		}
+		for _, other := range instances {
+			if other.ID == id {
+				return other.Title
+			}
+		}
+		return id
+	}
+	parentTitle := titleOf(inst.ParentSessionID)
+	launcherTitle := ""
+	if formerReportsTo != inst.ParentSessionID {
+		launcherTitle = titleOf(formerReportsTo)
 	}
 
-	// Clear parent
+	// Clear parent, and the launcher link with it (issue #3165): unlinking
+	// means nobody receives this session's records.
 	inst.ClearParent()
+	inst.ClearReportsTo()
 
 	// Save
 	groupTree := session.NewGroupTreeWithGroups(instances, groupsData)
@@ -1125,13 +1182,21 @@ func handleSessionUnsetParent(profile string, args []string) {
 		exitCLI(1)
 	}
 
+	msg := fmt.Sprintf("Removed sub-session link from '%s' (was linked to '%s')", inst.Title, parentTitle)
+	switch {
+	case parentTitle == "" && launcherTitle != "":
+		msg = fmt.Sprintf("Removed reports-to link from '%s' (was reporting to '%s')", inst.Title, launcherTitle)
+	case launcherTitle != "":
+		msg = fmt.Sprintf("Removed sub-session link from '%s' (was linked to '%s', reporting to '%s')", inst.Title, parentTitle, launcherTitle)
+	}
 	out.Success(
-		fmt.Sprintf("Removed sub-session link from '%s' (was linked to '%s')", inst.Title, parentTitle),
+		msg,
 		map[string]interface{}{
-			"success":       true,
-			"session_id":    inst.ID,
-			"session_title": inst.Title,
-			"former_parent": parentTitle,
+			"success":           true,
+			"session_id":        inst.ID,
+			"session_title":     inst.Title,
+			"former_parent":     parentTitle,
+			"former_reports_to": launcherTitle,
 		},
 	)
 }

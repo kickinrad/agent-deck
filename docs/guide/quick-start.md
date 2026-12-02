@@ -10,7 +10,7 @@ agent-deck add . -c claude        # Add current dir with Claude
 agent-deck session fork my-proj   # Fork a supported session
 agent-deck session send my-proj --message-file task.md # Send a multiline prompt
 agent-deck session ref my-proj reviewer # Type a reference to my-proj into reviewer (not sent)
-agent-deck session remove my-proj # Remove stopped/errored session from registry (transcripts preserved)
+agent-deck session remove my-proj # Remove a session with no live process from registry (--force for a running one; transcripts preserved)
 agent-deck mcp attach my-proj exa # Attach MCP to session
 agent-deck skill attach my-proj docs --source pool --restart # Attach skill + restart
 agent-deck web                    # Start web UI on http://127.0.0.1:8420
@@ -18,7 +18,7 @@ agent-deck web                    # Start web UI on http://127.0.0.1:8420
 
 > **⚠️ Changed again after v1.16.32:** in the new-session dialog (`n`), **Enter creates the session from any row** with what is filled in: this folder, your last-used tool, the selected group, and the folder name when Name is empty. `n` then `Enter` is the whole common case; `N` on the home screen creates without the dialog. Tab/↓ reach the optional rows, `↓`/`Space` open the model list, and a wrong required field takes focus with the reason. To walk the form with Enter down to the **`[ Create session ]`** button instead, set `[ui].new_session_enter_advances = true`; **Ctrl+S** creates from any field in both modes.
 
-**First run:** a fresh install opens a Welcome that shows which agents you have (Claude Code, Codex, Gemini CLI, Pi), whether Claude and Codex are signed in (from their own `claude auth status` / `codex login status`), and the install command for any that are missing. `l` runs the tool's own login (`claude auth login`, `codex login`) in a session for you; agent-deck never touches your tokens. `Enter` opens the New Session dialog with the picked agent and this folder, and `Enter` again starts it. `Esc` skips, once and for good. **`Alt+W` ("Show me around")** shows what you can do any time.
+**First run:** a fresh install opens a Welcome that shows which agents you have (Claude Code, Codex, Gemini CLI, Antigravity CLI, Pi), whether Claude and Codex are signed in (from their own `claude auth status` / `codex login status`), and the install command for any that are missing. `l` runs the tool's own login (`claude auth login`, `codex login`) in a session for you; agent-deck never touches your tokens. `Enter` opens the New Session dialog with the picked agent and this folder, and `Enter` again starts it. `Esc` skips, once and for good. **`Alt+W` ("Show me around")** shows what you can do any time.
 
 ### Key Shortcuts
 
@@ -58,7 +58,7 @@ The main-menu composer currently supports local sessions only, not remote-sessio
 | `Shift+drag` | Select text natively (`Option+drag` in iTerm2) — see below |
 | `Alt+W` | Show me around: what you can do, your agents and sign-in |
 | `Alt+N` | What's new: this version's highlights and your reports it fixed ("Is it fixed for you?"); opens by itself after an update |
-| `?` | Full help |
+| `?` | Help (`Tab` for all keys) |
 
 > **Why can't I drag-select text?** The TUI holds the terminal in mouse
 > reporting mode so clicks, wheel scrolling and the divider drag work, which

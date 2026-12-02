@@ -14,6 +14,8 @@ Options:
     	Additional project directory on this host (repeatable)
   -assert-done
     	Append a completion-sentinel instruction to the message (default on for -c claude)
+  -auto
+    	Kimi only: Never Ask (full auto-approve)
   -auto-mode
     	Claude: --permission-mode auto for this session (persisted; requires -c claude)
   -b	Create new branch (use with --worktree)
@@ -49,6 +51,10 @@ Options:
     	Deprecated compatibility flag; children already inherit their parent group unless --group is supplied
   -inherit-telegram-env
     	Keep TELEGRAM_* env vars in the child (#1133); off by default to prevent duplicate plugin pollers
+  -install-codex-hooks
+    	Install a missing Codex notify hook in the shared Codex home; persists independently of this session
+  -instructions-file value
+    	Instruction file appended to this session's identity block at every start, restart, resume and fork (repeatable, or comma-separated; absolute path, ~ and $VAR expanded; #3206)
   -json
     	Output as JSON
   -location string
@@ -62,7 +68,7 @@ Options:
   -message-file string
     	Read the initial message from a file ('-' for stdin); avoids shell quoting of long prompts
   -model string
-    	Model ID/version to use for this session (claude, codex, gemini, opencode)
+    	Model ID/version to use for this session (claude, codex, gemini, opencode, kimi, antigravity)
   -new-branch
     	Create new branch
   -no-assert-done
@@ -80,7 +86,7 @@ Options:
   -no-transition-notify
     	Suppress transition event notifications to parent session
   -no-wait
-    	Don't wait for agent to be ready before sending message
+    	Don't wait for agent to be ready before sending message (Antigravity embeds it when the launcher is agy; a wrapper or custom tool waits for the composer)
   -p string
     	Parent session (short)
   -parent string
@@ -125,7 +131,7 @@ Options:
   -wrapper string
     	Wrapper command (use {command} to include tool command; auto-generated when --cmd includes extra flags; a known claude/codex subcommand in --cmd runs as-is with no wrapper instead)
   -yolo
-    	Enable YOLO mode for Gemini, Codex or Hermes sessions
+    	Full auto-approve for Gemini, Codex or Hermes; Kimi: Ask When Needed (middle tier)
 
 Examples:
   agent-deck launch . -c claude

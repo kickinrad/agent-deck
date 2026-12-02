@@ -27,6 +27,10 @@ func cliList(profile string, args []string) {
 	// Undocumented: SSHRunner passes this on its own remote invocation
 	// (#2331) so a slow `list --json` names its own status-pass duration.
 	statsFlag := fs.Bool(strings.TrimLeft(session.ListStatsFlag, "-"), false, "")
+	// `list --json --sync` (remote pollers): see list_sync_cmd.go.
+	syncFlags := registerListSyncFlags(fs)
+	// `list --cached --json` (#3220): versioned status feed, no tmux.
+	cachedFlag := fs.Bool("cached", false, listCachedFlagUsage)
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck list [options]")
@@ -44,10 +48,25 @@ func cliList(profile string, args []string) {
 		fmt.Println("  agent-deck -p work list            # List from 'work' profile")
 		fmt.Println("  agent-deck list --all              # List from all profiles")
 		fmt.Println("  agent-deck list --json --no-archived  # Live listing without archived sessions")
+		fmt.Println("  agent-deck list --cached --json    # Stored status + last substate, no tmux (status feed v1)")
 	}
 
 	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
 		exitCLI(1)
+	}
+	if ok, err := listCachedOptions(fs, *cachedFlag, jsonOutput.enabled(), *allProfiles, *syncFlags.sync, *statsFlag); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		exitCLI(1)
+	} else if ok {
+		handleListCached(profile, *includeSuperseded, *noArchived)
+		return
+	}
+	if opts, ok, err := syncFlags.options(fs, jsonOutput.enabled(), *allProfiles, *noArchived, *statsFlag); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		exitCLI(1)
+	} else if ok {
+		handleListSync(profile, *includeSuperseded, opts)
+		return
 	}
 
 	if !*allProfiles {
@@ -59,7 +78,7 @@ func cliList(profile string, args []string) {
 		AllProfiles:       *allProfiles,
 		IncludeSuperseded: *includeSuperseded,
 		ExcludeArchived:   *noArchived,
-		LiveStatus:        jsonOutput.enabled() && !*allProfiles,
+		LiveStatus:        !*allProfiles, // the table's STATUS column is the live status too
 	}, nil)
 	if jsonOutput.envelope() {
 		printEnvelope(res)
@@ -108,21 +127,36 @@ func cliList(profile string, args []string) {
 	}
 
 	fmt.Printf("Profile: %s\n\n", listed.Profile)
-	printSessionTable(listed.Sessions)
+	printSessionTable(listed.Sessions, true)
 	fmt.Printf("\nTotal: %d sessions\n", len(listed.Sessions))
 
 	printUpdateNotice()
 }
 
 // printSessionTable prints the TITLE/GROUP/PATH/ID/ACCOUNT table header and
-// rows shared by the single- and all-profile listings.
-func printSessionTable(rows []core.SessionRow) {
-	fmt.Printf("%-*s %-*s %-*s %-*s %s\n", tableColTitle, "TITLE", tableColGroup, "GROUP", tableColPath, "PATH", tableColIDDisplay, "ID", "ACCOUNT")
-	fmt.Println(strings.Repeat("-", tableColTitle+tableColGroup+tableColPath+tableColIDDisplay+5))
+// rows shared by the single- and all-profile listings. withStatus adds the
+// STATUS column (single profile, whose rows carry the live status).
+func printSessionTable(rows []core.SessionRow, withStatus bool) {
+	if withStatus {
+		fmt.Printf("%-*s %-*s %-*s %-*s %-*s %s\n", tableColTitle, "TITLE", tableColStatus, "STATUS", tableColGroup, "GROUP", tableColPath, "PATH", tableColIDDisplay, "ID", "ACCOUNT")
+		fmt.Println(strings.Repeat("-", tableColTitle+tableColStatus+tableColGroup+tableColPath+tableColIDDisplay+6))
+	} else {
+		fmt.Printf("%-*s %-*s %-*s %-*s %s\n", tableColTitle, "TITLE", tableColGroup, "GROUP", tableColPath, "PATH", tableColIDDisplay, "ID", "ACCOUNT")
+		fmt.Println(strings.Repeat("-", tableColTitle+tableColGroup+tableColPath+tableColIDDisplay+5))
+	}
 	for _, row := range rows {
 		idDisplay := row.ID
 		if len(idDisplay) > tableColIDDisplay {
 			idDisplay = idDisplay[:tableColIDDisplay]
+		}
+		if withStatus {
+			fmt.Printf("%-*s %-*s %-*s %-*s %-*s %s\n",
+				tableColTitle, truncate(row.Title, tableColTitle),
+				tableColStatus, listTableStatus(session.Status(row.Status), row.Archived),
+				tableColGroup, truncate(row.Group, tableColGroup),
+				tableColPath, truncate(row.Path, tableColPath),
+				tableColIDDisplay, idDisplay, strconv.Quote(row.Account))
+			continue
 		}
 		fmt.Printf("%-*s %-*s %-*s %-*s %s\n",
 			tableColTitle, truncate(row.Title, tableColTitle),
@@ -130,6 +164,16 @@ func printSessionTable(rows []core.SessionRow) {
 			tableColPath, truncate(row.Path, tableColPath),
 			tableColIDDisplay, idDisplay, strconv.Quote(row.Account))
 	}
+}
+
+// listTableStatus is the STATUS cell of the `list` table: the live status
+// `list --json` reports, or "archived" for an archived session (the TUI's
+// label for it), so an archived row no longer reads like a live one.
+func listTableStatus(status session.Status, archived bool) string {
+	if archived {
+		return "archived"
+	}
+	return StatusString(status)
 }
 
 // allProfilesSessionJSON is the per-session shape of `list --all --json`.
@@ -204,7 +248,7 @@ func renderListAllProfiles(listed core.SessionListOut, jsonOutput bool) {
 			continue
 		}
 		fmt.Printf("\n═══ Profile: %s ═══\n\n", p.Profile)
-		printSessionTable(p.Sessions)
+		printSessionTable(p.Sessions, false)
 		fmt.Printf("(%d sessions)\n", len(p.Sessions))
 		total += len(p.Sessions)
 	}
@@ -314,6 +358,12 @@ func renderGroupTable(listed core.GroupListOut) string {
 			}
 			if g.Status.Idle > 0 {
 				parts = append(parts, fmt.Sprintf("○ %d", g.Status.Idle))
+			}
+			if g.Status.Stopped > 0 {
+				parts = append(parts, fmt.Sprintf("■ %d", g.Status.Stopped))
+			}
+			if g.Status.Error > 0 {
+				parts = append(parts, fmt.Sprintf("✕ %d", g.Status.Error))
 			}
 			statusStr = strings.Join(parts, " ")
 		}

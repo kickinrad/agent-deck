@@ -276,6 +276,17 @@ func claudeExactTranscriptCopies(inst *Instance) ([]TranscriptCandidate, error) 
 	if inst == nil {
 		return nil, fmt.Errorf("Claude source instance is nil")
 	}
+	return claudeExactTranscriptCopiesIn(inst, inst.EffectiveWorkingDir())
+}
+
+// claudeExactTranscriptCopiesIn is claudeExactTranscriptCopies for a working
+// directory other than inst's own, still in inst's own account dir and still
+// keyed on inst's exact conversation id. #3326 uses it for the worktree dirs
+// Claude Code's EnterWorktree moves a conversation into.
+func claudeExactTranscriptCopiesIn(inst *Instance, workingDir string) ([]TranscriptCandidate, error) {
+	if inst == nil {
+		return nil, fmt.Errorf("Claude source instance is nil")
+	}
 	if err := validateExactSessionID(inst.ClaudeSessionID); err != nil {
 		return nil, fmt.Errorf("invalid Claude source identity: %w", err)
 	}
@@ -283,7 +294,7 @@ func claudeExactTranscriptCopies(inst *Instance) ([]TranscriptCandidate, error) 
 	if err != nil {
 		return nil, err
 	}
-	keys := claudeProjectKeyCandidates(inst.EffectiveWorkingDir())
+	keys := claudeProjectKeyCandidates(workingDir)
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("source Claude effective working directory is empty")
 	}
@@ -391,6 +402,10 @@ func resolveExactPiSessionArtifact(inst *Instance) (piSessionArtifact, error) {
 		}
 		path := filepath.Join(dir, entry.Name())
 		info, statErr := os.Lstat(path)
+		if errors.Is(statErr, os.ErrNotExist) {
+			// Gone since ReadDir: not a candidate, and not a reason to fail.
+			continue
+		}
 		if statErr != nil {
 			return piSessionArtifact{}, fmt.Errorf("inspect Pi session artifact: %w", statErr)
 		}
@@ -401,6 +416,9 @@ func resolveExactPiSessionArtifact(inst *Instance) (piSessionArtifact, error) {
 		// the historical session.jsonl fixture/installation shape compatible,
 		// but never apply that exception to generated filenames.
 		id, headerErr := readValidatedPiSessionHeader(path, inst.EffectiveWorkingDir(), entry.Name() == "session.jsonl")
+		if errors.Is(headerErr, os.ErrNotExist) {
+			continue
+		}
 		if headerErr != nil {
 			return piSessionArtifact{}, headerErr
 		}

@@ -32,8 +32,15 @@ import (
 // reload each poll is deliberate: a fresh OS process has no StatusFileWatcher,
 // so the only way to observe the target's newest hook edge is to re-read it
 // from disk.
+//
+// The store each poll opens is closed when the lookup returns, on every path:
+// a queued send polls this for as long as its target stays busy, and an
+// unclosed store per poll left a worker holding thousands of state.db
+// descriptors (#3294). It stays open until then because the status pipeline
+// can write hook-lag evidence back through the instance's store.
 func fetchHookDrivenStatus(profile, sessionRef string) (string, error) {
-	_, instances, _, err := loadSessionData(profile)
+	instances, releaseStore, err := openSessionInstances(profile)
+	defer releaseStore()
 	if err != nil {
 		return "", err
 	}
@@ -84,7 +91,7 @@ func hookDrivenBusy(inst *session.Instance) (busy, known bool) {
 func handleSessionSend(profile string, args []string) {
 	fs := flag.NewFlagSet("session send", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
-	jsonOutput := fs.Bool("json", false, "Output as JSON")
+	jsonOutput := fs.Bool("json", false, "Output as JSON; on its own (no --wait/--stream/--draft/--no-wait) it delivers through the queue and returns a send_id")
 	quiet := fs.Bool("q", false, "Quiet mode: nothing on a confirmed delivery; one stderr line when delivery is unconfirmed or queued; errors as usual")
 	noWait := fs.Bool("no-wait", false, "Don't wait for agent to be ready (send immediately)")
 	wait := fs.Bool("wait", false, "Block until agent finishes processing, then print output (Claude socket waits share --timeout between observing a fresh turn and its completed reply; returns immediately with wait_outcome=unverified_busy_target/unverified_busy_probe_failed if the target could not be shown idle)")
@@ -93,7 +100,7 @@ func handleSessionSend(profile string, args []string) {
 	messageFile := fs.String("message-file", "", "Read the message from a file ('-' for stdin) instead of a positional argument; avoids shell quoting of long prompts")
 	deferIfBusy := fs.Bool("defer-if-busy", false, "Hold delivery until the target is idle (turn-finished, hook-driven) instead of interrupting a mid-generation turn (incompatible with --no-wait)")
 	deferTimeout := fs.Duration("defer-timeout", 30*time.Minute, "Max time --defer-if-busy holds a busy target before dropping the message with a non-zero exit")
-	timeout := fs.Duration("timeout", sessionSendDefaultTimeout, "Max time to wait for the agent to become ready, and separately (with --wait/--stream) one shared budget for the message's turn to start, finish, and its reply to be read")
+	timeout := fs.Duration("timeout", sessionSendDefaultTimeout, "Max time to wait for the agent to become ready; with --wait/--stream, one budget for the whole call: readiness, the message's turn starting and finishing, and its reply being read")
 	streamIdle := fs.Duration("stream-idle", 10*time.Second, "Max idle time before --stream aborts with error")
 	streamCharBudget := fs.Int("stream-char-budget", 4000, "Char budget for text flush in --stream mode")
 	streamToolBudget := fs.Int("stream-tool-budget", 3, "Tool-event budget for text flush in --stream mode")
@@ -136,7 +143,7 @@ func handleSessionSend(profile string, args []string) {
 		fmt.Println("  agent-deck session send my-project \"what is this?\" --image shot.png")
 		fmt.Println("  agent-deck session send my-project --no-wait -- \"-v is the message\"   # text after -- is never a flag")
 		fmt.Println()
-		fmt.Println("--json (without --wait/--stream/--draft/--no-wait) and --queue return a durable")
+		fmt.Println("--json (without --wait/--stream/--draft/--no-wait) and --queue deliver through the queue and return a durable")
 		fmt.Println("  send_id with verdict queued. Claude accepts input while busy; other harnesses wait")
 		fmt.Println("  for idle. send-status and delivery events upgrade the verdict when evidence arrives.")
 		fmt.Println("  The send is watched until its text lands in")
@@ -144,10 +151,11 @@ func handleSessionSend(profile string, args []string) {
 		fmt.Println("  target_busy) is retried with a doubling wait capped at 1m; after the 30m budget the send")
 		fmt.Println("  fails with a reason, and a sender session gets the failure in its inbox.")
 		fmt.Println("  Exit 0 queued, 1 failed at once (e.g. target not running).")
-		fmt.Println("From inside an agent-deck session, a send to a Claude target starts with one")
-		fmt.Println("  [agent-deck from:<your session id>] line so the reply is routed back to you")
-		fmt.Println("  (urgent in your inbox). --no-tag or [send] tag_sends = false turns it off;")
-		fmt.Println("  slash commands, --draft and heartbeats are never tagged. --json reports tagged.")
+		fmt.Println("Claude-to-Claude sends start with [agent-deck from:<your session id>];")
+		fmt.Println("  the receiver's reply is routed back to your inbox. Pi-to-Pi and Pi-to-Claude")
+		fmt.Println("  sends include the same source id, but require an explicit session send reply.")
+		fmt.Println("  --no-tag or [send] tag_sends = false turns it off. Slash commands, --draft,")
+		fmt.Println("  heartbeats and Pi !/!! shell commands are never tagged. --json reports tagged.")
 		fmt.Println("--image: Claude Code and Gemini receive @path; Codex takes images only at launch (-i), so a")
 		fmt.Println("  running Codex session exits 2, as does any other harness. Exit codes: 0 sent/queued,")
 		fmt.Println("  1 delivery failed, 2 usage error, unknown session or unsupported image.")
@@ -161,6 +169,7 @@ func handleSessionSend(profile string, args []string) {
 	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
 		exitCLI(1)
 	}
+	budget := newSendWaitBudget(*timeout, *wait || *stream, time.Now)
 	remaining := fs.Args()
 
 	out := NewCLIOutput(*jsonOutput, *quiet)
@@ -193,6 +202,11 @@ func handleSessionSend(profile string, args []string) {
 	message, err := resolveMessageInput(strings.Join(remaining[1:], " "), *messageFile, os.Stdin)
 	if err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+
+	if strings.TrimSpace(message) == "" && len(images) == 0 {
+		out.Error("message is empty: nothing to send", ErrCodeInvalidOperation)
 		exitCLI(1)
 	}
 
@@ -391,8 +405,9 @@ func handleSessionSend(profile string, args []string) {
 	needsReady := !*noWait && !busyAcceptsInput
 	waitAgentReady := func(d time.Duration) error {
 		return send.WaitForAgentReady(tmuxSess, inst.Tool, d, send.PromptGates{
-			ClaudeComposer: session.IsClaudeCompatible(inst.Tool),
-			CodexPrompt:    session.IsCodexCompatible(inst.Tool),
+			ClaudeComposer:      session.IsClaudeCompatible(inst.Tool),
+			CodexPrompt:         session.IsCodexCompatible(inst.Tool),
+			AntigravityComposer: session.IsAntigravityCompatible(inst.Tool),
 		})
 	}
 	var acceptanceGuard *codexAcceptanceGuard
@@ -443,6 +458,9 @@ func handleSessionSend(profile string, args []string) {
 				}
 			}
 			readyBudget := *timeout
+			if waitReady != nil {
+				readyBudget = budget.readyTimeout()
+			}
 			if readyBudget <= 0 {
 				readyBudget = send.DefaultAgentReadyTimeout
 			}
@@ -473,7 +491,7 @@ func handleSessionSend(profile string, args []string) {
 
 	if needsReady {
 		if !readyWaited {
-			if err := waitAgentReady(*timeout); err != nil {
+			if err := waitAgentReady(budget.readyTimeout()); err != nil {
 				failReady(err)
 			}
 		}
@@ -830,7 +848,7 @@ func handleSessionSend(profile string, args []string) {
 	// One --timeout budget for everything after delivery: establishing turn
 	// identity, observing completion, and reading the reply. Each phase gets
 	// what is left, never a fresh copy (PR #2043 round 2).
-	waitDeadline := time.Now().Add(*timeout)
+	waitDeadline := budget.completionDeadline()
 
 	if skippedOutcome != "" {
 		// Refuse attribution before waiting for any transcript path or turn.
@@ -988,7 +1006,9 @@ func handleSessionSend(profile string, args []string) {
 		if responseErr != nil {
 			// Fallback: reload session from DB in case tmux env was also stale
 			// (e.g., /clear created a new session that TUI or hooks detected)
-			if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+			freshInstances, releaseFresh, loadErr := openSessionInstances(profile)
+			defer releaseFresh()
+			if loadErr == nil {
 				if freshInst, _, _ := ResolveSession(sessionRef, freshInstances); freshInst != nil {
 					if structuredCodexWait {
 						response, responseErr = waitForCodexTurnOutput(freshInst, acceptedTurn.TurnGeneration, waitDeadline)
@@ -1156,7 +1176,7 @@ func awaitTranscriptPath(inst *session.Instance, sessionRef, profile string, pee
 		if !time.Now().Before(deadline) {
 			return "", fmt.Errorf("session transcript not found before the --timeout deadline (session id=%q)", resolved.ClaudeSessionID)
 		}
-		if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+		if freshInstances, loadErr := loadSessionInstances(profile); loadErr == nil {
 			peers = freshInstances
 			if fi, _, _ := ResolveSession(sessionRef, freshInstances); fi != nil {
 				resolved = fi
@@ -2031,7 +2051,7 @@ func streamSessionSend(inst *session.Instance, sessionRef, profile string, turnI
 	// (issue #1349 defense-in-depth #2): streaming the wrong transcript is one
 	// of the corruption symptoms the rebind bug caused.
 	var peers []*session.Instance
-	if _, initial, _, loadErr := loadSessionData(profile); loadErr == nil {
+	if initial, loadErr := loadSessionInstances(profile); loadErr == nil {
 		peers = initial
 	}
 	deadline := time.Now().Add(opts.timeout)
@@ -2047,7 +2067,7 @@ func streamSessionSend(inst *session.Instance, sessionRef, profile string, turnI
 			break
 		}
 		// Refresh from DB in case the session was just created.
-		if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+		if freshInstances, loadErr := loadSessionInstances(profile); loadErr == nil {
 			peers = freshInstances
 			if fi, _, _ := ResolveSession(sessionRef, freshInstances); fi != nil {
 				resolvedInst = fi

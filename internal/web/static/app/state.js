@@ -3,6 +3,7 @@
 // Preact components import these and read .value reactively.
 import { signal } from '@preact/signals'
 import { apiFetch } from './api.js'
+import { activeTabSignal } from './uiState.js'
 
 // Session data from SSE snapshot
 export const sessionsSignal = signal([])
@@ -30,6 +31,15 @@ export function selectSession(id) {
 export function selectGroup(path) {
   selectedIdSignal.value = null
   selectedGroupSignal.value = path
+}
+
+// openTab is what a tab button or a palette tab command does. A selected
+// group's stats panel covers every tab pane (AppShell.js Panes), so a tab
+// click while a group is selected used to highlight the tab and show nothing.
+// Opening a tab leaves the group; a selected session stays selected.
+export function openTab(id) {
+  selectedGroupSignal.value = null
+  activeTabSignal.value = id
 }
 
 // SSE connection state: 'connecting' | 'connected' | 'disconnected'
@@ -198,6 +208,12 @@ export const fileLinkHostSignal = signal('')
 // handoff: new signals are APPENDED AT THE TAIL to preserve clean merges.
 export const sessionsLoadedSignal = signal(false)
 
+// Set when the server answers 401 to the boot menu load: the server was
+// started with --token/--token-file and this page has no token ('missing') or
+// a wrong one ('rejected'). App.js then shows a sign-in screen instead of a
+// shell that looks like an empty deck. null = no auth problem seen.
+export const authRequiredSignal = signal(null)
+
 // PR-B: profiles list from GET /api/profiles, hydrated once on AppShell mount.
 // Shape: { current: string, profiles: string[] }. The Topbar reads this to
 // build the profile dropdown (replacing hardcoded options).
@@ -232,5 +248,45 @@ export async function loadArchivedSessions() {
   } catch (_) {
     if (seq !== archivedRequestSeq) return
     archivedSessionsSignal.value = []
+  }
+}
+
+// applySettings copies GET /api/settings into the signals above. AppShell and
+// the phone shell both call it, so a phone gets the same mutation gate, tool
+// lists and terminal link policy (issue #1682) as the desktop.
+export function applySettings(data) {
+  if (typeof data.webMutations === 'boolean') {
+    mutationsEnabledSignal.value = data.webMutations
+  }
+  if (typeof data.toolFilter === 'boolean') {
+    toolFilterSignal.value = data.toolFilter
+  }
+  if (Array.isArray(data.visibleTools)) {
+    visibleToolsSignal.value = data.visibleTools
+  }
+  if (typeof data.toolFilterFallback === 'boolean') {
+    toolFilterFallbackSignal.value = data.toolFilterFallback
+  }
+  if (Array.isArray(data.hiddenTools)) {
+    hiddenToolsSignal.value = data.hiddenTools
+  }
+  if (Array.isArray(data.pickerTools) && data.pickerTools.length > 0) {
+    pickerToolsSignal.value = data.pickerTools
+  }
+  if (data.modelCatalog && typeof data.modelCatalog === 'object' && !Array.isArray(data.modelCatalog)) {
+    modelCatalogSignal.value = data.modelCatalog
+  }
+  // Terminal link-open policy (issue #1682).
+  if (Array.isArray(data.trustedDomains)) {
+    trustedDomainsSignal.value = data.trustedDomains
+  }
+  if (typeof data.confirmLinkOpen === 'boolean') {
+    confirmLinkOpenSignal.value = data.confirmLinkOpen
+  }
+  if (Array.isArray(data.fileLinkRoots)) {
+    fileLinkRootsSignal.value = data.fileLinkRoots
+  }
+  if (typeof data.fileLinkHost === 'string') {
+    fileLinkHostSignal.value = data.fileLinkHost
   }
 }
