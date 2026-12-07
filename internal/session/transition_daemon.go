@@ -623,6 +623,15 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 				if isLiveSessionStatus(inst.Status) && inst.Exists() {
 					inst.UpdateHookStatus(hs)
 				}
+				// A nested `claude -p` run in the pane writes this hook file
+				// too: its SessionStart or Stop is not this child's turn edge,
+				// and using it sent the parent a waiting record for a running
+				// child (kickinrad/agent-deck#32). UpdateHookStatus above
+				// rejects and logs it; checked after, so a session it just
+				// rebound to counts as the instance's own.
+				if IsClaudeCompatible(inst.Tool) && inst.claudeHookIsForeign(hs) {
+					continue
+				}
 				hookStatuses[inst.ID] = hs
 				if candidate, ok := terminalHookTransitionCandidate(inst.Tool, hs); ok {
 					hookCandidates[inst.ID] = candidate

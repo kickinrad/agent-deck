@@ -511,13 +511,15 @@ func (i *Instance) foreignClaudeHookReason(sessionID, cwd string, explicitClear 
 	return ""
 }
 
-// claudeTerminalHookIsForeign reports whether hs is a terminal hook
-// (SessionEnd) from a session other than this Claude instance's own (see
-// foreignClaudeHookReason). The caller checks that the instance is
-// Claude-compatible, as its status pass resolves it. Caller holds i.mu.
-func (i *Instance) claudeTerminalHookIsForeign(hs *HookStatus) bool {
-	return isTerminalHookEvent(hs.Event) &&
-		i.foreignClaudeHookReason(strings.TrimSpace(hs.SessionID), hs.Cwd, false) != ""
+// claudeHookIsForeign reports whether hs, any event, comes from a session
+// other than this Claude instance's own (see foreignClaudeHookReason), with
+// UpdateHookStatus's rules: an owned native /clear start vouches for itself.
+// A nested `claude -p` run in the pane writes SessionStart, Stop and
+// SessionEnd to this instance's hook file; a raw read of that file must not
+// take them for this instance's turn (kickinrad/agent-deck#32). The caller
+// checks that the instance is Claude-compatible. Caller holds i.mu or owns i.
+func (i *Instance) claudeHookIsForeign(hs *HookStatus) bool {
+	return i.foreignClaudeHookReason(strings.TrimSpace(hs.SessionID), hs.Cwd, i.isExplicitClaudeClearStart(hs)) != ""
 }
 
 // bindCodexSessionFromHook is the Codex counterpart of
