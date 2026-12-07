@@ -72,9 +72,11 @@ func TestIssue3012_RestartTokenTurnSeqGate(t *testing.T) {
 		{"a config that does not load", func(t *testing.T, home string, f *turnTestFixture) {
 			writeConfigTOML(t, home, "[claude\n")
 		}, "none"},
-		{"configured alias that picks its own config dir", func(t *testing.T, home string, f *turnTestFixture) {
+		// The configured command, wrapper or not, is the resume's own
+		// (kickinrad/agent-deck#32); a session's own custom command is not.
+		{"configured wrapper command", func(t *testing.T, home string, f *turnTestFixture) {
 			writeConfigTOML(t, home, "[claude]\ncommand = \"cdw\"\n")
-		}, "none"},
+		}, want},
 		{"inline env before the binary", func(t *testing.T, home string, f *turnTestFixture) {
 			writeConfigTOML(t, home, "[claude]\ncommand = \"CLAUDE_CONFIG_DIR=/elsewhere claude\"\n")
 		}, "none"},

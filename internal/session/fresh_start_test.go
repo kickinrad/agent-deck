@@ -451,11 +451,14 @@ func TestIssue2954_FreshCommandsLeaveAToken(t *testing.T) {
 			writeConfigTOML(t, home, "[claude]\ncommand = \"/opt/tools/bin/claude\"\nconfig_dir = \""+filepath.Join(home, "other-claude")+"\"\n")
 			return inst.buildClaudeCommand("claude")
 		}, true, true},
-		// Fresh, but its turns may not show on this host: no token.
-		{"configured alias that picks its own config dir", func(t *testing.T, home string, inst *Instance) string {
+		// The configured command is the launch's own (kickinrad/agent-deck#32):
+		// a wrapper such as agent-deck-claude gets the token too. Its turns
+		// are judged by the hooks in the dir the builder leaves to it.
+		{"configured wrapper command", func(t *testing.T, home string, inst *Instance) string {
 			writeConfigTOML(t, home, "[claude]\ncommand = \"cdw\"\n")
 			return inst.buildClaudeCommand("claude")
-		}, true, false},
+		}, true, true},
+		// Fresh, but its turns may not show on this host: no token.
 		{"inline env before the binary", func(t *testing.T, home string, inst *Instance) string {
 			writeConfigTOML(t, home, "[claude]\ncommand = \"CLAUDE_CONFIG_DIR=/elsewhere claude\"\n")
 			return inst.buildClaudeCommand("claude")

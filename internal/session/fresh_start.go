@@ -18,8 +18,8 @@ import (
 //
 // The start leaves a token in runtime/fresh-start/<id>.json, written just
 // before the spawn and removed if the spawn fails, for a command that starts
-// a new conversation in the claude binary itself, whose turns this host can
-// see: local, unwrapped, hooks on. Any other start removes a stale one. A
+// a new conversation in the claude binary or the configured Claude command,
+// whose turns this host can see: local, unwrapped, hooks on. Any other start removes a stale one. A
 // resuming restart leaves none (its boot is the restart token's); RestartFresh
 // starts a new conversation through Start and gets one. The daemon then
 // turns the child's arrival at its empty prompt with no turn since the start
