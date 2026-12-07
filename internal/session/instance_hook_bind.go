@@ -226,7 +226,23 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	// skipped and the prior ClaudeSessionID stays. That is the correct call —
 	// the session is already gone, so binding its (possibly reused) id onto a
 	// now-dead instance is the corruption we are preventing, not a feature.
+	//
+	// A terminal event still passes the ownership checks below: a nested agent
+	// CLI run in this pane (a slow shell command running `claude -p`) inherits
+	// AGENTDECK_INSTANCE_ID, and its SessionEnd read this instance as dead
+	// while it kept running, sending its parent an error record
+	// (kickinrad/agent-deck#28).
 	if isTerminalHookEvent(status.Event) {
+		if IsClaudeCompatible(i.Tool) {
+			if reason := i.foreignClaudeHookReason(strings.TrimSpace(status.SessionID), status.Cwd, false); reason != "" {
+				restoreHook()
+				_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
+					InstanceID: i.ID, Tool: i.Tool, Action: "reject",
+					Source: "hook_payload", OldID: i.ClaudeSessionID, Candidate: strings.TrimSpace(status.SessionID),
+					HookEvent: status.Event, Reason: reason,
+				})
+			}
+		}
 		return
 	}
 
@@ -262,22 +278,21 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 			i.confirmClaudeSessionLink(sessionID, hookSource)
 			return
 		}
-		// Issue #1729 guard: a candidate whose hook-reported cwd is provably
-		// outside every path this instance owns is a foreign ephemeral — the
-		// classic case is a headless `claude -p --no-session-persistence`
-		// worker (spawned by a plugin with cwd=$TMPDIR) that inherited our
-		// AGENTDECK_INSTANCE_ID from the tmux pane environment. Such
-		// candidates must never influence instance state: no bind (including
-		// cold start, which previously accepted ANY first candidate), no
-		// rebind, and no status flip (restore the pre-event fields). An empty
-		// cwd (legacy hook files, agents that send none) is not evidence and
-		// never blocks.
-		if i.hookCwdIsForeign(status.Cwd) {
+		// Claude explicitly identifies an in-pane /clear with a SessionStart
+		// source="clear" event. When its cwd is exactly this instance's primary
+		// project, that native identity is stronger than the size/mtime heuristic:
+		// the new transcript may be smaller and not yet flushed. Other starts
+		// (including resume) remain subject to every established guard.
+		explicitClear := i.isExplicitClaudeClearStart(status)
+		// A foreign ephemeral never influences instance state: no bind, no
+		// rebind, and no status flip (restore the pre-event fields). See
+		// foreignClaudeHookReason.
+		if reason := i.foreignClaudeHookReason(sessionID, status.Cwd, explicitClear); reason != "" {
 			restoreHook()
 			_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
 				InstanceID: i.ID, Tool: i.Tool, Action: "reject",
 				Source: hookSource, OldID: i.ClaudeSessionID, Candidate: sessionID,
-				HookEvent: status.Event, Reason: "candidate_cwd_outside_instance_paths",
+				HookEvent: status.Event, Reason: reason,
 			})
 			i.retractClaudeCandidateLink(sessionID)
 			return
@@ -286,30 +301,6 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 		// unconditionally; there is nothing to protect.
 		if i.ClaudeSessionID == "" {
 			i.bindClaudeSessionFromHook(sessionID, hookSource, status.Event, "bind")
-			return
-		}
-		// Claude explicitly identifies an in-pane /clear with a SessionStart
-		// source="clear" event. When its cwd is exactly this instance's primary
-		// project, that native identity is stronger than the size/mtime heuristic:
-		// the new transcript may be smaller and not yet flushed. Other starts
-		// (including resume) remain subject to every established guard.
-		explicitClear := i.isExplicitClaudeClearStart(status)
-		// v1.7.7 guard: candidate must have any conversation data at all unless
-		// the owned native /clear identity above vouches for the fresh session.
-		if !explicitClear && !sessionHasConversationData(i, sessionID) {
-			// A different session id with NO conversation data on an established
-			// instance is a foreign ephemeral (a `claude -p` child that inherited
-			// our AGENTDECK_INSTANCE_ID) — it doesn't own this instance, so its
-			// status must not stick either. Restore the pre-event status so the
-			// foreign hook is a no-op, not a flip. (A real /clear or fork carries
-			// conversation data and never reaches this branch.)
-			restoreHook()
-			_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
-				InstanceID: i.ID, Tool: i.Tool, Action: "reject",
-				Source: hookSource, OldID: i.ClaudeSessionID, Candidate: sessionID,
-				HookEvent: status.Event, Reason: "candidate_has_no_conversation_data",
-			})
-			i.retractClaudeCandidateLink(sessionID)
 			return
 		}
 		// v1.7.23 guard (issue #661): when BOTH current and candidate have
@@ -490,6 +481,43 @@ func isManagedRootClaudeProcessFromTable(panePIDs []int, candidatePID int, procT
 		}
 	}
 	return false
+}
+
+// foreignClaudeHookReason reports why a Claude hook naming sessionID, sent
+// from cwd, belongs to a session other than this instance's own, or "" when
+// it may be the instance's own. Caller holds i.mu. The foreign session is an
+// ephemeral agent CLI that inherited our AGENTDECK_INSTANCE_ID from the tmux
+// pane: a headless `claude -p` worker a plugin spawns, or one a slow shell
+// command in this pane runs.
+//
+//   - Issue #1729: its hook-reported cwd is provably outside every path this
+//     instance owns. An empty cwd (legacy hook files, agents that send none)
+//     is not evidence and never blocks. Checked even before a first bind,
+//     which would otherwise accept any candidate.
+//   - v1.7.7: an established instance sees a different session id with no
+//     conversation data at all. A real /clear or fork carries conversation
+//     data and never matches. explicitClear (an owned native /clear start,
+//     see isExplicitClaudeClearStart) vouches for a fresh session instead.
+func (i *Instance) foreignClaudeHookReason(sessionID, cwd string, explicitClear bool) string {
+	if sessionID == "" || sessionID == i.ClaudeSessionID {
+		return ""
+	}
+	if i.hookCwdIsForeign(cwd) {
+		return "candidate_cwd_outside_instance_paths"
+	}
+	if i.ClaudeSessionID != "" && !explicitClear && !sessionHasConversationData(i, sessionID) {
+		return "candidate_has_no_conversation_data"
+	}
+	return ""
+}
+
+// claudeTerminalHookIsForeign reports whether hs is a terminal hook
+// (SessionEnd) from a session other than this Claude instance's own (see
+// foreignClaudeHookReason). The caller checks that the instance is
+// Claude-compatible, as its status pass resolves it. Caller holds i.mu.
+func (i *Instance) claudeTerminalHookIsForeign(hs *HookStatus) bool {
+	return isTerminalHookEvent(hs.Event) &&
+		i.foreignClaudeHookReason(strings.TrimSpace(hs.SessionID), hs.Cwd, false) != ""
 }
 
 // bindCodexSessionFromHook is the Codex counterpart of
