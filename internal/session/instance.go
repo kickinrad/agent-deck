@@ -2647,7 +2647,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	// COLD LOAD: CLI doesn't run StatusFileWatcher, so hookStatus is always empty.
 	// Read the hook file from disk once to give CLI the same fast path as the TUI.
 	if i.hookStatus == "" && pass.HookStatusTool(i.Tool) {
-		if hs := readHookStatusForPass(i.ID); hs != nil && !(pass.IsCodexCompatible(i.Tool) && i.codexHookFromForeignThread(hs)) {
+		if hs := readHookStatusForPass(i.ID); hs != nil && !(pass.IsCodexCompatible(i.Tool) && i.codexHookFromForeignThread(hs)) && !(pass.IsClaudeCompatible(i.Tool) && i.claudeTerminalHookIsForeign(hs)) {
 			i.hookStatus = hs.Status
 			i.hookEvent = hs.Event
 			i.hookLastUpdate = hs.UpdatedAt
