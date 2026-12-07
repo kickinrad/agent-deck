@@ -146,7 +146,7 @@ func noteRestartToken(i *Instance, now time.Time) {
 	tok := restartToken{At: now, Reason: i.restartReason, Tool: i.Tool, OldPID: instancePanePID(i)}
 	// The command the resume runs: the session's own custom one, as
 	// buildClaudeResumeCommand picks it, or the configured one.
-	if claudeTurnSeqObservable(i) && !i.resumeRunsCustomCommand() && freshStartObservable(GetClaudeCommandForInstance(i)) {
+	if claudeTurnSeqObservable(i) && !i.resumeRunsCustomCommand() && freshStartObservable(i, GetClaudeCommandForInstance(i)) {
 		tok.TurnSeq = restartSettledTurnSeq(i.ID)
 	}
 	// The transcript end is recorded either way: it is the rule for a token

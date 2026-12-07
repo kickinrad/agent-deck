@@ -54,13 +54,19 @@ type freshStartToken struct {
 	TurnSeq *uint64 `json:"turn_seq,omitempty"`
 }
 
-// freshStartObservable reports whether claudeCmd runs the claude binary itself
-// (bare or a path), with no alias (#1822 F3, e.g. cdw) or inline env before
-// it, which may pick a config dir the transcript lookup and hooks do not see.
-// The restart token asks it too, before it records turn_seq.
-func freshStartObservable(claudeCmd string) bool {
+// freshStartObservable reports whether claudeCmd, the command i's spawn runs,
+// is the claude binary itself (bare or a path) or i's configured Claude
+// command ([claude].command, group or conductor), with no inline env before
+// it. A configured wrapper (agent-deck-claude) runs Claude under the config
+// dir claudeTurnSeqObservable checks (#1822 F3 leaves CLAUDE_CONFIG_DIR to
+// it); a per-session custom command does not. The restart token asks it too,
+// before it records turn_seq.
+func freshStartObservable(i *Instance, claudeCmd string) bool {
 	fields := strings.Fields(claudeCmd)
-	return len(fields) > 0 && !isShellEnvAssignment(fields[0]) && isClaudeCommand(claudeCmd)
+	if len(fields) == 0 || isShellEnvAssignment(fields[0]) {
+		return false
+	}
+	return isClaudeCommand(claudeCmd) || claudeCmd == GetClaudeCommandForInstance(i)
 }
 
 // noteFreshStart writes i's token before the spawn when the command just built
