@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -55,18 +56,97 @@ type freshStartToken struct {
 }
 
 // freshStartObservable reports whether claudeCmd, the command i's spawn runs,
-// is the claude binary itself (bare or a path) or i's configured Claude
-// command ([claude].command, group or conductor), with no inline env before
-// it. A configured wrapper (agent-deck-claude) runs Claude under the config
-// dir claudeTurnSeqObservable checks (#1822 F3 leaves CLAUDE_CONFIG_DIR to
-// it); a per-session custom command does not. The restart token asks it too,
-// before it records turn_seq.
+// starts a new conversation in the claude binary itself (bare or a path) or
+// i's configured Claude command ([claude].command, group or conductor). It
+// sees through a leading `env` with assignments and -u options, as dispatch
+// launches a child (`env DISPATCH_LAUNCH_TARGET=... agent-deck-claude
+// --agent x`), and through flags after the program, unless that env prefix
+// sets or unsets CLAUDE_CONFIG_DIR or HOME (Claude would then read hooks from
+// a dir other than the one claudeTurnSeqObservable checks) or a flag resumes
+// or continues a conversation. A bare inline assignment before the program
+// keeps it off, as before. A configured wrapper (agent-deck-claude) runs
+// Claude under the config dir claudeTurnSeqObservable checks (#1822 F3 leaves
+// CLAUDE_CONFIG_DIR to it); another program does not. The restart token asks
+// it too, before it records turn_seq.
 func freshStartObservable(i *Instance, claudeCmd string) bool {
-	fields := strings.Fields(claudeCmd)
-	if len(fields) == 0 || isShellEnvAssignment(fields[0]) {
+	prog, ok := claudeLaunchProgram(claudeCmd)
+	if !ok {
 		return false
 	}
-	return isClaudeCommand(claudeCmd) || claudeCmd == GetClaudeCommandForInstance(i)
+	if isClaudeCommand(prog) {
+		return true
+	}
+	configured, ok := claudeLaunchProgram(GetClaudeCommandForInstance(i))
+	return ok && sameLaunchProgram(prog, configured)
+}
+
+// claudeLaunchProgram returns the program word of command, read past a
+// leading `env` with its NAME=value assignments and -u NAME options. It is
+// false for anything freshStartObservable must not trust: an empty command,
+// a bare inline assignment, another env option, an env prefix that touches
+// CLAUDE_CONFIG_DIR or HOME, or a flag after the program that resumes or
+// continues a conversation.
+func claudeLaunchProgram(command string) (string, bool) {
+	fields := strings.Fields(command)
+	if len(fields) == 0 || isShellEnvAssignment(fields[0]) {
+		return "", false
+	}
+	n := 0
+	if filepath.Base(fields[0]) == "env" {
+	prefix:
+		for n = 1; n < len(fields); n++ {
+			name, f := "", fields[n]
+			switch {
+			case isShellEnvAssignment(f):
+				name, _, _ = strings.Cut(f, "=")
+			case (f == "-u" || f == "--unset") && n+1 < len(fields):
+				n++
+				name = fields[n]
+			case strings.HasPrefix(f, "--unset="):
+				name = strings.TrimPrefix(f, "--unset=")
+			case strings.HasPrefix(f, "-u") && len(f) > 2:
+				name = f[2:]
+			case strings.HasPrefix(f, "-"):
+				return "", false // -i, -C, -S and the rest change what runs
+			default:
+				break prefix // the program word
+			}
+			if name == "CLAUDE_CONFIG_DIR" || name == "HOME" {
+				return "", false
+			}
+		}
+		if n == len(fields) {
+			return "", false
+		}
+	}
+	for _, arg := range fields[n+1:] {
+		flag, _, _ := strings.Cut(arg, "=")
+		switch flag {
+		case "--resume", "-r", "--continue", "-c", "--fork-session":
+			return "", false
+		}
+	}
+	return strings.Trim(fields[n], `"'`), true
+}
+
+// sameLaunchProgram reports whether two program words name the same program:
+// equal, or one a bare name that this process's PATH resolves to the other.
+// shortcut: the pane's PATH may differ from the deck's; a miss leaves the
+// guard off, as before. Upgrade if a launch names its wrapper by a bare name
+// only the pane's PATH resolves.
+func sameLaunchProgram(a, b string) bool {
+	if a == b {
+		return true
+	}
+	resolve := func(p string) string {
+		if !strings.Contains(p, "/") {
+			if found, err := exec.LookPath(p); err == nil {
+				p = found
+			}
+		}
+		return filepath.Clean(p)
+	}
+	return resolve(a) == resolve(b)
 }
 
 // noteFreshStart writes i's token before the spawn when the command just built

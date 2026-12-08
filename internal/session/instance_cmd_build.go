@@ -271,6 +271,10 @@ func (i *Instance) buildClaudeCommandWithMessage(baseCommand, message string) st
 	// Command field itself (a distinct axis from GetClaudeCommandForInstance,
 	// which never sees an instance-level custom command — see its doc
 	// comment), so the F3 custom-command gate does not apply: pass false.
+	// A custom command that runs Claude or the configured Claude command
+	// (dispatch: `env DISPATCH_LAUNCH_TARGET=... agent-deck-claude --agent x`)
+	// boots at an empty prompt like any other fresh launch (#2954).
+	i.launchesFresh.Store(freshStartObservable(i, baseCommand))
 	return i.buildEnvSourceCommand() + i.buildBashExportPrefix(false) + baseCommand
 }
 
