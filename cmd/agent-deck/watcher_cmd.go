@@ -45,7 +45,6 @@ type watcherListEntry struct {
 }
 
 // populateStateFields reads <name>/state.json and fills Phase 21 fields on e.
-// Mirrors internal/watcher/health.go HealthTracker.Check() thresholds. Keep in lockstep.
 func populateStateFields(e *watcherListEntry) {
 	state, serr := watcher.LoadState(e.Name)
 	if serr != nil || state == nil {
@@ -57,19 +56,7 @@ func populateStateFields(e *watcherListEntry) {
 	ts := state.LastEventTS
 	e.LastEventTS = &ts
 	e.ErrorCount = state.ErrorCount
-	e.HealthStatus = classifyFromState(state)
-}
-
-// classifyFromState mirrors HealthTracker.Check() thresholds at internal/watcher/health.go:163-178.
-// Keep in lockstep: if health.go thresholds change, update here too.
-func classifyFromState(s *watcher.WatcherState) string {
-	if !s.AdapterHealthy || s.ErrorCount >= 10 {
-		return "error"
-	}
-	if s.ErrorCount >= 3 {
-		return "warning"
-	}
-	return "healthy"
+	e.HealthStatus = string(state.Health())
 }
 
 // handleWatcher dispatches watcher subcommands.

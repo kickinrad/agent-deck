@@ -21,7 +21,11 @@ export function authHeaders(extra) {
   return headers
 }
 
-export async function apiFetch(method, path, body) {
+// apiFetch sends a JSON request with the auth headers and returns the parsed
+// body. Failures throw; they also toast (network errors always, API errors
+// for mutations) unless opts.quiet is set, as background polls do so a
+// dropped connection does not toast on every tick.
+export async function apiFetch(method, path, body, opts = {}) {
   const headers = authHeaders()
   let res
   try {
@@ -32,14 +36,14 @@ export async function apiFetch(method, path, body) {
     })
   } catch (err) {
     const msg = 'Network error: ' + (err.message || 'request failed')
-    addToast(msg)
+    if (!opts.quiet) addToast(msg)
     throw new Error(msg)
   }
   const data = await res.json()
   if (!res.ok) {
     const msg = data?.error?.message || res.statusText
     // Only show toast for mutation errors (not GET requests, which are often background)
-    if (method !== 'GET') addToast(msg)
+    if (method !== 'GET' && !opts.quiet) addToast(msg)
     throw new Error(msg)
   }
   return data

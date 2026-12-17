@@ -1,10 +1,7 @@
-// panes/StubPane.js -- Designed empty state for tabs whose data lives in the
-// TUI but is not exposed via the web API today.
-//
-// Used by MCP / Skills / Conductor / Watchers tabs. Per the parity matrix
-// these are MISSING endpoints; rather than inventing data we render a clean,
-// bundle-styled empty state that explains the gap and points users at the
-// TUI hotkey.
+// panes/StubPane.js -- Designed empty state for a tab whose backend
+// capability is missing from WEB_CAPABILITIES (paneRegistry.js resolvePane).
+// Rather than inventing data it explains the gap and can point at the TUI
+// hotkey.
 import { html } from 'htm/preact'
 import { Logo } from '../icons.js'
 

@@ -249,8 +249,8 @@ tiers:
 
 ## NOT IN CODE (Documented but Not Implemented)
 
-- **Watcher Management** (create, fire, remove): Documented in CLAUDE.md but not found in codebase. Internal event watcher system exists (`internal/watcher/`) but has no TUI/web entry points.
-- **Conductor Operations** (create, attach channel, send, receive): Not implemented in this codebase snapshot. Conductor sessions are recognized as a flag but no specific conductor management actions are implemented.
+- **Watcher Management** (create, fire, remove): CLI-only (`agent-deck watcher ...`). The web shows watchers read-only: `GET /api/watchers/status` (`internal/web/handlers_watchers.go`) feeds the Watchers tab and the right rail's Events card.
+- **Conductor Operations** (create, attach channel, send, receive): CLI-only (`agent-deck conductor ...`). The web shows conductors read-only: `GET /api/conductor/status` (`internal/web/handlers_conductor.go`) feeds the Conductor tab with daemon, heartbeat and needs-me state.
 - **Channel Management**: Channels are configuration fields but no TUI/web interface exists to manage them.
 - **Plugin Management**: No TUI/web action exists (only as config).
 
