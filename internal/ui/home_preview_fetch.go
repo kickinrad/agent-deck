@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/optiming"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
@@ -36,6 +37,7 @@ func (h *Home) pruneAnalyticsCache() {
 		if now.Sub(t) > maxAge {
 			delete(h.analyticsCache, id)
 			delete(h.geminiAnalyticsCache, id)
+			delete(h.costMetricsCache, id)
 			delete(h.analyticsCacheTime, id)
 		}
 	}
@@ -570,6 +572,32 @@ func (h *Home) getAnalyticsForSession(inst *session.Instance) *session.SessionAn
 	return nil // Will trigger async fetch
 }
 
+// getCostMetricsForSession returns cached store-backed cost metrics for a session if within TTL.
+func (h *Home) getCostMetricsForSession(sessionID string) (*costMetricsSnapshot, bool) {
+	h.analyticsCacheMu.RLock()
+	cached, ok := h.costMetricsCache[sessionID]
+	cacheTime, hasCacheTime := h.analyticsCacheTime[sessionID]
+	h.analyticsCacheMu.RUnlock()
+	if ok && hasCacheTime && time.Since(cacheTime) < analyticsCacheTTL {
+		return cached, true
+	}
+	return nil, false
+}
+
+func (h *Home) applyCostMetricsSnapshot(snap *costMetricsSnapshot) {
+	if snap == nil {
+		h.currentCostMetrics = nil
+		h.currentChildrenCost = 0
+		h.currentChildrenCount = 0
+		h.analyticsPanel.SetCostMetrics(nil, 0, 0)
+		return
+	}
+	h.currentCostMetrics = snap.metrics
+	h.currentChildrenCost = snap.childrenCost
+	h.currentChildrenCount = snap.childrenCount
+	h.analyticsPanel.SetCostMetrics(snap.metrics, snap.childrenCost, snap.childrenCount)
+}
+
 // fetchAnalytics returns a command that asynchronously parses session analytics
 // This keeps View() pure (no blocking I/O) as per Bubble Tea best practices
 func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
@@ -577,20 +605,42 @@ func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
 		return nil
 	}
 	sessionID := inst.ID
+	costStore := h.costStore
+
+	fetchCostMetrics := func() (*costs.SessionMetrics, int64, int) {
+		if costStore == nil {
+			return nil, 0, 0
+		}
+		m, err := costStore.SessionMetrics(sessionID)
+		if err != nil {
+			uiLog.Warn("cost_metrics_fetch_failed", slog.String("session_id", sessionID), slog.String("error", err.Error()))
+			return nil, 0, 0
+		}
+		childrenCost, childrenCount, err := costStore.SessionSubtreeRollup(sessionID)
+		if err != nil {
+			uiLog.Warn("cost_subtree_rollup_failed", slog.String("session_id", sessionID), slog.String("error", err.Error()))
+			childrenCost, childrenCount = 0, 0
+		}
+		return &m, childrenCost, childrenCount
+	}
 
 	fetchTool := inst.GetToolThreadSafe()
 	switch fetchTool {
 	case "claude":
 		claudeSessionID := inst.ClaudeSessionID
 		return func() tea.Msg {
+			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
 			// Get JSONL path for this session
 			jsonlPath := inst.GetJSONLPath()
 			if jsonlPath == "" {
-				// No JSONL path available - return empty analytics
+				// No JSONL path available - return cost metrics if any
 				return analyticsFetchedMsg{
-					sessionID: sessionID,
-					analytics: nil,
-					err:       nil,
+					sessionID:     sessionID,
+					analytics:     nil,
+					costMetrics:   costMetrics,
+					childrenCost:  childrenCost,
+					childrenCount: childrenCount,
+					err:           nil,
 				}
 			}
 
@@ -604,29 +654,51 @@ func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
 					slog.String("error", err.Error()),
 				)
 				return analyticsFetchedMsg{
-					sessionID: sessionID,
-					analytics: nil,
-					err:       err,
+					sessionID:     sessionID,
+					analytics:     nil,
+					costMetrics:   costMetrics,
+					childrenCost:  childrenCost,
+					childrenCount: childrenCount,
+					err:           err,
 				}
 			}
 
 			return analyticsFetchedMsg{
-				sessionID: sessionID,
-				analytics: analytics,
-				err:       nil,
+				sessionID:     sessionID,
+				analytics:     analytics,
+				costMetrics:   costMetrics,
+				childrenCost:  childrenCost,
+				childrenCount: childrenCount,
+				err:           nil,
 			}
 		}
 	case "gemini":
 		return func() tea.Msg {
+			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
 			// Gemini analytics are updated via UpdateGeminiSession which is called in background
 			// during UpdateStatus(). We just return the current snapshot.
 			return analyticsFetchedMsg{
 				sessionID:       sessionID,
 				geminiAnalytics: inst.GeminiAnalytics,
+				costMetrics:     costMetrics,
+				childrenCost:    childrenCost,
+				childrenCount:   childrenCount,
 				err:             nil,
 			}
 		}
+	default:
+		if costStore == nil {
+			return nil
+		}
+		return func() tea.Msg {
+			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
+			return analyticsFetchedMsg{
+				sessionID:     sessionID,
+				costMetrics:   costMetrics,
+				childrenCost:  childrenCost,
+				childrenCount: childrenCount,
+				err:           nil,
+			}
+		}
 	}
-
-	return nil
 }

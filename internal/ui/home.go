@@ -375,11 +375,15 @@ type Home struct {
 	// Analytics cache (async fetching with TTL)
 	currentAnalytics       *session.SessionAnalytics                  // Current analytics for selected session (Claude)
 	currentGeminiAnalytics *session.GeminiSessionAnalytics            // Current analytics for selected session (Gemini)
+	currentCostMetrics     *costs.SessionMetrics                      // Current store-backed cost metrics for selected session
+	currentChildrenCost    int64                                      // Current descendant sessions total cost (microdollars)
+	currentChildrenCount   int                                        // Current descendant sessions count
 	analyticsSessionID     string                                     // Session ID for current analytics
 	analyticsFetchingID    string                                     // ID currently being fetched (prevents duplicates)
 	analyticsCacheMu       sync.RWMutex                               // Protects analytics cache maps across UI + background workers
 	analyticsCache         map[string]*session.SessionAnalytics       // TTL cache: sessionID -> analytics (Claude)
 	geminiAnalyticsCache   map[string]*session.GeminiSessionAnalytics // TTL cache: sessionID -> analytics (Gemini)
+	costMetricsCache       map[string]*costMetricsSnapshot            // TTL cache: sessionID -> store-backed cost metrics
 	analyticsCacheTime     map[string]time.Time                       // TTL cache: sessionID -> cache timestamp
 
 	// Context-inspection cache (async, same 5s TTL as analytics). Inspection is
@@ -3169,6 +3173,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.analyticsCacheMu.Lock()
 		delete(h.analyticsCache, msg.deletedID)
 		delete(h.geminiAnalyticsCache, msg.deletedID)
+		delete(h.costMetricsCache, msg.deletedID)
 		delete(h.analyticsCacheTime, msg.deletedID)
 		h.analyticsCacheMu.Unlock()
 		h.invalidateContextReport(msg.deletedID)
@@ -4548,20 +4553,22 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, h.fetchPreview(inst, msg.previewKey, msg.windowIndex))
 			}
 
-			// Analytics fetch (for Claude/Gemini sessions with analytics enabled)
+			// Analytics fetch (for Claude/Gemini sessions, or any tool when cost store is active)
 			// Use TTL cache - only fetch if cache miss/expired and not already fetching
 			tickTool := inst.GetToolThreadSafe()
-			if (tickTool == "claude" || tickTool == "gemini") && h.analyticsFetchingID != inst.ID {
+			if (tickTool == "claude" || tickTool == "gemini" || h.costStore != nil) && h.analyticsFetchingID != inst.ID {
 				switch tickTool {
 				case "claude":
 					cached := h.getAnalyticsForSession(inst)
 					if cached != nil {
 						// Use cached analytics
 						if h.analyticsSessionID != inst.ID {
+							snap, _ := h.getCostMetricsForSession(inst.ID)
 							h.currentAnalytics = cached
 							h.currentGeminiAnalytics = nil
 							h.analyticsSessionID = inst.ID
 							h.analyticsPanel.SetAnalytics(cached)
+							h.applyCostMetricsSnapshot(snap)
 						}
 					} else {
 						// Cache miss or expired - fetch new analytics
@@ -4585,13 +4592,31 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if cached != nil {
 						// Use cached analytics
 						if h.analyticsSessionID != inst.ID {
+							snap, _ := h.getCostMetricsForSession(inst.ID)
 							h.currentGeminiAnalytics = cached
 							h.currentAnalytics = nil
 							h.analyticsSessionID = inst.ID
 							h.analyticsPanel.SetGeminiAnalytics(cached)
+							h.applyCostMetricsSnapshot(snap)
 						}
 					} else {
 						// Cache miss or expired - fetch new analytics
+						config, _ := session.LoadUserConfig()
+						if config != nil && config.GetShowAnalytics() {
+							h.analyticsFetchingID = inst.ID
+							cmds = append(cmds, h.fetchAnalytics(inst))
+						}
+					}
+				default:
+					if snap, ok := h.getCostMetricsForSession(inst.ID); ok {
+						if h.analyticsSessionID != inst.ID {
+							h.currentAnalytics = nil
+							h.currentGeminiAnalytics = nil
+							h.analyticsSessionID = inst.ID
+							h.analyticsPanel.SetAnalytics(nil)
+							h.applyCostMetricsSnapshot(snap)
+						}
+					} else {
 						config, _ := session.LoadUserConfig()
 						if config != nil && config.GetShowAnalytics() {
 							h.analyticsFetchingID = inst.ID
@@ -4653,6 +4678,15 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Update cache timestamp
 			h.analyticsCacheMu.Lock()
 			h.analyticsCacheTime[msg.sessionID] = time.Now()
+			if h.costMetricsCache == nil {
+				h.costMetricsCache = make(map[string]*costMetricsSnapshot)
+			}
+			snap := &costMetricsSnapshot{
+				metrics:       msg.costMetrics,
+				childrenCost:  msg.childrenCost,
+				childrenCount: msg.childrenCount,
+			}
+			h.costMetricsCache[msg.sessionID] = snap
 
 			if msg.analytics != nil {
 				// Store Claude analytics in TTL cache
@@ -4663,6 +4697,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.analyticsSessionID = msg.sessionID
 				// Update analytics panel with new data
 				h.analyticsPanel.SetAnalytics(msg.analytics)
+				h.applyCostMetricsSnapshot(snap)
 			} else if msg.geminiAnalytics != nil {
 				// Store Gemini analytics in TTL cache
 				h.geminiAnalyticsCache[msg.sessionID] = msg.geminiAnalytics
@@ -4672,12 +4707,20 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.analyticsSessionID = msg.sessionID
 				// Update analytics panel with new data
 				h.analyticsPanel.SetGeminiAnalytics(msg.geminiAnalytics)
+				h.applyCostMetricsSnapshot(snap)
+			} else if msg.costMetrics != nil {
+				h.currentAnalytics = nil
+				h.currentGeminiAnalytics = nil
+				h.analyticsSessionID = msg.sessionID
+				h.analyticsPanel.SetAnalytics(nil)
+				h.applyCostMetricsSnapshot(snap)
 			} else {
-				// Both nil - clear display if it's the current session
+				// All nil - clear display if it's the current session
 				if h.analyticsSessionID == msg.sessionID {
 					h.currentAnalytics = nil
 					h.currentGeminiAnalytics = nil
 					h.analyticsPanel.SetAnalytics(nil)
+					h.applyCostMetricsSnapshot(nil)
 				}
 			}
 			h.analyticsCacheMu.Unlock()
@@ -4740,6 +4783,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.analyticsCacheMu.Lock()
 		delete(h.analyticsCache, msg.sessionID)
 		delete(h.geminiAnalyticsCache, msg.sessionID)
+		delete(h.costMetricsCache, msg.sessionID)
 		delete(h.analyticsCacheTime, msg.sessionID)
 		h.analyticsCacheMu.Unlock()
 		h.invalidateContextReport(msg.sessionID)

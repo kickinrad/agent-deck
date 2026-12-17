@@ -1492,7 +1492,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// Check preview settings for what to show
 	config, _ := session.LoadUserConfig()
 	showAnalytics := config != nil && config.GetShowAnalytics() &&
-		(session.IsClaudeCompatible(selected.Tool) || selected.Tool == "gemini")
+		(session.IsClaudeCompatible(selected.Tool) || selected.Tool == "gemini" || h.costStore != nil)
 	showOutput := config == nil || config.GetShowOutput() // Default to true if config fails
 	showNotes := config != nil && config.GetShowNotes()   // Default to false if config fails
 	notesOutputSplit := 0.33
@@ -1666,7 +1666,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		b.WriteString("\n")
 
 		// Check if we have analytics for this session
-		if h.analyticsSessionID == selected.ID && (h.currentAnalytics != nil || h.currentGeminiAnalytics != nil) {
+		if h.analyticsSessionID == selected.ID && (h.currentAnalytics != nil || h.currentGeminiAnalytics != nil || h.currentCostMetrics != nil) {
 			// Pass display settings from config
 			if config != nil {
 				h.analyticsPanel.SetDisplaySettings(config.Preview.GetAnalyticsSettings())

@@ -206,7 +206,7 @@ export function FleetPane() {
         <div class="stat" data-testid="fleet-stat-waiting"><div class="lbl">WAITING</div><div class="num waiting">${counts.waiting}</div></div>
         <div class="stat" data-testid="fleet-stat-error"><div class="lbl">ERROR</div><div class="num error">${counts.error}</div></div>
         <div class="stat" data-testid="fleet-stat-idle"><div class="lbl">IDLE</div><div class="num idle">${counts.idle}</div></div>
-        <div class="stat" data-testid="fleet-stat-cost"><div class="lbl">SPEND · TODAY</div><div class="num cost">$${totalCost.toFixed(2)}</div></div>
+        <div class="stat" data-testid="fleet-stat-cost"><div class="lbl">SPEND · ACTIVE</div><div class="num cost">$${totalCost.toFixed(2)}</div></div>
         <div class="stat" data-testid="fleet-stat-sessions">
           <div class="lbl">SESSIONS</div>
           <div class="num">${sessionTotal}</div>

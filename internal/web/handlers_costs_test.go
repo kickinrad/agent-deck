@@ -219,3 +219,207 @@ func TestCostsBatchPOSTInvalidBody(t *testing.T) {
 		t.Fatalf("expected 400 for invalid json, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestHandleCostsBatch_IncludesMetrics(t *testing.T) {
+	store := newTestCostStore(t)
+	now := time.Now().UTC()
+
+	if err := store.WriteCostEvent(costs.CostEvent{
+		ID:               "evt-m-1",
+		SessionID:        "sess-a",
+		Timestamp:        now.Add(-5 * time.Minute),
+		Model:            "claude-sonnet-4-6",
+		InputTokens:      1000,
+		OutputTokens:     500,
+		CacheReadTokens:  3000,
+		CacheWriteTokens: 1000,
+		CostMicrodollars: 250000,
+	}); err != nil {
+		t.Fatalf("WriteCostEvent sess-a #1: %v", err)
+	}
+	if err := store.WriteCostEvent(costs.CostEvent{
+		ID:               "evt-m-2",
+		SessionID:        "sess-a",
+		Timestamp:        now,
+		Model:            "claude-sonnet-4-6",
+		InputTokens:      500,
+		OutputTokens:     250,
+		CacheReadTokens:  1500,
+		CacheWriteTokens: 500,
+		CostMicrodollars: 150000,
+	}); err != nil {
+		t.Fatalf("WriteCostEvent sess-a #2: %v", err)
+	}
+
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0"})
+	srv.SetCostStore(store)
+
+	req := newLocalRequest(http.MethodPost, "/api/costs/batch", strings.NewReader(`{"ids":["sess-a","sess-empty"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp struct {
+		Costs   map[string]float64            `json:"costs"`
+		Metrics map[string]batchSessionMetric `json:"metrics"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if got := resp.Costs["sess-a"]; got < 0.399 || got > 0.401 {
+		t.Errorf("costs[sess-a] = %f, want 0.40", got)
+	}
+	m, ok := resp.Metrics["sess-a"]
+	if !ok {
+		t.Fatalf("expected metrics[sess-a] to be present, got %+v", resp.Metrics)
+	}
+	if m.CostUSD < 0.399 || m.CostUSD > 0.401 {
+		t.Errorf("metrics[sess-a].cost_usd = %f, want 0.40", m.CostUSD)
+	}
+	// Total tokens = (1000+500+3000+1000) + (500+250+1500+500) = 8250
+	if m.Tokens != 8250 {
+		t.Errorf("metrics[sess-a].tokens = %d, want 8250", m.Tokens)
+	}
+	// Cache hit rate = 4500 / (1500 + 4500 + 1500) = 4500 / 7500 = 0.60
+	if m.CacheHitRate < 0.599 || m.CacheHitRate > 0.601 {
+		t.Errorf("metrics[sess-a].cache_hit_rate = %f, want 0.60", m.CacheHitRate)
+	}
+	if m.Events != 2 {
+		t.Errorf("metrics[sess-a].events = %d, want 2", m.Events)
+	}
+}
+
+func TestHandleCostsSessionDetail_ExtendedFields(t *testing.T) {
+	store := newTestCostStore(t)
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 17, 10, 42, 0, 0, time.UTC)
+
+	// Insert parent and child instance rows for subtree rollup.
+	if _, err := store.DB().Exec(`
+		INSERT INTO instances (id, title, project_path, created_at, parent_session_id)
+		VALUES ('parent-1', 'Parent', '/tmp', 1, ''),
+		       ('child-1', 'Child', '/tmp', 2, 'parent-1')`); err != nil {
+		t.Fatalf("insert instances: %v", err)
+	}
+
+	events := []costs.CostEvent{
+		{
+			ID:               "evt-d-1",
+			SessionID:        "parent-1",
+			Timestamp:        t1,
+			Model:            "claude-sonnet-4-6",
+			InputTokens:      1000,
+			OutputTokens:     400,
+			CacheReadTokens:  4000,
+			CacheWriteTokens: 0,
+			CostMicrodollars: 1000000,
+		},
+		{
+			ID:               "evt-d-2",
+			SessionID:        "parent-1",
+			Timestamp:        t2,
+			Model:            "claude-haiku-4-5",
+			InputTokens:      1000,
+			OutputTokens:     200,
+			CacheReadTokens:  2000,
+			CacheWriteTokens: 0,
+			CostMicrodollars: 250000,
+		},
+		{
+			ID:               "evt-d-child",
+			SessionID:        "child-1",
+			Timestamp:        t2,
+			Model:            "claude-sonnet-4-6",
+			InputTokens:      500,
+			OutputTokens:     100,
+			CostMicrodollars: 640000,
+		},
+	}
+	for _, ev := range events {
+		if err := store.WriteCostEvent(ev); err != nil {
+			t.Fatalf("WriteCostEvent %s: %v", ev.ID, err)
+		}
+	}
+
+	t.Run("without recall activity", func(t *testing.T) {
+		srv := NewServer(Config{ListenAddr: "127.0.0.1:0"})
+		srv.SetCostStore(store)
+		srv.sessionActivityLoader = func(string) *sessionActivity { return nil }
+
+		req := newLocalRequest(http.MethodGet, "/api/costs/session?id=parent-1", nil)
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+
+		var raw map[string]any
+		if err := json.NewDecoder(rr.Body).Decode(&raw); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+
+		if _, exists := raw["activity"]; exists {
+			t.Errorf("expected activity to be omitted when loader returns nil, got %v", raw["activity"])
+		}
+		// Cache hit rate = (4000+2000) / (2000+6000+0) = 6000/8000 = 0.75
+		if rate, _ := raw["cache_hit_rate"].(float64); rate < 0.749 || rate > 0.751 {
+			t.Errorf("cache_hit_rate = %v, want 0.75", raw["cache_hit_rate"])
+		}
+		if got, _ := raw["first_event_at"].(string); got != t1.Format(time.RFC3339) {
+			t.Errorf("first_event_at = %q, want %q", got, t1.Format(time.RFC3339))
+		}
+		if got, _ := raw["last_event_at"].(string); got != t2.Format(time.RFC3339) {
+			t.Errorf("last_event_at = %q, want %q", got, t2.Format(time.RFC3339))
+		}
+		if got, _ := raw["children_cost_usd"].(float64); got < 0.639 || got > 0.641 {
+			t.Errorf("children_cost_usd = %v, want 0.64", raw["children_cost_usd"])
+		}
+		if got, _ := raw["children_count"].(float64); int(got) != 1 {
+			t.Errorf("children_count = %v, want 1", raw["children_count"])
+		}
+	})
+
+	t.Run("with injected recall activity", func(t *testing.T) {
+		srv := NewServer(Config{ListenAddr: "127.0.0.1:0"})
+		srv.SetCostStore(store)
+		srv.sessionActivityLoader = func(id string) *sessionActivity {
+			if id != "parent-1" {
+				return nil
+			}
+			return &sessionActivity{
+				Turns:      14,
+				ToolCalls:  39,
+				Errors:     1,
+				Interrupts: 0,
+				Compacts:   1,
+			}
+		}
+
+		req := newLocalRequest(http.MethodGet, "/api/costs/session?id=parent-1", nil)
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+
+		var resp struct {
+			Activity *sessionActivity `json:"activity"`
+		}
+		if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.Activity == nil {
+			t.Fatal("expected activity to be present")
+		}
+		if resp.Activity.Turns != 14 || resp.Activity.ToolCalls != 39 || resp.Activity.Errors != 1 || resp.Activity.Compacts != 1 {
+			t.Errorf("unexpected activity: %+v", resp.Activity)
+		}
+	})
+}

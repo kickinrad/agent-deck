@@ -37,6 +37,40 @@ type SessionCost struct {
 	EventCount       int
 }
 
+// SessionMetrics aggregates cost, token, model, and timestamp span metrics for a session.
+type SessionMetrics struct {
+	SessionID        string
+	CostMicrodollars int64
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	EventCount       int
+	FirstEventAt     time.Time
+	LastEventAt      time.Time
+	Models           map[string]int64
+}
+
+// TotalTokens returns the sum of input, output, cache read, and cache write tokens.
+func (m SessionMetrics) TotalTokens() int64 {
+	return m.InputTokens + m.OutputTokens + m.CacheReadTokens + m.CacheWriteTokens
+}
+
+// CacheHitRate returns the cache hit rate for the session's token totals.
+func (m SessionMetrics) CacheHitRate() float64 {
+	return CacheHitRate(m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens)
+}
+
+// CacheHitRate returns cacheRead / (input + cacheRead + cacheWrite), or 0 when
+// the denominator or cacheRead is non-positive.
+func CacheHitRate(input, cacheRead, cacheWrite int64) float64 {
+	denom := input + cacheRead + cacheWrite
+	if denom <= 0 || cacheRead <= 0 {
+		return 0
+	}
+	return float64(cacheRead) / float64(denom)
+}
+
 // DailyCost represents cost for a single day.
 type DailyCost struct {
 	Date             time.Time

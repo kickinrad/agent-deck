@@ -116,11 +116,22 @@ type previewDebounceMsg struct {
 	remoteName  string // remote name for remote session preview
 }
 
+// costMetricsSnapshot caches store-backed cost metrics and descendant rollup
+// for one session in Home's analytics TTL cache.
+type costMetricsSnapshot struct {
+	metrics       *costs.SessionMetrics
+	childrenCost  int64
+	childrenCount int
+}
+
 // analyticsFetchedMsg is sent when async analytics parsing is complete
 type analyticsFetchedMsg struct {
 	sessionID       string
 	analytics       *session.SessionAnalytics
 	geminiAnalytics *session.GeminiSessionAnalytics
+	costMetrics     *costs.SessionMetrics
+	childrenCost    int64
+	childrenCount   int
 	err             error
 }
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/ctxtext"
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -14,11 +15,14 @@ import (
 
 // AnalyticsPanel displays session analytics in a formatted panel
 type AnalyticsPanel struct {
-	analytics       *session.SessionAnalytics
-	geminiAnalytics *session.GeminiSessionAnalytics
-	width           int
-	height          int
-	displaySettings session.AnalyticsDisplaySettings
+	analytics         *session.SessionAnalytics
+	geminiAnalytics   *session.GeminiSessionAnalytics
+	costMetrics       *costs.SessionMetrics
+	childrenCostMicro int64
+	childrenCount     int
+	width             int
+	height            int
+	displaySettings   session.AnalyticsDisplaySettings
 }
 
 // NewAnalyticsPanel creates a new analytics panel
@@ -43,6 +47,13 @@ func (p *AnalyticsPanel) SetGeminiAnalytics(a *session.GeminiSessionAnalytics) {
 	p.analytics = nil // Clear Claude analytics when setting Gemini
 }
 
+// SetCostMetrics sets store-backed cost metrics and descendant rollup data.
+func (p *AnalyticsPanel) SetCostMetrics(m *costs.SessionMetrics, childrenCostMicro int64, childrenCount int) {
+	p.costMetrics = m
+	p.childrenCostMicro = childrenCostMicro
+	p.childrenCount = childrenCount
+}
+
 // SetSize sets the panel dimensions
 func (p *AnalyticsPanel) SetSize(width, height int) {
 	p.width = width
@@ -52,6 +63,9 @@ func (p *AnalyticsPanel) SetSize(width, height int) {
 // View renders the analytics panel
 func (p *AnalyticsPanel) View() string {
 	if p.analytics == nil && p.geminiAnalytics == nil {
+		if p.costMetrics != nil && (p.costMetrics.EventCount > 0 || p.childrenCount > 0) {
+			return p.renderCostMetricsView()
+		}
 		return p.renderEmpty()
 	}
 
@@ -103,7 +117,9 @@ func (p *AnalyticsPanel) View() string {
 	}
 
 	// Cost estimate (default: OFF)
-	if p.displaySettings.GetShowCost() && (p.analytics.EstimatedCost > 0 || p.analytics.TotalTokens() > 0) {
+	hasCost := p.analytics.EstimatedCost > 0 || p.analytics.TotalTokens() > 0 ||
+		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
+	if p.displaySettings.GetShowCost() && hasCost {
 		b.WriteString(p.renderCost())
 		sectionsRendered++
 	}
@@ -150,7 +166,9 @@ func (p *AnalyticsPanel) renderGeminiView() string {
 	}
 
 	// Cost estimate (default: OFF)
-	if p.displaySettings.GetShowCost() && p.geminiAnalytics.TotalTokens() > 0 {
+	hasCost := p.geminiAnalytics.TotalTokens() > 0 ||
+		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
+	if p.displaySettings.GetShowCost() && hasCost {
 		b.WriteString(p.renderGeminiCost())
 		sectionsRendered++
 	}
@@ -203,6 +221,13 @@ func (p *AnalyticsPanel) renderGeminiTokens() string {
 			dimStyle.Render("Thinking:"),
 			valueStyle.Render(formatNumber(p.geminiAnalytics.ThoughtsTokens)),
 		))
+		if p.geminiAnalytics.CachedTokens > 0 {
+			hitPct := costs.CacheHitRate(int64(p.geminiAnalytics.InputTokens), int64(p.geminiAnalytics.CachedTokens), 0) * 100
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Cache Hit:"),
+				valueStyle.Render(fmt.Sprintf("%.1f%%", hitPct)),
+			))
+		}
 	}
 
 	// Tool row (only when Gemini reported tool tokens)
@@ -246,6 +271,15 @@ func (p *AnalyticsPanel) renderGeminiSessionInfo() string {
 		valueStyle.Render(fmt.Sprintf("%d", p.geminiAnalytics.TotalTurns)),
 	))
 
+	// Avg turn duration
+	if p.geminiAnalytics.TotalTurns > 0 && p.geminiAnalytics.Duration > 0 {
+		avgTurn := p.geminiAnalytics.Duration / time.Duration(p.geminiAnalytics.TotalTurns)
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render("Avg Turn:"),
+			valueStyle.Render(formatDuration(avgTurn)),
+		))
+	}
+
 	// Start time if available
 	if !p.geminiAnalytics.StartTime.IsZero() {
 		timeStr := p.geminiAnalytics.StartTime.Format("Jan 2 15:04")
@@ -258,7 +292,8 @@ func (p *AnalyticsPanel) renderGeminiSessionInfo() string {
 	return b.String()
 }
 
-// renderGeminiCost renders the estimated cost for Gemini
+// renderGeminiCost renders the session cost for Gemini, preferring store-backed
+// priced cost over the transcript fallback when available.
 func (p *AnalyticsPanel) renderGeminiCost() string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
@@ -268,21 +303,234 @@ func (p *AnalyticsPanel) renderGeminiCost() string {
 	b.WriteString(labelStyle.Render("Cost"))
 	b.WriteString("\n")
 
-	// Use detected model from session, fall back to default pricing
-	model := p.geminiAnalytics.Model
-	if model == "" {
-		model = "default"
-	}
-	cost := p.geminiAnalytics.CalculateCost(model)
-
-	if cost > 0 {
-		costStr := fmt.Sprintf("$%.4f", cost)
+	if p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0 {
 		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Estimated:"),
-			valueStyle.Render(costStr),
+			dimStyle.Render("Total:"),
+			valueStyle.Render(costs.FormatUSD(p.costMetrics.CostMicrodollars)),
 		))
+		if len(p.costMetrics.Models) > 1 {
+			for _, entry := range sortedModelCosts(p.costMetrics.Models) {
+				b.WriteString(fmt.Sprintf("    %s %s\n",
+					dimStyle.Render(entry.model+":"),
+					valueStyle.Render(costs.FormatUSD(entry.cost)),
+				))
+			}
+		}
 	} else {
-		b.WriteString(dimStyle.Render("  (calculating...)\n"))
+		// Use detected model from session, fall back to default pricing
+		model := p.geminiAnalytics.Model
+		if model == "" {
+			model = "default"
+		}
+		cost := p.geminiAnalytics.CalculateCost(model)
+
+		if cost > 0 {
+			costStr := fmt.Sprintf("$%.4f", cost)
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Estimated:"),
+				valueStyle.Render(costStr),
+			))
+		} else if p.childrenCount == 0 {
+			b.WriteString(dimStyle.Render("  (calculating...)\n"))
+		}
+	}
+
+	if p.childrenCount > 0 {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
+			valueStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
+		))
+	}
+
+	return b.String()
+}
+
+// renderCostMetricsView renders store-backed usage and cost analytics for tools
+// without a dedicated transcript parser (e.g. Codex, Antigravity). It never
+// invents a context window when the tool does not report one.
+func (p *AnalyticsPanel) renderCostMetricsView() string {
+	var b strings.Builder
+	sectionsRendered := 0
+
+	// Header
+	b.WriteString(p.renderHeader())
+	b.WriteString("\n")
+
+	// Token breakdown
+	if p.displaySettings.GetShowTokens() {
+		b.WriteString(p.renderCostMetricsTokens())
+		b.WriteString("\n")
+		sectionsRendered++
+	}
+
+	// Session info
+	if p.displaySettings.GetShowSessionInfo() {
+		b.WriteString(p.renderCostMetricsSessionInfo())
+		b.WriteString("\n")
+		sectionsRendered++
+	}
+
+	// Cost breakdown
+	if p.displaySettings.GetShowCost() {
+		b.WriteString(p.renderCostMetricsCost())
+		sectionsRendered++
+	}
+
+	// When only the default context-bar setting is enabled (and no context bar
+	// exists for cost-only sessions), render a concise usage summary instead of
+	// an empty panel.
+	if sectionsRendered == 0 {
+		if p.displaySettings.GetShowContextBar() {
+			b.WriteString(p.renderCostMetricsSummary())
+		} else {
+			dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
+			b.WriteString(dimStyle.Render("Analytics available"))
+			b.WriteString("\n")
+			b.WriteString(dimStyle.Render("(enable sections in config.toml)"))
+		}
+	}
+
+	return b.String()
+}
+
+func (p *AnalyticsPanel) renderCostMetricsSummary() string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
+	costStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	m := p.costMetrics
+	var b strings.Builder
+	b.WriteString(labelStyle.Render("Usage"))
+	b.WriteString("\n")
+
+	costLine := fmt.Sprintf("  %s %s", dimStyle.Render("Cost:"), costStyle.Render(costs.FormatUSD(m.CostMicrodollars)))
+	if p.childrenCount > 0 {
+		costLine += fmt.Sprintf("  %s %s",
+			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
+			costStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
+		)
+	}
+	b.WriteString(costLine + "\n")
+
+	tokenLine := fmt.Sprintf("  %s %s", dimStyle.Render("Tokens:"), valueStyle.Render(formatNumber64(m.TotalTokens())))
+	if hitRate := m.CacheHitRate(); hitRate > 0 {
+		tokenLine += fmt.Sprintf("  %s %s",
+			dimStyle.Render("Cache Hit:"),
+			valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
+		)
+	}
+	b.WriteString(tokenLine + "\n")
+	return b.String()
+}
+
+func (p *AnalyticsPanel) renderCostMetricsTokens() string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	m := p.costMetrics
+	var b strings.Builder
+	b.WriteString(labelStyle.Render("Tokens"))
+	b.WriteString("\n")
+
+	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
+		dimStyle.Render("In:"),
+		valueStyle.Render(formatNumber64(m.InputTokens)),
+		dimStyle.Render("Out:"),
+		valueStyle.Render(formatNumber64(m.OutputTokens)),
+	))
+
+	if m.CacheReadTokens > 0 || m.CacheWriteTokens > 0 {
+		b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
+			dimStyle.Render("Cache Read:"),
+			valueStyle.Render(formatNumber64(m.CacheReadTokens)),
+			dimStyle.Render("Write:"),
+			valueStyle.Render(formatNumber64(m.CacheWriteTokens)),
+		))
+		if hitRate := m.CacheHitRate(); hitRate > 0 {
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Cache Hit:"),
+				valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
+			))
+		}
+	}
+
+	totalStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
+	b.WriteString(fmt.Sprintf("  %s %s\n",
+		dimStyle.Render("Total:"),
+		totalStyle.Render(formatNumber64(m.TotalTokens())),
+	))
+
+	return b.String()
+}
+
+func (p *AnalyticsPanel) renderCostMetricsSessionInfo() string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	m := p.costMetrics
+	var b strings.Builder
+	b.WriteString(labelStyle.Render("Session"))
+	b.WriteString("\n")
+
+	var span time.Duration
+	if !m.FirstEventAt.IsZero() && !m.LastEventAt.IsZero() && m.LastEventAt.After(m.FirstEventAt) {
+		span = m.LastEventAt.Sub(m.FirstEventAt)
+	}
+
+	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
+		dimStyle.Render("Duration:"),
+		valueStyle.Render(formatDuration(span)),
+		dimStyle.Render("Turns:"),
+		valueStyle.Render(fmt.Sprintf("%d", m.EventCount)),
+	))
+
+	if m.EventCount > 0 && span > 0 {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render("Avg Turn:"),
+			valueStyle.Render(formatDuration(span/time.Duration(m.EventCount))),
+		))
+	}
+
+	if !m.FirstEventAt.IsZero() {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render("Started:"),
+			valueStyle.Render(m.FirstEventAt.Format("Jan 2 15:04")),
+		))
+	}
+
+	return b.String()
+}
+
+func (p *AnalyticsPanel) renderCostMetricsCost() string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	m := p.costMetrics
+	var b strings.Builder
+	b.WriteString(labelStyle.Render("Cost"))
+	b.WriteString("\n")
+
+	b.WriteString(fmt.Sprintf("  %s %s\n",
+		dimStyle.Render("Total:"),
+		valueStyle.Render(costs.FormatUSD(m.CostMicrodollars)),
+	))
+
+	for _, entry := range sortedModelCosts(m.Models) {
+		b.WriteString(fmt.Sprintf("    %s %s\n",
+			dimStyle.Render(entry.model+":"),
+			valueStyle.Render(costs.FormatUSD(entry.cost)),
+		))
+	}
+
+	if p.childrenCount > 0 {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
+			valueStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
+		))
 	}
 
 	return b.String()
@@ -297,7 +545,7 @@ func (p *AnalyticsPanel) renderEmpty() string {
 	b.WriteString("\n\n")
 	b.WriteString(dimStyle.Render("No analytics available"))
 	b.WriteString("\n")
-	b.WriteString(dimStyle.Render("(Claude/Gemini sessions only)"))
+	b.WriteString(dimStyle.Render("(No usage data yet)"))
 
 	return b.String()
 }
@@ -443,6 +691,16 @@ func (p *AnalyticsPanel) renderTokens() string {
 			dimStyle.Render("Write:"),
 			valueStyle.Render(cacheWriteStr),
 		))
+		if hitRate := costs.CacheHitRate(
+			int64(p.analytics.InputTokens),
+			int64(p.analytics.CacheReadTokens),
+			int64(p.analytics.CacheWriteTokens),
+		); hitRate > 0 {
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Cache Hit:"),
+				valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
+			))
+		}
 	}
 
 	// Total row
@@ -477,6 +735,15 @@ func (p *AnalyticsPanel) renderSessionInfo() string {
 		dimStyle.Render("Turns:"),
 		valueStyle.Render(fmt.Sprintf("%d", p.analytics.TotalTurns)),
 	))
+
+	// Average turn duration
+	if p.analytics.TotalTurns > 0 && p.analytics.Duration > 0 {
+		avgTurn := p.analytics.Duration / time.Duration(p.analytics.TotalTurns)
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render("Avg Turn:"),
+			valueStyle.Render(formatDuration(avgTurn)),
+		))
+	}
 
 	// Start time if available
 	if !p.analytics.StartTime.IsZero() {
@@ -529,7 +796,8 @@ func (p *AnalyticsPanel) renderToolCalls() string {
 	return b.String()
 }
 
-// renderCost renders the estimated cost
+// renderCost renders the session cost, preferring store-backed priced cost
+// over the transcript fallback when available.
 func (p *AnalyticsPanel) renderCost() string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
@@ -539,28 +807,73 @@ func (p *AnalyticsPanel) renderCost() string {
 	b.WriteString(labelStyle.Render("Cost"))
 	b.WriteString("\n")
 
-	// Calculate cost if not already set
-	cost := p.analytics.EstimatedCost
-	if cost == 0 && p.analytics.TotalTokens() > 0 {
-		// Use default Sonnet pricing
-		cost = p.analytics.CalculateCost("default")
+	if p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0 {
+		b.WriteString(fmt.Sprintf("  %s %s\n",
+			dimStyle.Render("Total:"),
+			valueStyle.Render(costs.FormatUSD(p.costMetrics.CostMicrodollars)),
+		))
+		if len(p.costMetrics.Models) > 1 {
+			for _, entry := range sortedModelCosts(p.costMetrics.Models) {
+				b.WriteString(fmt.Sprintf("    %s %s\n",
+					dimStyle.Render(entry.model+":"),
+					valueStyle.Render(costs.FormatUSD(entry.cost)),
+				))
+			}
+		}
+	} else {
+		// Calculate cost if not already set
+		cost := p.analytics.EstimatedCost
+		if cost == 0 && p.analytics.TotalTokens() > 0 {
+			// Use default Sonnet pricing
+			cost = p.analytics.CalculateCost("default")
+		}
+
+		if cost > 0 {
+			costStr := fmt.Sprintf("$%.4f", cost)
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Estimated:"),
+				valueStyle.Render(costStr),
+			))
+		} else if p.childrenCount == 0 {
+			b.WriteString(dimStyle.Render("  (calculating...)\n"))
+		}
 	}
 
-	if cost > 0 {
-		costStr := fmt.Sprintf("$%.4f", cost)
+	if p.childrenCount > 0 {
 		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Estimated:"),
-			valueStyle.Render(costStr),
+			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
+			valueStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
 		))
-	} else {
-		b.WriteString(dimStyle.Render("  (calculating...)\n"))
 	}
 
 	return b.String()
 }
 
+type modelCostEntry struct {
+	model string
+	cost  int64
+}
+
+func sortedModelCosts(byModel map[string]int64) []modelCostEntry {
+	entries := make([]modelCostEntry, 0, len(byModel))
+	for model, cost := range byModel {
+		entries = append(entries, modelCostEntry{model: model, cost: cost})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].cost != entries[j].cost {
+			return entries[i].cost > entries[j].cost
+		}
+		return entries[i].model < entries[j].model
+	})
+	return entries
+}
+
 // formatNumber formats an integer with comma separators
 func formatNumber(n int) string {
+	return formatNumber64(int64(n))
+}
+
+func formatNumber64(n int64) string {
 	if n < 1000 {
 		return fmt.Sprintf("%d", n)
 	}

@@ -49,6 +49,29 @@ function fmt(v) {
   return currencyFormatter.format(v || 0)
 }
 
+function fmtTokens(n) {
+  const v = Number(n) || 0
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
+  return `${Math.round(v)}`
+}
+
+function cacheHitPct(input, cacheRead, cacheWrite) {
+  const inTok = Number(input) || 0
+  const readTok = Number(cacheRead) || 0
+  const writeTok = Number(cacheWrite) || 0
+  const denom = inTok + readTok + writeTok
+  if (denom <= 0 || readTok <= 0) return '—'
+  return `${Math.round((readTok / denom) * 100)}%`
+}
+
+const PERIODS = [
+  { id: 'today', label: 'Today' },
+  { id: '7d',    label: '7d' },
+  { id: '30d',   label: '30d' },
+  { id: 'all',   label: 'All' },
+]
+
 // readChartTheme reads chart palette CSS variables from the document root.
 // Variables are defined in internal/web/static/styles.src.css under :root
 // (light) and html.dark (dark override). The MutationObserver wired up
@@ -82,6 +105,8 @@ export function CostDashboard() {
   const [summary, setSummary] = useState(null)
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [period, setPeriod] = useState('all')
+  const [topSessions, setTopSessions] = useState([])
 
   const dailyCanvasRef = useRef(null)
   const modelCanvasRef = useRef(null)
@@ -101,7 +126,7 @@ export function CostDashboard() {
       })
   }, [])
 
-  // Build charts after loading (or when canvases become available)
+  // Build charts and top sessions table after loading (and whenever period changes)
   useEffect(() => {
     if (loading || error) return
     if (!dailyCanvasRef.current || !modelCanvasRef.current) return
@@ -110,13 +135,18 @@ export function CostDashboard() {
 
     async function buildCharts() {
       try {
-        const [Chart, dailyData, modelsData] = await Promise.all([
-          loadChartJs(),
-          apiFetch('GET', '/api/costs/daily?days=30'),
-          apiFetch('GET', '/api/costs/models'),
+        const periodQuery = encodeURIComponent(period)
+        const [Chart, dailyData, modelsData, sessionsData] = await Promise.all([
+          loadChartJs().catch(() => null),
+          apiFetch('GET', '/api/costs/daily?days=30').catch(() => []),
+          apiFetch('GET', `/api/costs/models?period=${periodQuery}`).catch(() => ({})),
+          apiFetch('GET', `/api/costs/sessions?period=${periodQuery}&limit=20`).catch(() => []),
         ])
 
         if (cancelled) return
+
+        setTopSessions(Array.isArray(sessionsData) ? sessionsData : [])
+        if (!Chart) return
 
         // Destroy old chart instances before creating new ones
         if (dailyChartRef.current) {
@@ -166,9 +196,9 @@ export function CostDashboard() {
           },
         })
 
-        const models = modelsData || {}
-        const mLabels = Object.keys(models)
-        const mData = Object.values(models)
+        const modelEntries = Object.entries(modelsData || {}).sort((a, b) => (b[1] || 0) - (a[1] || 0))
+        const mLabels = modelEntries.map(([k]) => k)
+        const mData = modelEntries.map(([, v]) => v)
 
         modelChartRef.current = new Chart(modelCanvasRef.current, {
           type: 'doughnut',
@@ -210,7 +240,7 @@ export function CostDashboard() {
       cancelled = true
       observer.disconnect()
     }
-  }, [loading, error])
+  }, [loading, error, period])
 
   // Cleanup chart instances on unmount
   useEffect(() => {
@@ -246,13 +276,17 @@ export function CostDashboard() {
     `
   }
 
+  const todayDelta = summary.today_tokens > 0
+    ? `${summary.today_events} events · ${Math.round((Number(summary.today_cache_hit_rate) || 0) * 100)}% cache`
+    : `${summary.today_events} events`
+
   return html`
     <div style="display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; overflow: auto;">
       <div class="stat-grid">
         <div class="stat">
           <div class="lab">TODAY</div>
           <div class="val">${fmt(summary.today_usd)}</div>
-          <div class="delta">${summary.today_events} events</div>
+          <div class="delta">${todayDelta}</div>
         </div>
         <div class="stat">
           <div class="lab">THIS WEEK</div>
@@ -270,15 +304,61 @@ export function CostDashboard() {
           <div class="delta">based on 7-day avg</div>
         </div>
       </div>
+      <div style="display: flex; align-items: center; justify-content: flex-end; gap: 6px;" role="group" aria-label="Cost breakdown period" data-testid="cost-period-switcher">
+        ${PERIODS.map(p => html`
+          <button
+            key=${p.id}
+            type="button"
+            data-testid=${`cost-period-${p.id}`}
+            aria-pressed=${period === p.id}
+            onClick=${() => setPeriod(p.id)}
+            style=${`font-family: var(--mono); font-size: 11px; padding: 4px 10px; border-radius: 4px; border: 1px solid ${period === p.id ? 'var(--accent)' : 'var(--border)'}; background: ${period === p.id ? 'var(--accent)' : 'var(--panel-2)'}; color: ${period === p.id ? 'var(--bg)' : 'var(--text)'}; cursor: pointer;`}
+          >
+            ${p.label}
+          </button>
+        `)}
+      </div>
       <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 12px;">
         <div class="chart-card">
           <div class="title">Daily spend · last 30 days</div>
           <canvas ref=${dailyCanvasRef}></canvas>
         </div>
         <div class="chart-card">
-          <div class="title">Cost by model</div>
+          <div class="title">Cost by model (${period})</div>
           <canvas ref=${modelCanvasRef}></canvas>
         </div>
+      </div>
+      <div class="chart-card" data-testid="cost-top-sessions">
+        <div class="title">Top sessions (${period})</div>
+        ${topSessions.length === 0
+          ? html`<div style="font-family: var(--mono); font-size: 11px; color: var(--muted);">No sessions with recorded spend in this period.</div>`
+          : html`
+            <table class="list-table">
+              <thead>
+                <tr>
+                  <th>Title</th>
+                  <th>Model</th>
+                  <th style="text-align: right;">Tokens</th>
+                  <th style="text-align: right;">Cache %</th>
+                  <th style="text-align: right;">Cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${topSessions.map(s => {
+                  const totalTok = (s.input_tokens || 0) + (s.output_tokens || 0) + (s.cache_read || 0) + (s.cache_write || 0)
+                  return html`
+                    <tr key=${s.session_id}>
+                      <td>${s.title || s.session_id}</td>
+                      <td style="font-family: var(--mono); font-size: 11px; color: var(--muted);">${s.model || '—'}</td>
+                      <td class="num">${fmtTokens(totalTok)}</td>
+                      <td class="num">${cacheHitPct(s.input_tokens, s.cache_read, s.cache_write)}</td>
+                      <td class="num">${fmt(s.cost_usd)}</td>
+                    </tr>
+                  `
+                })}
+              </tbody>
+            </table>
+          `}
       </div>
     </div>
   `

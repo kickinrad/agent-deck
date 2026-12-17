@@ -59,12 +59,19 @@ func (d costDashboard) View() string {
 
 	// Token totals
 	tokenStyle := lipgloss.NewStyle().Foreground(ColorComment)
-	b.WriteString(fmt.Sprintf("  %s  Input: %s  Output: %s  Cache R: %s  Cache W: %s\n\n",
+	promptTokens := d.today.TotalInputTokens + d.today.TotalCacheReadTokens + d.today.TotalCacheWriteTokens
+	cacheHitSuffix := ""
+	if promptTokens > 0 {
+		hitRate := costs.CacheHitRate(d.today.TotalInputTokens, d.today.TotalCacheReadTokens, d.today.TotalCacheWriteTokens)
+		cacheHitSuffix = fmt.Sprintf("  Cache Hit: %s", tokenStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)))
+	}
+	b.WriteString(fmt.Sprintf("  %s  Input: %s  Output: %s  Cache R: %s  Cache W: %s%s\n\n",
 		labelStyle.Render("Today tokens:"),
 		tokenStyle.Render(formatTokens(d.today.TotalInputTokens)),
 		tokenStyle.Render(formatTokens(d.today.TotalOutputTokens)),
 		tokenStyle.Render(formatTokens(d.today.TotalCacheReadTokens)),
 		tokenStyle.Render(formatTokens(d.today.TotalCacheWriteTokens)),
+		cacheHitSuffix,
 	))
 
 	// Top sessions
@@ -91,8 +98,8 @@ func (d costDashboard) View() string {
 	if len(d.byModel) == 0 {
 		b.WriteString("  " + lipgloss.NewStyle().Foreground(ColorComment).Render("(no cost data yet)") + "\n")
 	}
-	for model, cost := range d.byModel {
-		b.WriteString(fmt.Sprintf("  %-35s %s\n", model, valueStyle.Render(costs.FormatUSD(cost))))
+	for _, entry := range sortedModelCosts(d.byModel) {
+		b.WriteString(fmt.Sprintf("  %-35s %s\n", entry.model, valueStyle.Render(costs.FormatUSD(entry.cost))))
 	}
 	b.WriteString("\n")
 

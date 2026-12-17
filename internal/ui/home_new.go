@@ -238,6 +238,7 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 		previewCacheTime:          make(map[string]time.Time),
 		analyticsCache:            make(map[string]*session.SessionAnalytics),
 		geminiAnalyticsCache:      make(map[string]*session.GeminiSessionAnalytics),
+		costMetricsCache:          make(map[string]*costMetricsSnapshot),
 		analyticsCacheTime:        make(map[string]time.Time),
 		contextReportCache:        make(map[string]contextReportEntry),
 		clearOnCompactSent:        make(map[string]time.Time),
