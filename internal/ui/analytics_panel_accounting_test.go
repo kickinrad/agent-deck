@@ -81,7 +81,7 @@ func TestAnalyticsPanel_GeminiContextBarUsesModelWindow(t *testing.T) {
 			Model:                model,
 			CurrentContextTokens: 500000,
 		})
-		return stripANSIForAccounting(panel.renderGeminiContextBar())
+		return stripANSIForAccounting(panel.renderOccupancyBar(panel.analytics.ContextUsage()))
 	}
 
 	if got := makeBar("gemini-1.5-pro"); !strings.Contains(got, "25.0%") {
@@ -108,7 +108,7 @@ func TestAnalyticsPanel_GeminiTokensShowCachedThoughtsTool(t *testing.T) {
 		ReportedTotalTokens: 8109,
 	})
 
-	out := stripANSIForAccounting(panel.renderGeminiTokens())
+	out := stripANSIForAccounting(panel.renderTokensFor(panel.analytics))
 	for _, want := range []string{"Cached:", "2,914", "Thinking:", "492", "Tool:", "31", "8,109"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("gemini token view missing %q:\n%s", want, out)
@@ -128,7 +128,7 @@ func TestAnalyticsPanel_GeminiTokensHideEmptyCounters(t *testing.T) {
 		OutputTokens: 20,
 	})
 
-	out := stripANSIForAccounting(panel.renderGeminiTokens())
+	out := stripANSIForAccounting(panel.renderTokensFor(panel.analytics))
 	if strings.Contains(out, "Cached:") || strings.Contains(out, "Thinking:") || strings.Contains(out, "Tool:") {
 		t.Errorf("zero counters must not render:\n%s", out)
 	}

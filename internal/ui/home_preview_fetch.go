@@ -625,8 +625,8 @@ func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
 	}
 
 	fetchTool := inst.GetToolThreadSafe()
-	switch fetchTool {
-	case "claude":
+	switch {
+	case session.IsClaudeCompatible(fetchTool):
 		claudeSessionID := inst.ClaudeSessionID
 		return func() tea.Msg {
 			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
@@ -672,7 +672,7 @@ func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
 				err:           nil,
 			}
 		}
-	case "gemini":
+	case fetchTool == "gemini":
 		return func() tea.Msg {
 			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
 			// Gemini analytics are updated via UpdateGeminiSession which is called in background
@@ -684,6 +684,48 @@ func (h *Home) fetchAnalytics(inst *session.Instance) tea.Cmd {
 				childrenCost:    childrenCost,
 				childrenCount:   childrenCount,
 				err:             nil,
+			}
+		}
+	case session.IsCodexCompatible(fetchTool), fetchTool == "antigravity":
+		parseFn := session.ParseCodexAnalytics
+		if fetchTool == "antigravity" {
+			parseFn = session.ParseAntigravityAnalytics
+		}
+		return func() tea.Msg {
+			costMetrics, childrenCost, childrenCount := fetchCostMetrics()
+			_, path := session.HooklessUsageTranscript(inst)
+			if path == "" {
+				return analyticsFetchedMsg{
+					sessionID:     sessionID,
+					costMetrics:   costMetrics,
+					childrenCost:  childrenCost,
+					childrenCount: childrenCount,
+				}
+			}
+
+			analytics, err := parseFn(path)
+			if err != nil {
+				uiLog.Warn(
+					"analytics_parse_failed",
+					slog.String("session_id", sessionID),
+					slog.String("tool", fetchTool),
+					slog.String("error", err.Error()),
+				)
+				return analyticsFetchedMsg{
+					sessionID:     sessionID,
+					costMetrics:   costMetrics,
+					childrenCost:  childrenCost,
+					childrenCount: childrenCount,
+					err:           err,
+				}
+			}
+
+			return analyticsFetchedMsg{
+				sessionID:     sessionID,
+				analytics:     analytics,
+				costMetrics:   costMetrics,
+				childrenCost:  childrenCost,
+				childrenCount: childrenCount,
 			}
 		}
 	default:

@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/claude"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/ctxtext"
@@ -19,10 +21,18 @@ import (
 // SessionAnalytics holds parsed session metrics from Claude JSONL files
 type SessionAnalytics struct {
 	// Token usage (cumulative across all turns)
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	CacheReadTokens  int `json:"cache_read_input_tokens"`
-	CacheWriteTokens int `json:"cache_creation_input_tokens"`
+	InputTokens          int  `json:"input_tokens"`
+	OutputTokens         int  `json:"output_tokens"`
+	CacheReadTokens      int  `json:"cache_read_input_tokens"`
+	CacheWriteTokens     int  `json:"cache_creation_input_tokens"`
+	ThoughtsTokens       int  `json:"thoughts_tokens,omitempty"`
+	ToolTokens           int  `json:"tool_tokens,omitempty"`
+	ReportedTotalTokens  int  `json:"reported_total_tokens,omitempty"`
+	CacheIncludedInInput bool `json:"-"`
+
+	// ReportedContextWindow is the context window size reported directly by
+	// the harness (for example Codex's info.model_context_window).
+	ReportedContextWindow int `json:"reported_context_window,omitempty"`
 
 	// Current context size: the last turn's input_tokens +
 	// cache_creation_input_tokens + cache_read_input_tokens. All three are
@@ -114,13 +124,40 @@ type BillingBlock struct {
 
 // TotalTokens returns the sum of all token types
 func (a *SessionAnalytics) TotalTokens() int {
-	return a.InputTokens + a.OutputTokens + a.CacheReadTokens + a.CacheWriteTokens
+	if a.ReportedTotalTokens > 0 {
+		return a.ReportedTotalTokens
+	}
+	if a.CacheIncludedInInput {
+		return a.InputTokens + a.OutputTokens + a.ThoughtsTokens + a.ToolTokens
+	}
+	return a.InputTokens + a.OutputTokens + a.CacheReadTokens + a.CacheWriteTokens + a.ThoughtsTokens + a.ToolTokens
 }
 
 // resolvedWindow is the window before observed usage gets its say: the
-// AGENTDECK_CONTEXT_WINDOW override, then the model-id registry, then unknown.
+// AGENTDECK_CONTEXT_WINDOW override, then a harness-reported window, then
+// the Gemini or Claude model-id registry, then unknown.
 func (a *SessionAnalytics) resolvedWindow() ctxinspect.WindowInfo {
-	return claude.ResolveWindow(a.Model, os.Getenv)
+	if os.Getenv(ctxtext.WindowEnvVar) != "" {
+		if w := claude.ResolveWindow("", os.Getenv); w.Source == ctxinspect.WindowEnvOverride {
+			return w
+		}
+	}
+	if a.ReportedContextWindow > 0 {
+		return ctxinspect.WindowInfo{
+			Tokens: a.ReportedContextWindow,
+			Source: ctxinspect.WindowHarnessReported,
+			Detail: "harness reported model_context_window",
+		}
+	}
+	base := costs.StripEffortSuffix(strings.TrimSpace(a.Model))
+	if lower := strings.ToLower(base); strings.HasPrefix(lower, "gemini") {
+		return ctxinspect.WindowInfo{
+			Tokens: GeminiContextWindowForModel(lower),
+			Source: ctxinspect.WindowModelDefault,
+			Detail: fmt.Sprintf("gemini model table for %q", a.Model),
+		}
+	}
+	return claude.ResolveWindow(base, os.Getenv)
 }
 
 // windowDisproved reports whether observed usage rules the window out. A model

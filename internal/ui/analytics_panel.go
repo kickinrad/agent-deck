@@ -16,7 +16,6 @@ import (
 // AnalyticsPanel displays session analytics in a formatted panel
 type AnalyticsPanel struct {
 	analytics         *session.SessionAnalytics
-	geminiAnalytics   *session.GeminiSessionAnalytics
 	costMetrics       *costs.SessionMetrics
 	childrenCostMicro int64
 	childrenCount     int
@@ -35,16 +34,15 @@ func (p *AnalyticsPanel) SetDisplaySettings(settings session.AnalyticsDisplaySet
 	p.displaySettings = settings
 }
 
-// SetAnalytics sets the Claude analytics data to display
+// SetAnalytics sets the session analytics data to display
 func (p *AnalyticsPanel) SetAnalytics(a *session.SessionAnalytics) {
 	p.analytics = a
-	p.geminiAnalytics = nil // Clear Gemini analytics when setting Claude
 }
 
-// SetGeminiAnalytics sets the Gemini analytics data to display
+// SetGeminiAnalytics projects Gemini analytics onto the unified SessionAnalytics
+// representation so every CLI renders through one path.
 func (p *AnalyticsPanel) SetGeminiAnalytics(a *session.GeminiSessionAnalytics) {
-	p.geminiAnalytics = a
-	p.analytics = nil // Clear Claude analytics when setting Gemini
+	p.analytics = a.ToSessionAnalytics()
 }
 
 // SetCostMetrics sets store-backed cost metrics and descendant rollup data.
@@ -60,18 +58,15 @@ func (p *AnalyticsPanel) SetSize(width, height int) {
 	p.height = height
 }
 
-// View renders the analytics panel
+// View renders the analytics panel through one unified renderer for all CLIs.
 func (p *AnalyticsPanel) View() string {
-	if p.analytics == nil && p.geminiAnalytics == nil {
-		if p.costMetrics != nil && (p.costMetrics.EventCount > 0 || p.childrenCount > 0) {
-			return p.renderCostMetricsView()
+	a := p.analytics
+	hasTranscript := a != nil
+	if !hasTranscript {
+		if p.costMetrics == nil || (p.costMetrics.EventCount == 0 && p.childrenCount == 0) {
+			return p.renderEmpty()
 		}
-		return p.renderEmpty()
-	}
-
-	// Render Gemini analytics if available
-	if p.geminiAnalytics != nil {
-		return p.renderGeminiView()
+		a = analyticsFromCostMetrics(p.costMetrics)
 	}
 
 	var b strings.Builder
@@ -83,304 +78,52 @@ func (p *AnalyticsPanel) View() string {
 
 	// Parse gaps: some transcript lines could not be read, so every number
 	// below may be stale. Always shown, independent of display settings.
-	if warning := p.renderParseGapWarning(); warning != "" {
+	if warning := p.renderParseGapWarningFor(a); warning != "" {
 		b.WriteString(warning)
 		b.WriteString("\n")
 	}
 
-	// Context bar (default: ON)
-	if p.displaySettings.GetShowContextBar() {
-		b.WriteString(p.renderContextBar())
+	// Context bar (default: ON; skipped when there is no transcript context reading)
+	if hasTranscript && p.displaySettings.GetShowContextBar() {
+		b.WriteString(p.renderOccupancyBar(a.ContextUsage()))
 		b.WriteString("\n\n")
 		sectionsRendered++
 	}
 
 	// Token breakdown (default: OFF)
 	if p.displaySettings.GetShowTokens() {
-		b.WriteString(p.renderTokens())
+		b.WriteString(p.renderTokensFor(a))
 		b.WriteString("\n")
 		sectionsRendered++
 	}
 
 	// Session info (default: OFF)
 	if p.displaySettings.GetShowSessionInfo() {
-		b.WriteString(p.renderSessionInfo())
+		b.WriteString(p.renderSessionInfoFor(a))
 		b.WriteString("\n")
 		sectionsRendered++
 	}
 
 	// Tool calls (default: ON)
-	if p.displaySettings.GetShowTools() && len(p.analytics.ToolCalls) > 0 {
-		b.WriteString(p.renderToolCalls())
+	if p.displaySettings.GetShowTools() && len(a.ToolCalls) > 0 {
+		b.WriteString(p.renderToolCallsFor(a))
 		b.WriteString("\n")
 		sectionsRendered++
 	}
 
 	// Cost estimate (default: OFF)
-	hasCost := p.analytics.EstimatedCost > 0 || p.analytics.TotalTokens() > 0 ||
+	hasCost := !hasTranscript || a.EstimatedCost > 0 ||
+		(supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0) ||
 		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
 	if p.displaySettings.GetShowCost() && hasCost {
-		b.WriteString(p.renderCost())
+		b.WriteString(p.renderCostFor(a, hasTranscript))
 		sectionsRendered++
 	}
 
-	// If no sections were rendered, show a minimal message
+	// If no sections were rendered, show a concise cost summary when cost-only
+	// metrics exist under default settings, otherwise a minimal hint.
 	if sectionsRendered == 0 {
-		dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
-		b.WriteString(dimStyle.Render("Analytics available"))
-		b.WriteString("\n")
-		b.WriteString(dimStyle.Render("(enable sections in config.toml)"))
-	}
-
-	return b.String()
-}
-
-// renderGeminiView renders Gemini-specific analytics
-func (p *AnalyticsPanel) renderGeminiView() string {
-	var b strings.Builder
-	sectionsRendered := 0
-
-	// Header
-	b.WriteString(p.renderHeader())
-	b.WriteString("\n")
-
-	// Context bar (default: ON)
-	if p.displaySettings.GetShowContextBar() {
-		b.WriteString(p.renderGeminiContextBar())
-		b.WriteString("\n\n")
-		sectionsRendered++
-	}
-
-	// Token breakdown (default: OFF)
-	if p.displaySettings.GetShowTokens() {
-		b.WriteString(p.renderGeminiTokens())
-		b.WriteString("\n")
-		sectionsRendered++
-	}
-
-	// Session info (default: OFF)
-	if p.displaySettings.GetShowSessionInfo() {
-		b.WriteString(p.renderGeminiSessionInfo())
-		b.WriteString("\n")
-		sectionsRendered++
-	}
-
-	// Cost estimate (default: OFF)
-	hasCost := p.geminiAnalytics.TotalTokens() > 0 ||
-		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
-	if p.displaySettings.GetShowCost() && hasCost {
-		b.WriteString(p.renderGeminiCost())
-		sectionsRendered++
-	}
-
-	// If no sections were rendered, show a minimal message
-	if sectionsRendered == 0 {
-		dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
-		b.WriteString(dimStyle.Render("Analytics available"))
-		b.WriteString("\n")
-		b.WriteString(dimStyle.Render("(enable sections in config.toml)"))
-	}
-
-	return b.String()
-}
-
-// renderGeminiContextBar renders the context bar for a Gemini session. The
-// window is resolved from the session's own model ID; hardcoding 1M was wrong
-// for every model with a different window (e.g. gemini-1.5-pro is 2M).
-func (p *AnalyticsPanel) renderGeminiContextBar() string {
-	return p.renderOccupancyBar(p.geminiAnalytics.ContextUsage())
-}
-
-// renderGeminiTokens renders the token breakdown for Gemini
-func (p *AnalyticsPanel) renderGeminiTokens() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Tokens"))
-	b.WriteString("\n")
-
-	inputStr := formatNumber(p.geminiAnalytics.InputTokens)
-	outputStr := formatNumber(p.geminiAnalytics.OutputTokens)
-	totalStr := formatNumber(p.geminiAnalytics.TotalTokens())
-
-	// Input/Output row
-	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
-		dimStyle.Render("In:"),
-		valueStyle.Render(inputStr),
-		dimStyle.Render("Out:"),
-		valueStyle.Render(outputStr),
-	))
-
-	// Cached/thoughts row (only when Gemini reported either)
-	if p.geminiAnalytics.CachedTokens > 0 || p.geminiAnalytics.ThoughtsTokens > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
-			dimStyle.Render("Cached:"),
-			valueStyle.Render(formatNumber(p.geminiAnalytics.CachedTokens)),
-			dimStyle.Render("Thinking:"),
-			valueStyle.Render(formatNumber(p.geminiAnalytics.ThoughtsTokens)),
-		))
-		if p.geminiAnalytics.CachedTokens > 0 {
-			hitPct := costs.CacheHitRate(int64(p.geminiAnalytics.InputTokens), int64(p.geminiAnalytics.CachedTokens), 0) * 100
-			b.WriteString(fmt.Sprintf("  %s %s\n",
-				dimStyle.Render("Cache Hit:"),
-				valueStyle.Render(fmt.Sprintf("%.1f%%", hitPct)),
-			))
-		}
-	}
-
-	// Tool row (only when Gemini reported tool tokens)
-	if p.geminiAnalytics.ToolTokens > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Tool:"),
-			valueStyle.Render(formatNumber(p.geminiAnalytics.ToolTokens)),
-		))
-	}
-
-	// Total row
-	totalStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
-	b.WriteString(fmt.Sprintf("  %s %s\n",
-		dimStyle.Render("Total:"),
-		totalStyle.Render(totalStr),
-	))
-
-	return b.String()
-}
-
-// renderGeminiSessionInfo renders Gemini session info
-func (p *AnalyticsPanel) renderGeminiSessionInfo() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Session"))
-	b.WriteString("\n")
-
-	// Duration
-	durationStr := formatDuration(p.geminiAnalytics.Duration)
-	b.WriteString(fmt.Sprintf("  %s %s",
-		dimStyle.Render("Duration:"),
-		valueStyle.Render(durationStr),
-	))
-
-	// Turns
-	b.WriteString(fmt.Sprintf("  %s %s\n",
-		dimStyle.Render("Turns:"),
-		valueStyle.Render(fmt.Sprintf("%d", p.geminiAnalytics.TotalTurns)),
-	))
-
-	// Avg turn duration
-	if p.geminiAnalytics.TotalTurns > 0 && p.geminiAnalytics.Duration > 0 {
-		avgTurn := p.geminiAnalytics.Duration / time.Duration(p.geminiAnalytics.TotalTurns)
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Avg Turn:"),
-			valueStyle.Render(formatDuration(avgTurn)),
-		))
-	}
-
-	// Start time if available
-	if !p.geminiAnalytics.StartTime.IsZero() {
-		timeStr := p.geminiAnalytics.StartTime.Format("Jan 2 15:04")
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Started:"),
-			valueStyle.Render(timeStr),
-		))
-	}
-
-	return b.String()
-}
-
-// renderGeminiCost renders the session cost for Gemini, preferring store-backed
-// priced cost over the transcript fallback when available.
-func (p *AnalyticsPanel) renderGeminiCost() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Cost"))
-	b.WriteString("\n")
-
-	if p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Total:"),
-			valueStyle.Render(costs.FormatUSD(p.costMetrics.CostMicrodollars)),
-		))
-		if len(p.costMetrics.Models) > 1 {
-			for _, entry := range sortedModelCosts(p.costMetrics.Models) {
-				b.WriteString(fmt.Sprintf("    %s %s\n",
-					dimStyle.Render(entry.model+":"),
-					valueStyle.Render(costs.FormatUSD(entry.cost)),
-				))
-			}
-		}
-	} else {
-		// Use detected model from session, fall back to default pricing
-		model := p.geminiAnalytics.Model
-		if model == "" {
-			model = "default"
-		}
-		cost := p.geminiAnalytics.CalculateCost(model)
-
-		if cost > 0 {
-			costStr := fmt.Sprintf("$%.4f", cost)
-			b.WriteString(fmt.Sprintf("  %s %s\n",
-				dimStyle.Render("Estimated:"),
-				valueStyle.Render(costStr),
-			))
-		} else if p.childrenCount == 0 {
-			b.WriteString(dimStyle.Render("  (calculating...)\n"))
-		}
-	}
-
-	if p.childrenCount > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
-			valueStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
-		))
-	}
-
-	return b.String()
-}
-
-// renderCostMetricsView renders store-backed usage and cost analytics for tools
-// without a dedicated transcript parser (e.g. Codex, Antigravity). It never
-// invents a context window when the tool does not report one.
-func (p *AnalyticsPanel) renderCostMetricsView() string {
-	var b strings.Builder
-	sectionsRendered := 0
-
-	// Header
-	b.WriteString(p.renderHeader())
-	b.WriteString("\n")
-
-	// Token breakdown
-	if p.displaySettings.GetShowTokens() {
-		b.WriteString(p.renderCostMetricsTokens())
-		b.WriteString("\n")
-		sectionsRendered++
-	}
-
-	// Session info
-	if p.displaySettings.GetShowSessionInfo() {
-		b.WriteString(p.renderCostMetricsSessionInfo())
-		b.WriteString("\n")
-		sectionsRendered++
-	}
-
-	// Cost breakdown
-	if p.displaySettings.GetShowCost() {
-		b.WriteString(p.renderCostMetricsCost())
-		sectionsRendered++
-	}
-
-	// When only the default context-bar setting is enabled (and no context bar
-	// exists for cost-only sessions), render a concise usage summary instead of
-	// an empty panel.
-	if sectionsRendered == 0 {
-		if p.displaySettings.GetShowContextBar() {
+		if !hasTranscript && p.displaySettings.GetShowContextBar() {
 			b.WriteString(p.renderCostMetricsSummary())
 		} else {
 			dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
@@ -391,6 +134,23 @@ func (p *AnalyticsPanel) renderCostMetricsView() string {
 	}
 
 	return b.String()
+}
+
+func analyticsFromCostMetrics(m *costs.SessionMetrics) *session.SessionAnalytics {
+	var span time.Duration
+	if !m.FirstEventAt.IsZero() && !m.LastEventAt.IsZero() && m.LastEventAt.After(m.FirstEventAt) {
+		span = m.LastEventAt.Sub(m.FirstEventAt)
+	}
+	return &session.SessionAnalytics{
+		InputTokens:      int(m.InputTokens),
+		OutputTokens:     int(m.OutputTokens),
+		CacheReadTokens:  int(m.CacheReadTokens),
+		CacheWriteTokens: int(m.CacheWriteTokens),
+		TotalTurns:       m.EventCount,
+		Duration:         span,
+		StartTime:        m.FirstEventAt,
+		LastActive:       m.LastEventAt,
+	}
 }
 
 func (p *AnalyticsPanel) renderCostMetricsSummary() string {
@@ -424,118 +184,6 @@ func (p *AnalyticsPanel) renderCostMetricsSummary() string {
 	return b.String()
 }
 
-func (p *AnalyticsPanel) renderCostMetricsTokens() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	m := p.costMetrics
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Tokens"))
-	b.WriteString("\n")
-
-	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
-		dimStyle.Render("In:"),
-		valueStyle.Render(formatNumber64(m.InputTokens)),
-		dimStyle.Render("Out:"),
-		valueStyle.Render(formatNumber64(m.OutputTokens)),
-	))
-
-	if m.CacheReadTokens > 0 || m.CacheWriteTokens > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
-			dimStyle.Render("Cache Read:"),
-			valueStyle.Render(formatNumber64(m.CacheReadTokens)),
-			dimStyle.Render("Write:"),
-			valueStyle.Render(formatNumber64(m.CacheWriteTokens)),
-		))
-		if hitRate := m.CacheHitRate(); hitRate > 0 {
-			b.WriteString(fmt.Sprintf("  %s %s\n",
-				dimStyle.Render("Cache Hit:"),
-				valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
-			))
-		}
-	}
-
-	totalStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
-	b.WriteString(fmt.Sprintf("  %s %s\n",
-		dimStyle.Render("Total:"),
-		totalStyle.Render(formatNumber64(m.TotalTokens())),
-	))
-
-	return b.String()
-}
-
-func (p *AnalyticsPanel) renderCostMetricsSessionInfo() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	m := p.costMetrics
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Session"))
-	b.WriteString("\n")
-
-	var span time.Duration
-	if !m.FirstEventAt.IsZero() && !m.LastEventAt.IsZero() && m.LastEventAt.After(m.FirstEventAt) {
-		span = m.LastEventAt.Sub(m.FirstEventAt)
-	}
-
-	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
-		dimStyle.Render("Duration:"),
-		valueStyle.Render(formatDuration(span)),
-		dimStyle.Render("Turns:"),
-		valueStyle.Render(fmt.Sprintf("%d", m.EventCount)),
-	))
-
-	if m.EventCount > 0 && span > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Avg Turn:"),
-			valueStyle.Render(formatDuration(span/time.Duration(m.EventCount))),
-		))
-	}
-
-	if !m.FirstEventAt.IsZero() {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render("Started:"),
-			valueStyle.Render(m.FirstEventAt.Format("Jan 2 15:04")),
-		))
-	}
-
-	return b.String()
-}
-
-func (p *AnalyticsPanel) renderCostMetricsCost() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	m := p.costMetrics
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Cost"))
-	b.WriteString("\n")
-
-	b.WriteString(fmt.Sprintf("  %s %s\n",
-		dimStyle.Render("Total:"),
-		valueStyle.Render(costs.FormatUSD(m.CostMicrodollars)),
-	))
-
-	for _, entry := range sortedModelCosts(m.Models) {
-		b.WriteString(fmt.Sprintf("    %s %s\n",
-			dimStyle.Render(entry.model+":"),
-			valueStyle.Render(costs.FormatUSD(entry.cost)),
-		))
-	}
-
-	if p.childrenCount > 0 {
-		b.WriteString(fmt.Sprintf("  %s %s\n",
-			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
-			valueStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
-		))
-	}
-
-	return b.String()
-}
-
 // renderEmpty renders the panel when no analytics are available
 func (p *AnalyticsPanel) renderEmpty() string {
 	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
@@ -566,27 +214,22 @@ func (p *AnalyticsPanel) renderHeader() string {
 	return b.String()
 }
 
-// renderParseGapWarning reports transcript lines that ParseSessionJSONL could
-// not read. Returns "" when the transcript parsed cleanly. A skipped line can be
-// the most recent usage record, so the totals must not be presented as complete.
-func (p *AnalyticsPanel) renderParseGapWarning() string {
-	if !p.analytics.HasParseGaps() {
+// renderParseGapWarningFor reports transcript lines that could not be read.
+// Returns "" when the transcript parsed cleanly. A skipped line can be the
+// most recent usage record, so the totals must not be presented as complete.
+func (p *AnalyticsPanel) renderParseGapWarningFor(a *session.SessionAnalytics) string {
+	if !a.HasParseGaps() {
 		return ""
 	}
 	warnStyle := lipgloss.NewStyle().Foreground(ColorYellow)
 	plural := "lines"
-	if p.analytics.ParseGaps == 1 {
+	if a.ParseGaps == 1 {
 		plural = "line"
 	}
 	return warnStyle.Render(fmt.Sprintf(
 		"⚠ %d transcript %s unparsed — totals may be stale",
-		p.analytics.ParseGaps, plural,
+		a.ParseGaps, plural,
 	))
-}
-
-// renderContextBar renders the context bar for a Claude-compatible session.
-func (p *AnalyticsPanel) renderContextBar() string {
-	return p.renderOccupancyBar(p.analytics.ContextUsage())
 }
 
 // renderOccupancyBar draws one context reading with its trust attached.
@@ -658,8 +301,7 @@ func (p *AnalyticsPanel) renderOccupancyBar(u ctxinspect.Occupancy) string {
 	return fmt.Sprintf("%s [%s] %s%s", label, bar, percentStyle.Render(percentStr), suffix)
 }
 
-// renderTokens renders the token breakdown section
-func (p *AnalyticsPanel) renderTokens() string {
+func (p *AnalyticsPanel) renderTokensFor(a *session.SessionAnalytics) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
 	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
@@ -668,33 +310,53 @@ func (p *AnalyticsPanel) renderTokens() string {
 	b.WriteString(labelStyle.Render("Tokens"))
 	b.WriteString("\n")
 
-	// Format token counts with commas
-	inputStr := formatNumber(p.analytics.InputTokens)
-	outputStr := formatNumber(p.analytics.OutputTokens)
-	cacheReadStr := formatNumber(p.analytics.CacheReadTokens)
-	cacheWriteStr := formatNumber(p.analytics.CacheWriteTokens)
-	totalStr := formatNumber(p.analytics.TotalTokens())
-
 	// Input/Output row
 	b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
 		dimStyle.Render("In:"),
-		valueStyle.Render(inputStr),
+		valueStyle.Render(formatNumber(a.InputTokens)),
 		dimStyle.Render("Out:"),
-		valueStyle.Render(outputStr),
+		valueStyle.Render(formatNumber(a.OutputTokens)),
 	))
 
-	// Cache row (if any cache activity)
-	if p.analytics.CacheReadTokens > 0 || p.analytics.CacheWriteTokens > 0 {
+	// Cache / thinking / tool rows
+	if a.CacheIncludedInInput || a.ThoughtsTokens > 0 || a.ToolTokens > 0 {
+		if a.CacheReadTokens > 0 || a.ThoughtsTokens > 0 {
+			b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
+				dimStyle.Render("Cached:"),
+				valueStyle.Render(formatNumber(a.CacheReadTokens)),
+				dimStyle.Render("Thinking:"),
+				valueStyle.Render(formatNumber(a.ThoughtsTokens)),
+			))
+			if a.CacheReadTokens > 0 {
+				nonCachedInput := a.InputTokens
+				if a.CacheIncludedInInput {
+					nonCachedInput = max(a.InputTokens-a.CacheReadTokens, 0)
+				}
+				if hitRate := costs.CacheHitRate(int64(nonCachedInput), int64(a.CacheReadTokens), 0); hitRate > 0 {
+					b.WriteString(fmt.Sprintf("  %s %s\n",
+						dimStyle.Render("Cache Hit:"),
+						valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
+					))
+				}
+			}
+		}
+		if a.ToolTokens > 0 {
+			b.WriteString(fmt.Sprintf("  %s %s\n",
+				dimStyle.Render("Tool:"),
+				valueStyle.Render(formatNumber(a.ToolTokens)),
+			))
+		}
+	} else if a.CacheReadTokens > 0 || a.CacheWriteTokens > 0 {
 		b.WriteString(fmt.Sprintf("  %s %s  %s %s\n",
 			dimStyle.Render("Cache Read:"),
-			valueStyle.Render(cacheReadStr),
+			valueStyle.Render(formatNumber(a.CacheReadTokens)),
 			dimStyle.Render("Write:"),
-			valueStyle.Render(cacheWriteStr),
+			valueStyle.Render(formatNumber(a.CacheWriteTokens)),
 		))
 		if hitRate := costs.CacheHitRate(
-			int64(p.analytics.InputTokens),
-			int64(p.analytics.CacheReadTokens),
-			int64(p.analytics.CacheWriteTokens),
+			int64(a.InputTokens),
+			int64(a.CacheReadTokens),
+			int64(a.CacheWriteTokens),
 		); hitRate > 0 {
 			b.WriteString(fmt.Sprintf("  %s %s\n",
 				dimStyle.Render("Cache Hit:"),
@@ -707,14 +369,13 @@ func (p *AnalyticsPanel) renderTokens() string {
 	totalStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
 	b.WriteString(fmt.Sprintf("  %s %s\n",
 		dimStyle.Render("Total:"),
-		totalStyle.Render(totalStr),
+		totalStyle.Render(formatNumber(a.TotalTokens())),
 	))
 
 	return b.String()
 }
 
-// renderSessionInfo renders session duration and turn count
-func (p *AnalyticsPanel) renderSessionInfo() string {
+func (p *AnalyticsPanel) renderSessionInfoFor(a *session.SessionAnalytics) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
 	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
@@ -724,7 +385,7 @@ func (p *AnalyticsPanel) renderSessionInfo() string {
 	b.WriteString("\n")
 
 	// Duration
-	durationStr := formatDuration(p.analytics.Duration)
+	durationStr := formatDuration(a.Duration)
 	b.WriteString(fmt.Sprintf("  %s %s",
 		dimStyle.Render("Duration:"),
 		valueStyle.Render(durationStr),
@@ -733,12 +394,12 @@ func (p *AnalyticsPanel) renderSessionInfo() string {
 	// Turns
 	b.WriteString(fmt.Sprintf("  %s %s\n",
 		dimStyle.Render("Turns:"),
-		valueStyle.Render(fmt.Sprintf("%d", p.analytics.TotalTurns)),
+		valueStyle.Render(fmt.Sprintf("%d", a.TotalTurns)),
 	))
 
 	// Average turn duration
-	if p.analytics.TotalTurns > 0 && p.analytics.Duration > 0 {
-		avgTurn := p.analytics.Duration / time.Duration(p.analytics.TotalTurns)
+	if a.TotalTurns > 0 && a.Duration > 0 {
+		avgTurn := a.Duration / time.Duration(a.TotalTurns)
 		b.WriteString(fmt.Sprintf("  %s %s\n",
 			dimStyle.Render("Avg Turn:"),
 			valueStyle.Render(formatDuration(avgTurn)),
@@ -746,8 +407,8 @@ func (p *AnalyticsPanel) renderSessionInfo() string {
 	}
 
 	// Start time if available
-	if !p.analytics.StartTime.IsZero() {
-		timeStr := p.analytics.StartTime.Format("Jan 2 15:04")
+	if !a.StartTime.IsZero() {
+		timeStr := a.StartTime.Format("Jan 2 15:04")
 		b.WriteString(fmt.Sprintf("  %s %s\n",
 			dimStyle.Render("Started:"),
 			valueStyle.Render(timeStr),
@@ -757,8 +418,7 @@ func (p *AnalyticsPanel) renderSessionInfo() string {
 	return b.String()
 }
 
-// renderToolCalls renders the top 5 tools by usage count
-func (p *AnalyticsPanel) renderToolCalls() string {
+func (p *AnalyticsPanel) renderToolCallsFor(a *session.SessionAnalytics) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	toolStyle := lipgloss.NewStyle().Foreground(ColorPurple)
 	countStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
@@ -768,8 +428,8 @@ func (p *AnalyticsPanel) renderToolCalls() string {
 	b.WriteString("\n")
 
 	// Sort tools by count (descending)
-	tools := make([]session.ToolCall, len(p.analytics.ToolCalls))
-	copy(tools, p.analytics.ToolCalls)
+	tools := make([]session.ToolCall, len(a.ToolCalls))
+	copy(tools, a.ToolCalls)
 	sort.Slice(tools, func(i, j int) bool {
 		return tools[i].Count > tools[j].Count
 	})
@@ -796,9 +456,9 @@ func (p *AnalyticsPanel) renderToolCalls() string {
 	return b.String()
 }
 
-// renderCost renders the session cost, preferring store-backed priced cost
+// renderCostFor renders the session cost, preferring store-backed priced cost
 // over the transcript fallback when available.
-func (p *AnalyticsPanel) renderCost() string {
+func (p *AnalyticsPanel) renderCostFor(a *session.SessionAnalytics, hasTranscript bool) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
 	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
@@ -807,12 +467,12 @@ func (p *AnalyticsPanel) renderCost() string {
 	b.WriteString(labelStyle.Render("Cost"))
 	b.WriteString("\n")
 
-	if p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0 {
+	if p.costMetrics != nil && (p.costMetrics.CostMicrodollars > 0 || !hasTranscript) {
 		b.WriteString(fmt.Sprintf("  %s %s\n",
 			dimStyle.Render("Total:"),
 			valueStyle.Render(costs.FormatUSD(p.costMetrics.CostMicrodollars)),
 		))
-		if len(p.costMetrics.Models) > 1 {
+		if len(p.costMetrics.Models) > 1 || (!hasTranscript && len(p.costMetrics.Models) > 0) {
 			for _, entry := range sortedModelCosts(p.costMetrics.Models) {
 				b.WriteString(fmt.Sprintf("    %s %s\n",
 					dimStyle.Render(entry.model+":"),
@@ -821,11 +481,12 @@ func (p *AnalyticsPanel) renderCost() string {
 			}
 		}
 	} else {
-		// Calculate cost if not already set
-		cost := p.analytics.EstimatedCost
-		if cost == 0 && p.analytics.TotalTokens() > 0 {
-			// Use default Sonnet pricing
-			cost = p.analytics.CalculateCost("default")
+		// Use precomputed estimate, or fall back to default Sonnet pricing only
+		// for Claude/MiniMax/empty models so Codex/Antigravity sessions never
+		// display a fabricated Claude dollar figure when store metrics are absent.
+		cost := a.EstimatedCost
+		if cost == 0 && supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0 {
+			cost = a.CalculateCost("default")
 		}
 
 		if cost > 0 {
@@ -847,6 +508,13 @@ func (p *AnalyticsPanel) renderCost() string {
 	}
 
 	return b.String()
+}
+
+// supportsDefaultSonnetEstimate reports whether a model ID is eligible for the
+// legacy Claude Sonnet transcript cost fallback when store metrics are absent.
+func supportsDefaultSonnetEstimate(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "" || strings.HasPrefix(lower, "claude") || strings.HasPrefix(lower, "minimax")
 }
 
 type modelCostEntry struct {

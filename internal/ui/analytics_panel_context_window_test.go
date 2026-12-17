@@ -17,7 +17,7 @@ func claudeBar(t *testing.T, a *session.SessionAnalytics) string {
 	panel.SetSize(80, 24)
 	panel.SetDisplaySettings(allSectionsEnabled())
 	panel.SetAnalytics(a)
-	return stripANSIForAccounting(panel.renderContextBar())
+	return stripANSIForAccounting(panel.renderOccupancyBar(panel.analytics.ContextUsage()))
 }
 
 // TestAnalyticsPanel_ContextBarInferredIsMarked (c): a table window renders
@@ -76,7 +76,7 @@ func TestAnalyticsPanel_GeminiContextBarOverLimit(t *testing.T) {
 	panel.SetSize(80, 24)
 	panel.SetDisplaySettings(allSectionsEnabled())
 	panel.SetGeminiAnalytics(&session.GeminiSessionAnalytics{Model: "gemini-2.5-pro", CurrentContextTokens: 1_500_000})
-	got := stripANSIForAccounting(panel.renderGeminiContextBar())
+	got := stripANSIForAccounting(panel.renderOccupancyBar(panel.analytics.ContextUsage()))
 	if strings.Contains(got, "%") || !strings.Contains(got, "over") {
 		t.Errorf("gemini bar = %q, want over-limit with no percentage", got)
 	}

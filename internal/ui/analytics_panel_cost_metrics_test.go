@@ -146,3 +146,196 @@ func TestAnalyticsPanel_CodexAndAntigravityCostMetrics(t *testing.T) {
 		}
 	})
 }
+
+func TestAnalyticsPanel_AllFourCLIsUnifiedLayout(t *testing.T) {
+	t.Setenv("AGENTDECK_CONTEXT_WINDOW", "")
+	start := time.Date(2026, 4, 10, 14, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name  string
+		setup func(p *AnalyticsPanel)
+		wants []string
+	}{
+		{
+			name: "claude",
+			setup: func(p *AnalyticsPanel) {
+				p.SetAnalytics(&session.SessionAnalytics{
+					Model:                "claude-opus-4-6",
+					InputTokens:          10_000,
+					OutputTokens:         2_000,
+					CacheReadTokens:      30_000,
+					CacheWriteTokens:     5_000,
+					CurrentContextTokens: 45_000,
+					PeakContextTokens:    45_000,
+					TotalTurns:           5,
+					Duration:             10 * time.Minute,
+					StartTime:            start,
+					ToolCalls:            []session.ToolCall{{Name: "Read", Count: 4}},
+				})
+				p.SetCostMetrics(&costs.SessionMetrics{
+					SessionID:        "claude-unified",
+					CostMicrodollars: 2_500_000,
+					EventCount:       5,
+				}, 0, 0)
+			},
+			wants: []string{
+				"Context [",
+				"Tokens",
+				"Cache Read: 30,000",
+				"Cache Hit:",
+				"Session",
+				"Avg Turn: 2m 0s",
+				"Tools",
+				"Read (4)",
+				"Cost",
+				"Total: $2.50",
+			},
+		},
+		{
+			name: "codex_reported_context_window",
+			setup: func(p *AnalyticsPanel) {
+				p.SetAnalytics(&session.SessionAnalytics{
+					Model:                 "gpt-5-codex",
+					ReportedContextWindow: 256_000,
+					InputTokens:           20_000,
+					OutputTokens:          4_000,
+					CacheReadTokens:       80_000,
+					CurrentContextTokens:  64_000,
+					PeakContextTokens:     64_000,
+					TotalTurns:            4,
+					Duration:              8 * time.Minute,
+					StartTime:             start,
+					ToolCalls:             []session.ToolCall{{Name: "exec_command", Count: 3}},
+				})
+				p.SetCostMetrics(&costs.SessionMetrics{
+					SessionID:        "codex-unified",
+					CostMicrodollars: 1_750_000,
+					EventCount:       4,
+				}, 0, 0)
+			},
+			wants: []string{
+				"Context [",
+				"25.0%",
+				"Tokens",
+				"Cache Hit: 80.0%",
+				"Session",
+				"Avg Turn: 2m 0s",
+				"Tools",
+				"exec_command (3)",
+				"Cost",
+				"Total: $1.75",
+			},
+		},
+		{
+			name: "antigravity_gemini_4_neon_medium",
+			setup: func(p *AnalyticsPanel) {
+				p.SetAnalytics(&session.SessionAnalytics{
+					Model:                "gemini-4-neon-medium",
+					InputTokens:          25_000,
+					OutputTokens:         5_000,
+					CacheReadTokens:      75_000,
+					CurrentContextTokens: 100_000,
+					PeakContextTokens:    100_000,
+					TotalTurns:           6,
+					Duration:             12 * time.Minute,
+					StartTime:            start,
+					ToolCalls: []session.ToolCall{
+						{Name: "run_command", Count: 7},
+						{Name: "edit_file", Count: 3},
+					},
+				})
+				p.SetCostMetrics(&costs.SessionMetrics{
+					SessionID:        "agy-unified",
+					CostMicrodollars: 1_200_000,
+					EventCount:       6,
+				}, 0, 0)
+			},
+			wants: []string{
+				"Context [",
+				"10.0%",
+				"Tokens",
+				"Cache Hit: 75.0%",
+				"Session",
+				"Avg Turn: 2m 0s",
+				"Tools",
+				"run_command (7)",
+				"Cost",
+				"Total: $1.20",
+			},
+		},
+		{
+			name: "gemini",
+			setup: func(p *AnalyticsPanel) {
+				p.SetGeminiAnalytics(&session.GeminiSessionAnalytics{
+					Model:                "gemini-2.5-pro",
+					InputTokens:          50_000,
+					OutputTokens:         4_000,
+					CachedTokens:         30_000,
+					ThoughtsTokens:       2_000,
+					ToolTokens:           500,
+					ReportedTotalTokens:  56_500,
+					CurrentContextTokens: 200_000,
+					TotalTurns:           5,
+					Duration:             15 * time.Minute,
+					StartTime:            start,
+				})
+				p.SetCostMetrics(&costs.SessionMetrics{
+					SessionID:        "gemini-unified",
+					CostMicrodollars: 900_000,
+					EventCount:       5,
+				}, 0, 0)
+			},
+			wants: []string{
+				"Context [",
+				"20.0%",
+				"Tokens",
+				"Cached: 30,000",
+				"Thinking: 2,000",
+				"Cache Hit: 60.0%",
+				"Tool: 500",
+				"Session",
+				"Avg Turn: 3m 0s",
+				"Cost",
+				"Total: $0.90",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			panel := NewAnalyticsPanel()
+			panel.SetSize(80, 30)
+			panel.SetDisplaySettings(allSectionsEnabled())
+			tt.setup(panel)
+
+			view := ansi.Strip(panel.View())
+			for _, want := range tt.wants {
+				if !strings.Contains(view, want) {
+					t.Errorf("%s view missing %q;\ngot:\n%s", tt.name, want, view)
+				}
+			}
+		})
+	}
+}
+
+func TestAnalyticsPanel_NoFabricatedSonnetCostForNonClaude(t *testing.T) {
+	for _, model := range []string{"gpt-5-codex", "gemini-4-neon-medium"} {
+		t.Run(model, func(t *testing.T) {
+			panel := NewAnalyticsPanel()
+			panel.SetSize(80, 30)
+			panel.SetDisplaySettings(allSectionsEnabled())
+			panel.SetAnalytics(&session.SessionAnalytics{
+				Model:                model,
+				InputTokens:          50_000,
+				OutputTokens:         10_000,
+				CurrentContextTokens: 50_000,
+				TotalTurns:           3,
+			})
+
+			view := ansi.Strip(panel.View())
+			if strings.Contains(view, "Estimated:") {
+				t.Errorf("%s with nil costMetrics must not fabricate a Sonnet estimate, got:\n%s", model, view)
+			}
+		})
+	}
+}

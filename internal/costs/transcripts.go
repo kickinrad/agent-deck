@@ -82,13 +82,17 @@ type antigravityStep struct {
 }
 
 // antigravityEffortSuffixes are the effort levels agy appends to a model ID
-// (gemini-4-hydrogen-high); the price belongs to the base model.
+// (gemini-4-hydrogen-high); the price and context window belong to the base model.
 var antigravityEffortSuffixes = []string{"-none", "-low", "-medium", "-high", "-xhigh", "-max"}
 
-func antigravityBaseModel(model string) string {
+// StripEffortSuffix removes a trailing Antigravity reasoning-effort suffix
+// (case-insensitively) so callers resolve pricing and context windows on the
+// base model ID.
+func StripEffortSuffix(model string) string {
+	lower := strings.ToLower(model)
 	for _, suffix := range antigravityEffortSuffixes {
-		if base, ok := strings.CutSuffix(model, suffix); ok {
-			return base
+		if strings.HasSuffix(lower, suffix) {
+			return model[:len(model)-len(suffix)]
 		}
 	}
 	return model
@@ -112,7 +116,7 @@ func ScanAntigravityUsage(path string) ([]reader.Usage, error) {
 		out = append(out, reader.Usage{
 			UUID:   "agy:" + conversation + ":step:" + strconv.FormatInt(*step.StepIndex, 10),
 			TS:     step.CreatedAt,
-			Model:  antigravityBaseModel(step.Model),
+			Model:  StripEffortSuffix(step.Model),
 			In:     step.InputTokens,
 			Out:    step.OutputTokens,
 			CacheR: step.CacheReadTokens,

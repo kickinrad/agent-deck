@@ -74,6 +74,8 @@ var geminiModelContextWindowPrefixes = []struct {
 	{"gemini-2.5-flash", 1000000},
 	{"gemini-2.5-pro", 1000000},
 	{"gemini-3", 1000000},
+	{"gemini-4", 1000000},
+	{"gemini-pro", 1000000},
 }
 
 // geminiDefaultContextWindow is used when the model ID is empty or unrecognised.
@@ -157,4 +159,33 @@ func (a *GeminiSessionAnalytics) CalculateCost(model string) float64 {
 	outputM := float64(a.OutputTokens) / 1_000_000
 
 	return inputM*pricing.Input + outputM*pricing.Output
+}
+
+// ToSessionAnalytics projects Gemini session metrics into the unified
+// SessionAnalytics structure used across harnesses.
+func (a *GeminiSessionAnalytics) ToSessionAnalytics() *SessionAnalytics {
+	if a == nil {
+		return nil
+	}
+	model := a.Model
+	if model == "" {
+		model = "default"
+	}
+	return &SessionAnalytics{
+		InputTokens:          a.InputTokens,
+		OutputTokens:         a.OutputTokens,
+		CacheReadTokens:      a.CachedTokens,
+		ThoughtsTokens:       a.ThoughtsTokens,
+		ToolTokens:           a.ToolTokens,
+		ReportedTotalTokens:  a.ReportedTotalTokens,
+		CacheIncludedInInput: true,
+		CurrentContextTokens: a.CurrentContextTokens,
+		PeakContextTokens:    a.CurrentContextTokens,
+		TotalTurns:           a.TotalTurns,
+		Duration:             a.Duration,
+		StartTime:            a.StartTime,
+		LastActive:           a.LastActive,
+		Model:                a.Model,
+		EstimatedCost:        a.CalculateCost(model),
+	}
 }

@@ -4553,12 +4553,15 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, h.fetchPreview(inst, msg.previewKey, msg.windowIndex))
 			}
 
-			// Analytics fetch (for Claude/Gemini sessions, or any tool when cost store is active)
+			// Analytics fetch (for Claude/Gemini/Codex/Antigravity sessions, or any tool when cost store is active)
 			// Use TTL cache - only fetch if cache miss/expired and not already fetching
 			tickTool := inst.GetToolThreadSafe()
-			if (tickTool == "claude" || tickTool == "gemini" || h.costStore != nil) && h.analyticsFetchingID != inst.ID {
-				switch tickTool {
-				case "claude":
+			hasUnifiedTranscript := session.IsClaudeCompatible(tickTool) ||
+				session.IsCodexCompatible(tickTool) ||
+				tickTool == "antigravity"
+			if (hasUnifiedTranscript || tickTool == "gemini" || h.costStore != nil) && h.analyticsFetchingID != inst.ID {
+				switch {
+				case hasUnifiedTranscript:
 					cached := h.getAnalyticsForSession(inst)
 					if cached != nil {
 						// Use cached analytics
@@ -4570,6 +4573,15 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 							h.analyticsPanel.SetAnalytics(cached)
 							h.applyCostMetricsSnapshot(snap)
 						}
+					} else if snap, ok := h.getCostMetricsForSession(inst.ID); ok {
+						// Transcript was not available on the last fetch, but cost metrics are cached within TTL.
+						if h.analyticsSessionID != inst.ID {
+							h.currentAnalytics = nil
+							h.currentGeminiAnalytics = nil
+							h.analyticsSessionID = inst.ID
+							h.analyticsPanel.SetAnalytics(nil)
+							h.applyCostMetricsSnapshot(snap)
+						}
 					} else {
 						// Cache miss or expired - fetch new analytics
 						config, _ := session.LoadUserConfig()
@@ -4578,7 +4590,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 							cmds = append(cmds, h.fetchAnalytics(inst))
 						}
 					}
-				case "gemini":
+				case tickTool == "gemini":
 					// Check Gemini cache
 					var cached *session.GeminiSessionAnalytics
 					h.analyticsCacheMu.RLock()
