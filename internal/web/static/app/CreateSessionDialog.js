@@ -2,7 +2,7 @@
 // Restyled (PR-B) to use the bundle's `.dialog` / `.dh` / `.db` / `.df` /
 // `.field` / `.seg-row` / `.btn` classes from app.css.
 import { html } from 'htm/preact'
-import { useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import {
   createSessionDialogSignal, mutationsEnabledSignal,
   toolFilterFallbackSignal, pickerToolsSignal, modelCatalogSignal,
@@ -41,6 +41,14 @@ export function CreateSessionDialog() {
   const [error, setError] = useState(null)
   const [submitting, setSubmitting] = useState(false)
   const [seededFor, setSeededFor] = useState(null)
+  // Persona folders from GET /api/personas; picking one fills the name and
+  // working dir, so a persona launches with one click plus Create.
+  const [personas, setPersonas] = useState([])
+  useEffect(() => {
+    apiFetch('GET', '/api/personas', undefined, { quiet: true })
+      .then(data => setPersonas(data.personas || []))
+      .catch(() => setPersonas([]))
+  }, [])
 
   // Tools actually offered by the picker (operator-filtered via hidden_tools /
   // show_only_installed_tools). Computed before the seeding effect below so
@@ -102,6 +110,12 @@ export function CreateSessionDialog() {
     }
   }
 
+  function selectPersona(persona) {
+    setTitle(persona.name)
+    setPath(persona.path)
+    setDirectoryCreation(null)
+  }
+
   function selectTool(nextTool) {
     setTool(nextTool)
     setModelId('')
@@ -140,6 +154,18 @@ export function CreateSessionDialog() {
             <div class="field">
               <label>GROUP</label>
               <div class="ro-value" data-testid="create-session-group">${ctx.groupName}</div>
+            </div>
+          `}
+          ${personas.length > 0 && html`
+            <div class="field">
+              <label>PERSONA</label>
+              <div class="seg-row" style="flex-wrap: wrap; width: auto;" data-testid="create-session-personas">
+                ${personas.map(p => html`
+                  <button type="button" key=${p.name} title=${p.path}
+                          class=${`seg-btn ${path === p.path ? 'on' : ''}`}
+                          onClick=${() => selectPersona(p)}>${p.name}</button>
+                `)}
+              </div>
             </div>
           `}
           <div class="field">

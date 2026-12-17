@@ -45,10 +45,38 @@ export function openTab(id) {
 // SSE connection state: 'connecting' | 'connected' | 'disconnected'
 export const connectionSignal = signal('connecting')
 
-// Theme preference: 'light' | 'dark' | 'system'
-export const themeSignal = signal(
-  localStorage.getItem('theme') || 'system'
-)
+// Color theme. Each id is a :root[data-theme] block in design-tokens.css,
+// except 'dark' (Tokyo Night), which is the unscoped :root default.
+// index.html applies the stored theme at first paint; setTheme (TweaksPanel)
+// stores a new choice and applies it: data-theme on <html>, plus the .dark
+// class for dark themes (the Tailwind dark variant in styles.src.css).
+// Until the viewer picks one, nothing is stored and index.html keeps
+// following the system preference for .dark, as before.
+export const THEMES = [
+  { id: 'dark',           label: 'Tokyo Night',      dark: true },
+  { id: 'light',          label: 'Light',            dark: false },
+  { id: 'tokyo-mono',     label: 'Tokyo Mono Night', dark: true },
+  { id: 'tokyo-mono-day', label: 'Tokyo Mono Day',   dark: false },
+]
+function storedTheme() {
+  try {
+    const stored = localStorage.getItem('theme')
+    if (THEMES.some(t => t.id === stored)) return stored
+  } catch (_) {
+    // localStorage may throw in privacy modes; use the default.
+  }
+  return 'dark'
+}
+export const themeSignal = signal(storedTheme())
+
+export function setTheme(id) {
+  const theme = THEMES.find(t => t.id === id)
+  if (!theme) return
+  themeSignal.value = id
+  try { localStorage.setItem('theme', id) } catch (_) { /* private mode */ }
+  document.documentElement.dataset.theme = id
+  document.documentElement.classList.toggle('dark', theme.dark)
+}
 
 // Settings from GET /api/settings
 export const settingsSignal = signal(null)

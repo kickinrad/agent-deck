@@ -15,12 +15,14 @@
     <meta name="agentdeck-phone-view" content="{{PHONE_VIEW}}" />
 
     <!-- 1. Theme init (synchronous, prevents flash of wrong theme).
-         This script drives the @variant dark (&:where(.dark, .dark *))
-         override in styles.src.css — do NOT remove or reorder. -->
+         Sets data-theme (the design-tokens.css theme blocks) and drives the
+         @variant dark (&:where(.dark, .dark *)) override in styles.src.css —
+         do NOT remove or reorder. The dark ids match THEMES in state.js. -->
     <script>
       ;(function() {
         var t = localStorage.getItem('theme')
-        if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        if (t) document.documentElement.dataset.theme = t
+        if (t === 'dark' || t === 'tokyo-mono' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
           document.documentElement.classList.add('dark')
         }
       })()

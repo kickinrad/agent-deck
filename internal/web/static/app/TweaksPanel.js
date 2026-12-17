@@ -1,5 +1,5 @@
-// TweaksPanel.js -- Floating panel for accent / density / right-rail /
-// notification toggles.
+// TweaksPanel.js -- Floating panel for theme / accent / density /
+// right-rail / notification toggles.
 // Slides in over the bottom-right corner. Close with × or `?`.
 import { html } from 'htm/preact'
 import { Icon, ICONS } from './icons.js'
@@ -8,6 +8,7 @@ import {
 } from './uiState.js'
 import {
   pushConfigSignal, pushSubscribedSignal, pushBusySignal, pushPermissionSignal,
+  THEMES, themeSignal, setTheme,
 } from './state.js'
 import { enablePush, disablePush } from './push.js'
 
@@ -35,6 +36,17 @@ export function TweaksPanel() {
         </button>
       </div>
       <div class="tb">
+        <div>
+          <label>THEME</label>
+          <div class="seg-row" style="flex-wrap: wrap; width: auto;">
+            ${THEMES.map(t => html`
+              <button key=${t.id}
+                      data-testid=${`tweaks-theme-${t.id}`}
+                      class=${`seg-btn ${themeSignal.value === t.id ? 'on' : ''}`}
+                      onClick=${() => setTheme(t.id)}>${t.label}</button>
+            `)}
+          </div>
+        </div>
         <div>
           <label>ACCENT</label>
           <div class="swatch-row">
