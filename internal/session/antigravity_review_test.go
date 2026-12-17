@@ -1,7 +1,9 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"al.essio.dev/pkg/shellescape"
 
+	"github.com/asheshgoplani/agent-deck/internal/recall/query"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
@@ -729,5 +732,35 @@ func TestAntigravityMetadataCacheInvalidatesAndKeepsTheSizeCap(t *testing.T) {
 	}
 	if antigravityConversationExistsOnDisk("conv-a") {
 		t.Fatal("an oversized metadata file was read past the size cap")
+	}
+}
+
+// Chat Mode reads a bound agy conversation's step log directly.
+func TestAntigravityLiveRowsSourceReadsStepLog(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const conv = "4c2e4686-ea3e-4626-83fc-df94645776c0"
+	inst := &Instance{ID: "agy-1", Title: "agy", Tool: "antigravity", Command: "agy", AntigravitySessionID: conv}
+	if _, _, err := LiveRowsSource(inst, nil); !errors.Is(err, ErrNoNativeTranscript) {
+		t.Fatalf("before agy writes the log: err = %v, want ErrNoNativeTranscript", err)
+	}
+	logs := filepath.Join(home, ".gemini", "antigravity-cli", "brain", conv, ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(logs, "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T04:16:09Z","content":"hi"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src, sess, err := LiveRowsSource(inst, nil)
+	if err != nil {
+		t.Fatalf("LiveRowsSource: %v", err)
+	}
+	if src.Harness != "antigravity" || src.Path != path || sess.NativeID != conv {
+		t.Fatalf("source = %+v, session = %+v", src, sess)
+	}
+	tl, err := query.ReadRows(context.Background(), src, query.RowsOptions{})
+	if err != nil || len(tl.Turns) != 1 || tl.Turns[0].ID != "step:0" || tl.Turns[0].Body != "hi" {
+		t.Fatalf("ReadRows = %+v, %v", tl.Turns, err)
 	}
 }

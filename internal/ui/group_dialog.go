@@ -737,9 +737,7 @@ func (g *GroupDialog) View() string {
 		hint,
 	)
 
-	dialog := DialogBoxStyle.
-		Width(dialogWidth).
-		Render(dialogContent)
+	dialog := renderSurfaceBox(DialogBoxStyle.Width(dialogWidth), dialogContent)
 
 	placed := lipgloss.Place(
 		g.width,

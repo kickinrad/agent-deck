@@ -208,6 +208,7 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 		whatsNewDialog:            NewWhatsNewDialog(),
 		telemetryDialog:           NewTelemetryDialog(),
 		zoxidePicker:              NewZoxidePicker(),
+		personaPicker:             NewPersonaPicker(),
 		feedbackSender:            feedback.NewSender(),
 		watcherPanel:              NewWatcherPanel(),
 		agentsPanel:               NewAgentsPanel(),
@@ -641,9 +642,30 @@ func (h *Home) SetCostStore(store *costs.Store) {
 	h.costStore = store
 }
 
-// SetCostPricer sets the pricer for cost calculations.
+// SetCostPricer sets the pricer for cost calculations. Call it after
+// SetCostStore: it starts recording the turns of sessions without a cost
+// hook (Codex, Antigravity) into that store.
 func (h *Home) SetCostPricer(pricer *costs.Pricer) {
-	h.costPricer = pricer
+	if h.costStore != nil {
+		h.costUsageSync = costs.NewLiveUsageSync(h.costStore, pricer)
+	}
+}
+
+// syncEndedTurnUsage records the usage of the turn inst just ended (its
+// status left running) when its tool reports usage only in its transcript.
+// LiveUsageSync re-reads the transcript only when it grew, so a turn end
+// seen by two status paths costs the second one stat.
+func (h *Home) syncEndedTurnUsage(inst *session.Instance, from session.Status) {
+	if h.costUsageSync == nil || from != session.StatusRunning {
+		return
+	}
+	tool, path := session.HooklessUsageTranscript(inst)
+	if path == "" {
+		return
+	}
+	if _, err := h.costUsageSync.Sync(inst.ID, tool, path); err != nil {
+		uiLog.Warn("turn_usage_sync_failed", slog.String("instance", inst.ID), slog.String("error", err.Error()))
+	}
 }
 
 // SetCostBudget sets the budget checker for cost limits.

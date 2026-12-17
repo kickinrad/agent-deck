@@ -18,12 +18,12 @@ import { StubPane } from './panes/StubPane.js'
 import { SearchPane } from './panes/SearchPane.js'
 import { McpPane } from './panes/McpPane.js'
 import { SkillsPane } from './panes/SkillsPane.js'
+import { ConductorPane } from './panes/ConductorPane.js'
+import { WatchersPane } from './panes/WatchersPane.js'
 
-// Capabilities the web API exposes today. Conductor topology and watcher
-// event streams are TUI-only (see tests/web/PARITY_MATRIX.md), so they are
-// absent here and their panes fall back to StubPane.
+// Capabilities the web API exposes today (see tests/web/PARITY_MATRIX.md).
 export const WEB_CAPABILITIES = new Set([
-  'command-center', 'fleet', 'terminal', 'mcp', 'skills', 'costs', 'search', 'archived',
+  'command-center', 'fleet', 'terminal', 'mcp', 'skills', 'conductor', 'watchers', 'costs', 'search', 'archived',
 ])
 
 export const PANES = {
@@ -32,20 +32,8 @@ export const PANES = {
   terminal:  { component: TerminalPane, label: 'Terminal', requiresCapability: 'terminal', sessionScoped: true },
   mcp:       { component: McpPane,      label: 'MCPs',     requiresCapability: 'mcp', sessionScoped: true },
   skills:    { component: SkillsPane,   label: 'Skills',   requiresCapability: 'skills', sessionScoped: true },
-  conductor: {
-    component: null, label: 'Conductor', requiresCapability: 'conductor',
-    props: {
-      title: 'Conductor',
-      message: 'Conductor orchestration view is TUI-only. The web API does not expose child topology, bridges, or NEED escalation.',
-    },
-  },
-  watchers: {
-    component: null, label: 'Watchers', requiresCapability: 'watchers',
-    props: {
-      title: 'Watchers',
-      message: 'Watcher framework events are routed in the backend; the web API does not surface event streams or routing config.',
-    },
-  },
+  conductor: { component: ConductorPane, label: 'Conductor', requiresCapability: 'conductor' },
+  watchers:  { component: WatchersPane, label: 'Watchers', requiresCapability: 'watchers' },
   costs:     { component: CostsPane,    label: 'Costs',    requiresCapability: 'costs' },
   search:    { component: SearchPane,   label: 'Search',   requiresCapability: 'search' },
   archived:  { component: ArchivedPane, label: 'Archived', requiresCapability: 'archived' },

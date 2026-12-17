@@ -425,3 +425,37 @@ func (s *Store) ApplyCostUpdates(ctx context.Context, updates map[string]int64) 
 	}
 	return tx.Commit()
 }
+
+// RepriceZeroCost prices the cost_events stored at $0 with tokens whose
+// model pricer now knows (rows recorded before their model was in the
+// pricing table), and returns how many rows it updated. Rows that already
+// carry a cost are left as recorded; Recompute reprices those.
+func (s *Store) RepriceZeroCost(ctx context.Context, pricer *Pricer) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+		FROM cost_events
+		WHERE cost_microdollars = 0
+			AND input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0`)
+	if err != nil {
+		return 0, fmt.Errorf("query zero-cost events: %w", err)
+	}
+	updates := map[string]int64{}
+	for rows.Next() {
+		var ev CostEvent
+		if err := rows.Scan(&ev.ID, &ev.Model, &ev.InputTokens, &ev.OutputTokens, &ev.CacheReadTokens, &ev.CacheWriteTokens); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan zero-cost event: %w", err)
+		}
+		if cost := pricer.ComputeCost(ev.Model, ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens); cost > 0 {
+			updates[ev.ID] = cost
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("read zero-cost events: %w", err)
+	}
+	if err := s.ApplyCostUpdates(ctx, updates); err != nil {
+		return 0, fmt.Errorf("apply repriced costs: %w", err)
+	}
+	return len(updates), nil
+}

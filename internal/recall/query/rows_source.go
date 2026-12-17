@@ -18,7 +18,8 @@ import (
 )
 
 // RowsSource is a native transcript read directly, never through the Recall
-// index: the session's Claude Code JSONL or Codex rollout. Resolve, when
+// index: the session's Claude Code JSONL, Codex rollout, Pi session or
+// Antigravity step log. Resolve, when
 // set, re-resolves the live path (Codex re-creates its rollout after the
 // trust prompt); follow emits resync_required when the answer changes, or
 // when Resolve fails with ErrSourceUnresolved. Other Resolve errors are
@@ -106,7 +107,7 @@ var ErrSourceUnresolved = errors.New("recall rows: source no longer resolves to 
 // SupportsDirectRows reports whether ReadRows/FollowRows read the harness's
 // native file without the index.
 func SupportsDirectRows(harness string) bool {
-	return harness == "claude" || harness == "codex" || harness == "pi"
+	return harness == "claude" || harness == "codex" || harness == "pi" || harness == "antigravity"
 }
 
 type rowsCursor struct {

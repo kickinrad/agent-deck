@@ -144,3 +144,42 @@ func TestAnthropicPricing(t *testing.T) {
 		})
 	}
 }
+
+// Each current model prices 1M tokens of every kind at its published rate.
+func TestCurrentModelPricing(t *testing.T) {
+	p := NewPricer(PricerConfig{})
+	for _, tc := range []struct {
+		model                            string
+		input, output, cacheRead, cacheW float64 // USD per 1M tokens
+	}{
+		{"claude-fable-5-2", 8, 40, 0.20, 10},
+		{"claude-fable-5-1", 10, 50, 0.25, 12.50},
+		{"claude-fable-5", 10, 50, 1, 12.50},
+		{"claude-opus-5-5", 4, 20, 0.20, 5},
+		{"claude-sonnet-5-5", 2, 10, 0.10, 2.50},
+		{"claude-sonnet-5", 2, 10, 0.20, 2.50},
+		{"claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125},
+		{"gpt-6-sol", 2, 10, 0.20, 0},
+		{"gpt-6.3-astra", 8, 40, 0.40, 0},
+		{"gpt-5.6-terra", 2, 12, 0.20, 0},
+		{"gemini-4-carbon", 4, 20, 0.20, 0},
+		{"gemini-4-neon", 3, 15, 0.15, 0},
+		{"gemini-4-hydrogen", 1.50, 7.50, 0.075, 0},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			want := usdToMicro(tc.input + tc.output + tc.cacheRead + tc.cacheW)
+			assert.Equal(t, want, p.ComputeCost(tc.model, 1_000_000, 1_000_000, 1_000_000, 1_000_000))
+		})
+	}
+}
+
+// The fetcher caches the same table the pricer falls back to, so a cache
+// load never drops or reprices a model.
+func TestFetcherCachesEveryDefaultPrice(t *testing.T) {
+	dir := t.TempDir()
+	cached := NewPricer(PricerConfig{CachePath: dir})
+	require.NoError(t, (&Fetcher{CachePath: filepath.Join(dir, "pricing.json"), Pricer: cached}).FetchAndCache())
+	require.NoError(t, cached.LoadCache())
+	defaults := NewPricer(PricerConfig{}).defaults
+	assert.Equal(t, defaults, cached.cached)
+}

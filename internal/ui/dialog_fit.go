@@ -71,7 +71,14 @@ func centeredDialogHeight(termHeight int) int {
 //  2. the vertical padding shrinks to 1, then to 0;
 //  3. the body scrolls inside the box around s.focus.
 func renderFittedDialog(style lipgloss.Style, termHeight int, s dialogSections) string {
-	box := style.Render(s.content())
+	// A box on the surface colour keeps it behind styled content.
+	render := func(content string) string {
+		if style.GetBackground() == ColorSurface {
+			return renderSurfaceBox(style, content)
+		}
+		return style.Render(content)
+	}
+	box := render(s.content())
 	if termHeight <= 0 || lipgloss.Height(box) <= termHeight {
 		return box
 	}
@@ -82,12 +89,12 @@ func renderFittedDialog(style lipgloss.Style, termHeight int, s dialogSections) 
 		}
 		top, bottom = min(top, pad), min(bottom, pad)
 		style = style.PaddingTop(top).PaddingBottom(bottom)
-		box = style.Render(s.content())
+		box = render(s.content())
 		if lipgloss.Height(box) <= termHeight {
 			return box
 		}
 	}
-	return style.Render(fitDialogRows(dialogWrapWidth(style), fitDialogHeight(style, termHeight), s))
+	return render(fitDialogRows(dialogWrapWidth(style), fitDialogHeight(style, termHeight), s))
 }
 
 // dialogWrapWidth is the width lipgloss wraps a style's content at: its

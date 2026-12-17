@@ -7,8 +7,10 @@
  * existing @theme block in styles.src.css for token-name parity.
  *
  * Dark mode (Tokyo Night) is the default. Light mode activates under
- * :root[data-theme="light"] or :root.light. Per-accent and per-density
- * overrides mirror the bundle's `[data-accent]` / `[data-density]` hooks. */
+ * :root[data-theme="light"] or :root.light; Tokyo Mono Night and Day under
+ * :root[data-theme="tokyo-mono"] and [data-theme="tokyo-mono-day"].
+ * Per-accent and per-density overrides mirror the bundle's `[data-accent]`
+ * / `[data-density]` hooks. */
 
 :root {
   /* === Color palette: Tokyo Night (verbatim from bundle) === */
@@ -57,6 +59,11 @@
   /* === Colors: accent (default blue; swap via [data-accent]) === */
   --accent:      var(--tn-blue);
   --accent-soft: rgba(122, 162, 247, 0.14);
+  /* Text and marks drawn on an accent fill (primary button, checked box). */
+  --on-accent:   #0b0f1a;
+
+  /* === Colors: terminal frame (matches the xterm theme in TerminalPanel.js) === */
+  --term-bg: #0b0f1a;
 
   /* === Colors: status + role aliases === */
   --status-running: var(--tn-green);
@@ -203,4 +210,62 @@
 
   --accent:      var(--tn-light-blue);
   --accent-soft: rgba(41, 89, 170, 0.12);
+}
+
+/* Tokyo Mono (kickinrad/tokyo-mono, palette 0.8.0): Tokyo Night's accents on
+ * neutral greys. Each value is a palette name: crust/mantle/base surfaces,
+ * surface0 raised, surface1 borders, text/subtext1/subtext0/overlay text.
+ * The --tn-* palette is rebound, so every role and accent swatch that reads
+ * it follows. Day red is red-ink, the palette's 4.5:1 tone for red text.
+ * The terminal keeps --term-bg: its xterm theme is fixed in TerminalPanel.js. */
+:root[data-theme="tokyo-mono"] {
+  --tn-bg:        #141414;
+  --tn-panel:     #1f1f1f;
+  --tn-card:      #292929;
+  --tn-card-hi:   #333333;
+  --tn-fg:        #d6d6d6;
+  --tn-fg-hi:     #ffffff;
+  --tn-muted:     #adadad;
+  --tn-muted-2:   #666666;
+  --tn-border:    #3d3d3d;
+  --tn-border-hi: #666666;
+
+  --tn-blue:   #7aa2f7;
+  --tn-cyan:   #7dcfff;
+  --tn-green:  #9ece6a;
+  --tn-lime:   #9ece6a;
+  --tn-yellow: #e0af68;
+  --tn-red:    #f79178;
+  --tn-purple: #bb9af7;
+  --tn-orange: #ff9e64;
+
+  --panel-2:     #1f1f1f;
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --on-accent:   #141414;
+}
+
+:root[data-theme="tokyo-mono-day"] {
+  --tn-bg:        #ebebeb;
+  --tn-panel:     #f5f5f5;
+  --tn-card:      #ffffff;
+  --tn-card-hi:   #fafafa;
+  --tn-fg:        #424242;
+  --tn-fg-hi:     #242424;
+  --tn-muted:     #616161;
+  --tn-muted-2:   #616161;
+  --tn-border:    #d1d1d1;
+  --tn-border-hi: color-mix(in srgb, #616161 50%, transparent);
+
+  --tn-blue:   #2e7de9;
+  --tn-cyan:   #007197;
+  --tn-green:  #587539;
+  --tn-lime:   #587539;
+  --tn-yellow: #8c6c3e;
+  --tn-red:    #cb290d;
+  --tn-purple: #9854f1;
+  --tn-orange: #cf7b20;
+
+  --panel-2:     #f5f5f5;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --on-accent:   #ffffff;
 }

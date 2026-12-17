@@ -199,3 +199,30 @@ func TestIssue3165_CustomCodexCompatibleToolIsNotWoken(t *testing.T) {
 		t.Fatalf("no drain line for a tool this path does not wake: %q", got)
 	}
 }
+
+// An Antigravity (agy) conductor is woken like a Codex one: agy has no
+// prompt-time drain, so its wake line names the drain and runs the
+// input-prompt guard, and it may be recorded as a report target. A plain agy
+// launcher keeps the old routing: wake_parents needs a composer-draft guard.
+func TestAntigravityConductorIsAWakeableReportTarget(t *testing.T) {
+	t.Cleanup(func() { inboxConfigOverride = nil })
+	inboxConfigOverride = &InboxConfig{WakeParents: boolPtr(true)}
+	conductor := &Instance{ID: "ac", Title: "conductor-ops", Tool: "antigravity"}
+	plain := &Instance{ID: "ap", Title: "coordinator", Tool: "antigravity"}
+
+	if !IsReportTargetCapable(conductor) {
+		t.Fatal("an Antigravity conductor is woken, so it is a report target")
+	}
+	if IsReportTargetCapable(plain) {
+		t.Fatal("a plain Antigravity launcher has no draft guard, so it keeps the old routing")
+	}
+	if got := wakeLineFor(conductor, "[INBOX] x"); !strings.Contains(got, "agent-deck inbox drain --json ac") {
+		t.Fatalf("wake line does not name the drain: %q", got)
+	}
+	if !wakeNeedsInputPrompt(conductor) {
+		t.Fatal("a wake into agy must run the input-prompt guard")
+	}
+	if _, err := GetConductorAgentSpec(ConductorAgentAntigravity); err != nil {
+		t.Fatalf("conductor setup --agent antigravity: %v", err)
+	}
+}

@@ -92,7 +92,7 @@ func TestAntigravityLaunchAndRestartEnvironment(t *testing.T) {
 	}})
 	defer restore()
 	stub := `#!/bin/sh
-printf 'agy env: %s/%s/%s argv: %s\n' "$AGY_TEST_FILE" "$AGY_TEST_INIT" "$AGY_TEST_RESTART" "$*"
+printf 'agy env: %s/%s/%s deck: %s/%s argv: %s\n' "$AGY_TEST_FILE" "$AGY_TEST_INIT" "$AGY_TEST_RESTART" "$AGENTDECK_INSTANCE_ID" "$AGENTDECK_PROFILE" "$*"
 exec sleep 30
 `
 	if err := os.WriteFile(filepath.Join(home, "agy"), []byte(stub), 0o700); err != nil {
@@ -104,7 +104,10 @@ exec sleep 30
 	if err := inst.StartWithMessage("hello"); err != nil {
 		t.Fatal(err)
 	}
-	waitForPaneFull(t, inst, "agy env: sourced/initialized/ argv: --prompt-interactive hello", 5*time.Second)
+	// agy inherits the session's AGENTDECK identity, so hooks and a nested
+	// agent-deck resolve this session and profile.
+	deck := func(i *Instance) string { return " deck: " + i.ID + "/" + sessionProfileEnvValue() + " " }
+	waitForPaneFull(t, inst, "agy env: sourced/initialized/"+deck(inst)+"argv: --prompt-interactive hello", 5*time.Second)
 	if !inst.CanRestart() {
 		t.Error("live Antigravity session should be restartable")
 	}
@@ -112,7 +115,7 @@ exec sleep 30
 	if err := inst.RestartWithEnv(map[string]string{"AGY_TEST_RESTART": "overridden"}); err != nil {
 		t.Fatal(err)
 	}
-	waitForPaneFull(t, inst, "agy env: sourced/initialized/overridden argv: --conversation test-conversation", 5*time.Second)
+	waitForPaneFull(t, inst, "agy env: sourced/initialized/overridden"+deck(inst)+"argv: --conversation test-conversation", 5*time.Second)
 
 	fresh := NewInstanceWithGroupAndTool("agy-env-fresh", home, "", "antigravity")
 	fresh.Command = "agy"
@@ -120,7 +123,7 @@ exec sleep 30
 	if err := fresh.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitForPaneFull(t, fresh, "agy env: sourced/initialized/ argv:", 5*time.Second)
+	waitForPaneFull(t, fresh, "agy env: sourced/initialized/"+deck(fresh)+"argv:", 5*time.Second)
 }
 
 func TestAntigravityCommand(t *testing.T) {

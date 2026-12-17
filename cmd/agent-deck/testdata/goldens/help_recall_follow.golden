@@ -3,7 +3,7 @@ Frames: row, update, remove, status, delivery, resync_required (docs/recall-time
   -after string
     	Resume cursor from timeline or a prior follow frame; 'end' starts at the current end
   -harness string
-    	With --transcript: claude, codex or pi
+    	With --transcript: claude, codex, pi or antigravity
   -jsonl
     	Stream newline-delimited JSON frames
   -status

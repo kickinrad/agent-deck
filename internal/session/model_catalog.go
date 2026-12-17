@@ -88,6 +88,12 @@ func staticModelIDsForTool(tool string) []string {
 			"gemini-2.5-flash",
 			"gemini-2.5-flash-lite",
 		}
+	case tool == "antigravity":
+		return []string{
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-4-hydrogen",
+		}
 	case tool == "opencode":
 		return []string{
 			"openai/gpt-5.5",

@@ -110,8 +110,9 @@ func TestWorktreeFinish_RefusesSharedWorktree(t *testing.T) {
 	}
 }
 
-// remove and session remove --prune-worktree drop the session but keep a
-// worktree another session still uses, as the TUI delete does.
+// remove --prune-worktree and session remove --prune-worktree drop the
+// session but keep a worktree another session still uses, as the TUI delete
+// does.
 func TestRemove_KeepsSharedWorktree(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess CLI test skipped in short mode")
@@ -123,7 +124,7 @@ func TestRemove_KeepsSharedWorktree(t *testing.T) {
 		name string
 		args func(id string) []string
 	}{
-		{"remove", func(id string) []string { return []string{"remove", id, "--json"} }},
+		{"remove --prune-worktree", func(id string) []string { return []string{"remove", id, "--prune-worktree", "--json"} }},
 		{"session remove --prune-worktree", func(id string) []string {
 			return []string{"session", "remove", id, "--prune-worktree", "--json"}
 		}},
@@ -154,6 +155,33 @@ func TestRemove_KeepsSharedWorktree(t *testing.T) {
 				t.Errorf("%s of the last user kept the worktree (stat err %v)", tc.name, err)
 			}
 		})
+	}
+}
+
+// remove without --prune-worktree keeps the worktree on disk, even for its
+// last user: it may hold uncommitted work.
+func TestRemove_KeepsWorktreeByDefault(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess CLI test skipped in short mode")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	home := t.TempDir()
+	first, second, wt, repo := sharedWorktreeSessions(t, home)
+	for _, id := range []string{first, second} {
+		if stdout, stderr, code := runAgentDeck(t, home, "remove", id, "--json"); code != 0 {
+			t.Fatalf("remove %s: exit %d\n%s\n%s", id, code, stdout, stderr)
+		}
+	}
+	if list := readSessionsJSON(t, home); strings.Contains(list, first) || strings.Contains(list, second) {
+		t.Fatalf("remove left a session listed:\n%s", list)
+	}
+	if _, err := os.Stat(wt); err != nil {
+		t.Errorf("remove without --prune-worktree deleted the worktree: %v", err)
+	}
+	if !branchExists(t, repo, "feat-shared") {
+		t.Error("remove without --prune-worktree deleted the branch")
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/events"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
@@ -135,8 +136,30 @@ func LiveTranscriptPath(inst *Instance, peers []*Instance) string {
 			return ""
 		}
 		return artifact.Path
+	case inst.Tool == "antigravity":
+		return antigravityTranscriptPath(inst)
 	}
 	return ""
+}
+
+// HooklessUsageTranscript is the transcript inst's token usage is read from
+// when its tool has no cost hook: the Codex rollout under CODEX_HOME/sessions
+// bound by CodexSessionID, or the agy step log of AntigravitySessionID.
+// tool is the costs scanner that reads it. Both are "" for other tools
+// (Claude reports usage through its Stop hook) or when no transcript exists.
+func HooklessUsageTranscript(inst *Instance) (tool, path string) {
+	switch {
+	case inst == nil:
+	case IsCodexCompatible(inst.Tool):
+		if p := CodexRolloutPathForInstance(inst); p != "" {
+			return costs.ToolCodex, p
+		}
+	case inst.Tool == "antigravity":
+		if p := antigravityTranscriptPath(inst); p != "" {
+			return costs.ToolAntigravity, p
+		}
+	}
+	return "", ""
 }
 
 // publish publishes one session.transcript frame for every

@@ -3968,6 +3968,10 @@ func fillSurfaceAfterResets(s, surface string) string {
 // reset, so names, details and footers sit on the box colour instead of
 // punching through to the terminal background (ASK-211 review).
 func renderSurfaceBox(style lipgloss.Style, content string) string {
+	// Wrap first: the fill's SGR codes would move lipgloss's line breaks.
+	if width := dialogWrapWidth(style); width > 0 {
+		content = lipgloss.NewStyle().Width(width).Render(content)
+	}
 	return style.Render(fillSurfaceAfterResets(content, surfaceBackgroundSGR()))
 }
 

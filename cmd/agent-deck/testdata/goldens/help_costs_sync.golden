@@ -1,1 +1,1 @@
-Usage: agent-deck costs sync
+Usage: agent-deck costs sync [--reprice]

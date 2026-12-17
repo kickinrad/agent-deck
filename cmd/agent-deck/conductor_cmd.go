@@ -210,7 +210,7 @@ func resolveConductorSetupAgent(fs *flag.FlagSet, name string) (string, error) {
 // handleConductorSetup sets up a named conductor with directories, sessions, and optionally the Telegram bridge
 func handleConductorSetup(profile string, args []string) {
 	fs := flag.NewFlagSet("conductor setup", flag.ContinueOnError)
-	fs.String("agent", session.ConductorAgentClaude, "Conductor agent runtime (claude, codex, hermes, or pi); a re-run without it keeps the conductor's current agent")
+	fs.String("agent", session.ConductorAgentClaude, "Conductor agent runtime (claude, codex, hermes, pi, or antigravity); a re-run without it keeps the conductor's current agent")
 	noClearOnCompact := fs.Bool("no-clear-on-compact", false, "Claude-only: allow normal compaction instead of /clear when context fills up (the /clear only arms on an established context window: AGENTDECK_CONTEXT_WINDOW or a harness-reported size)")
 	description := fs.String("description", "", "Description for this conductor")
 	heartbeat := fs.Bool("heartbeat", false, "Enable heartbeat for this conductor (default)")
@@ -240,7 +240,7 @@ func handleConductorSetup(profile string, args []string) {
 		fmt.Println()
 		fmt.Println("Options:")
 		fmt.Println("  -agent string")
-		fmt.Println("        Conductor agent runtime: claude, codex, hermes, or pi (default \"claude\")")
+		fmt.Println("        Conductor agent runtime: claude, codex, hermes, pi, or antigravity (default \"claude\")")
 		fmt.Println("        A re-run without -agent keeps the conductor's current agent")
 		fmt.Println("  -description string")
 		fmt.Println("        Description for this conductor")

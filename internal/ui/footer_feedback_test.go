@@ -40,6 +40,8 @@ func footerKey(s string) tea.KeyMsg {
 	switch s {
 	case "ctrl+g":
 		return tea.KeyMsg{Type: tea.KeyCtrlG}
+	case "alt+y":
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y"), Alt: true}
 	case "shift+u":
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("U")}
 	}
@@ -63,7 +65,7 @@ func TestKeyThatDoesNotApplySaysWhy(t *testing.T) {
 		{"a1", "y", "YOLO"},
 		{"a1", "T", "restart fresh"},
 		{"a1", "E", "not sandboxed"},
-		{"a3", "a", "quick approve"},
+		{"a3", "alt+y", "quick approve"},
 		{"a3", "L", "plugin manager"},
 		{"a3", "s", "skills manager"},
 		{"a1", "ctrl+g", "Gemini"},
@@ -92,7 +94,7 @@ func TestKeyThatDoesNotApplySaysWhy(t *testing.T) {
 		{"group", "T", "select a session"},
 		{"group", "R", "select a session"},
 		{"group", "E", "select a session"},
-		{"group", "a", "select a session"},
+		{"group", "alt+y", "select a session"},
 		{"group", "u", "select a session"},
 		{"group", "b", "select a session"},
 		{"group", "W", "select a session"},

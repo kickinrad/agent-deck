@@ -18,7 +18,6 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
-	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
 // The Command Center is the embedded, live, two-way fleet god-view (see
@@ -316,10 +315,7 @@ func buildCommandCenterSnapshot(menu *MenuSnapshot, profile, artifactDir string,
 		ms := item.Session
 		// The resolved conductor name (stored, else a possibly decorated
 		// conductor-<name> title) is the conductor identity, not the title.
-		conductorName := ms.ConductorName
-		if conductorName == "" {
-			conductorName = session.ConductorNameFromTitle(ms.Title)
-		}
+		conductorName := menuConductorName(ms)
 		isConductor := ms.IsConductor || conductorName != ""
 		if isConductor && conductorName == "" {
 			conductorName = ms.Title

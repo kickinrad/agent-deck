@@ -9,13 +9,17 @@
 // The Go endpoint at GET /api/sessions/{id}/children exposes the same
 // shape for direct API consumers and lives in handlers_children.go.
 //
-// MCPs / Skills / Events still render an informative "TUI-only" hint
-// because their underlying APIs are not yet wired through the right rail.
+// The Usage card reads session.cost, which sessionCosts.js hydrates from
+// /api/costs/batch. The Events card lists the watcher events routed to the
+// session, from /api/watchers/status. MCPs / Skills still render a
+// "TUI-only" hint because their APIs are not wired through the rail.
 import { html } from 'htm/preact'
 import { signal } from '@preact/signals'
 import { menuModelSignal } from './dataModel.js'
 import { selectedIdSignal, selectedGroupSignal } from './state.js'
 import { rightRailPanelsSignal } from './uiState.js'
+import { usePolledJSON } from './panes/usePolledJSON.js'
+import { formatRelativeTime } from './timeFmt.js'
 
 // Module-scope signal so collapsed state survives RightRail re-mounts
 // (e.g. when the user switches between sessions and back). Keyed by
@@ -101,6 +105,30 @@ function ChildNode({ node, depth, rootId }) {
       `)}
     </div>
   `
+}
+
+const EVENTS_POLL_MS = 30000
+
+// sessionEvents picks the watcher events routed to one session, newest first.
+export function sessionEvents(watchers, sessionId) {
+  const out = []
+  for (const w of watchers || []) {
+    for (const e of w.events || []) {
+      if (e.sessionId === sessionId) out.push({ ...e, watcher: w.name })
+    }
+  }
+  return out.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+}
+
+function SessionEvents({ sessionId }) {
+  const { data, error } = usePolledJSON('/api/watchers/status', EVENTS_POLL_MS)
+  if (!data) return html`<${NoData} msg=${error ? `watcher events unavailable: ${error}` : 'loading watcher events…'}/>`
+  const events = sessionEvents(data.watchers, sessionId)
+  if (events.length === 0) return html`<${NoData} msg="No watcher events routed to this session."/>`
+  return events.map((e, i) => html`
+    <div class="kv" key=${i} title=${`${e.watcher}: ${e.sender}`}>
+      <span class="k">${formatRelativeTime(e.at)}</span><span class="v">${e.subject || e.sender}</span>
+    </div>`)
 }
 
 function ChildrenTree({ rootId, sessions }) {
@@ -215,9 +243,9 @@ export function RightRail() {
             <${ChildrenTree} rootId=${session.id} sessions=${sessions}/>
           </${Card}>
         `}
-        ${panels.events && session.kind === 'watcher' && html`
+        ${panels.events && html`
           <${Card} title="EVENTS" testid="rail-card-events">
-            <${NoData} msg="Watcher event stream not exposed via web API."/>
+            <${SessionEvents} sessionId=${session.id}/>
           </${Card}>
         `}
         <div class="rail-add">

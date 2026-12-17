@@ -298,6 +298,7 @@ type Home struct {
 	telemetryDialog      *TelemetryDialog      // One-time opt-in telemetry consent prompt (TELEMETRY.md)
 	tel                  homeTelemetry         // Opt-in telemetry sampler and TUI lifetime (home_telemetry.go)
 	zoxidePicker         *ZoxidePicker         // Quick-open picker backed by the zoxide DB
+	personaPicker        *PersonaPicker        // ~/.personas picker that feeds newDialog
 	feedbackState        *feedback.State       // Loaded at first show, avoids repeated disk I/O
 	feedbackSender       *feedback.Sender      // Sender constructed once in NewHome (Phase 3, per D-05)
 	watcherPanel         *WatcherPanel         // For showing watcher status and events
@@ -1035,7 +1036,7 @@ type Home struct {
 	lastOrphanSweep time.Time    // last time the primary polled for orphaned sessions
 	// Cost tracking
 	costStore            *costs.Store
-	costPricer           *costs.Pricer
+	costUsageSync        *costs.LiveUsageSync // nil when cost tracking is off
 	costBudget           *costs.BudgetChecker
 	costToday            atomic.Int64 // microdollars
 	costYesterday        atomic.Int64 // microdollars
@@ -1978,6 +1979,7 @@ func (h *Home) backgroundStatusUpdate() {
 				// has oscillated >3 times within 60s. One alert per burst.
 				session.GlobalFlickerDetector().Observe(inst.ID, string(newStatus))
 				tracker.record(inst.ID, inst.Title, inst.Tool, string(oldStatus), string(newStatus))
+				h.syncEndedTurnUsage(inst, oldStatus)
 			}
 			return nil
 		})
@@ -5397,6 +5399,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.zoxidePicker.IsVisible() {
 			return h.handleZoxidePickerKey(msg)
 		}
+		if h.personaPicker.IsVisible() {
+			return h.handlePersonaPickerKey(msg)
+		}
 
 		if h.showCostDashboard {
 			keyStr := msg.String()
@@ -6604,6 +6609,11 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		// Quick create: auto-generated name, smart defaults from group context
 		return h, h.quickCreateSession()
+
+	case defaultHotkeyBindings[hotkeyPersonaPicker]:
+		h.personaPicker.SetSize(h.width, h.height)
+		h.personaPicker.Show()
+		return h, nil
 
 	case "z":
 		h.zoxidePicker.SetSize(h.width, h.height)

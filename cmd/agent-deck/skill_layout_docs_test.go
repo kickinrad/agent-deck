@@ -52,6 +52,7 @@ func TestRepoShipsOneAgentDeckSkill(t *testing.T) {
 	var manifest struct {
 		Plugins []struct {
 			Name   string   `json:"name"`
+			Source string   `json:"source"`
 			Skills []string `json:"skills"`
 		} `json:"plugins"`
 	}
@@ -62,8 +63,13 @@ func TestRepoShipsOneAgentDeckSkill(t *testing.T) {
 		if p.Name == "deck" {
 			continue // the fork's Claude Code mod ships agents, not skills
 		}
-		if len(p.Skills) != 1 || p.Skills[0] != "./skills/agent-deck" {
-			t.Errorf("marketplace.json plugin skills = %v, want [./skills/agent-deck]", p.Skills)
+		// The source is what an install copies into the plugin cache, so it
+		// names the skills folder, never the repo root.
+		if p.Source != "./skills" {
+			t.Errorf("marketplace.json plugin source = %q, want ./skills", p.Source)
+		}
+		if len(p.Skills) != 1 || p.Skills[0] != "./agent-deck" {
+			t.Errorf("marketplace.json plugin skills = %v, want [./agent-deck]", p.Skills)
 		}
 	}
 }

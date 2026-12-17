@@ -1296,6 +1296,7 @@ func (h *Home) processStatusUpdate(req statusUpdateRequest) {
 		_ = inst.UpdateStatus() // Ignore errors in background worker
 		if inst.GetStatusThreadSafe() != oldStatus {
 			statusChanged = true
+			h.syncEndedTurnUsage(inst, oldStatus)
 		}
 		if ts := inst.GetTmuxSession(); ts != nil {
 			h.visibleRefreshFingerprint[inst.ID] = ts.GetCachedWindowActivity()
@@ -1342,6 +1343,7 @@ func (h *Home) processStatusUpdate(req statusUpdateRequest) {
 		_ = inst.UpdateStatus() // Ignore errors in background worker
 		if inst.GetStatusThreadSafe() != oldStatus {
 			statusChanged = true
+			h.syncEndedTurnUsage(inst, oldStatus)
 		}
 		remaining--
 		h.statusUpdateIndex.Store(int32((idx + 1) % instanceCount)) // #nosec G115 -- idx is bounded by instanceCount (slice length), fits in int32

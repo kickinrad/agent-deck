@@ -104,8 +104,9 @@ func ReadReportsToFromToolData(td json.RawMessage) string {
 // Claude-compatible launcher drains at prompt time and can be woken. The
 // codex tool qualifies when it is a wake target for an urgent record (a
 // conductor, or [inbox] wake_parents on; issue #3165 second ask): its wake
-// line tells it to drain. A shell, another harness, a custom
-// compatible_with = "codex" tool (isWakeableCodexTool), or a Codex launcher
+// line tells it to drain. An Antigravity (agy) conductor qualifies the same
+// way (wakeDrainHarness). A shell, another harness, a custom
+// compatible_with = "codex" tool (isWakeableCodexTool), or a launcher
 // nothing wakes keeps the old routing.
 func IsReportTargetCapable(inst *Instance) bool {
 	if inst == nil {
@@ -114,5 +115,5 @@ func IsReportTargetCapable(inst *Instance) bool {
 	if IsClaudeCompatible(inst.Tool) {
 		return true
 	}
-	return isWakeableCodexTool(inst.Tool) && isWakeTarget(inst, "parent")
+	return wakeDrainHarness(inst.Tool) && isWakeTarget(inst, "parent")
 }

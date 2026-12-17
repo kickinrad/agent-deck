@@ -135,6 +135,8 @@ func (p *rowParser) line(raw []byte) []RowFrame {
 		return p.codex(rec, raw)
 	case "pi":
 		return piRecord(rec, raw)
+	case "antigravity":
+		return antigravityStep(rec, raw)
 	}
 	return nil
 }

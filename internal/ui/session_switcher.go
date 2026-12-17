@@ -315,9 +315,7 @@ func (s *SessionSwitcher) dialogView(availableWidth int) string {
 
 	content := strings.Join(lines, "\n")
 
-	box := DialogBoxStyle.
-		Width(dialogWidth).
-		Render(content)
+	box := renderSurfaceBox(DialogBoxStyle.Width(dialogWidth), content)
 
 	return box
 }

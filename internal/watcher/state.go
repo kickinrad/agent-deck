@@ -36,6 +36,19 @@ type WatcherState struct {
 	ReplayFrom time.Time `json:"replay_from,omitzero"`
 }
 
+// Health classifies the persisted state with the thresholds
+// HealthTracker.Check uses: an unhealthy adapter or 10+ errors is an error,
+// 3+ errors a warning. Keep the two in lockstep.
+func (s *WatcherState) Health() HealthStatus {
+	if !s.AdapterHealthy || s.ErrorCount >= 10 {
+		return HealthStatusError
+	}
+	if s.ErrorCount >= 3 {
+		return HealthStatusWarning
+	}
+	return HealthStatusHealthy
+}
+
 // SaveState writes <name>/state.json atomically (write-temp-rename).
 // Pattern copied from internal/session SaveWatcherMeta (atomic write-temp-rename).
 func SaveState(name string, s *WatcherState) error {

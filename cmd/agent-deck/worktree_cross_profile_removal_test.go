@@ -65,8 +65,8 @@ var worktreeRemovalCLIPaths = []struct {
 		args: func(id string) []string { return []string{"session", "remove", id, "--prune-worktree", "--json"} },
 	},
 	{
-		name: "remove",
-		args: func(id string) []string { return []string{"remove", id, "--json"} },
+		name: "remove --prune-worktree",
+		args: func(id string) []string { return []string{"remove", id, "--prune-worktree", "--json"} },
 	},
 	{
 		name:    "session remove --all-errored --prune-worktree",
@@ -143,7 +143,7 @@ func TestWorktreeRemovalPaths_UnreadableOtherProfileKeepsWorktree(t *testing.T) 
 		{"session remove --prune-worktree --force", func(id string) []string {
 			return []string{"session", "remove", id, "--prune-worktree", "--force", "--json"}
 		}, false},
-		{"remove", func(id string) []string { return []string{"remove", id, "--json"} }, true},
+		{"remove --prune-worktree", func(id string) []string { return []string{"remove", id, "--prune-worktree", "--json"} }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()

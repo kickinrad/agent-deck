@@ -97,7 +97,8 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `O` | Toggle preview orientation (right / below — portrait monitors) |
 | `<` / `>` | Shrink / grow preview pane by 5% (or drag the divider with the mouse) |
 | `u` | Mark unread, idle -> waiting (**rebindable**) |
-| `a` | Quick approve — sends `1` to Claude (**rebindable**) |
+| `Alt+y` | Quick approve — sends `1` to Claude (**rebindable**) |
+| `a` | New session for a persona in `~/.personas` (**rebindable**) |
 | `o` | Prompt session — send a one-line prompt without attaching (**rebindable**) |
 | `Q` | Queue a message for after the current turn (`queue_message`, **rebindable**) |
 | `C` | Inspect full context — everything the agent is being sent, ranked by cost (`context_inspector`, **rebindable**) |
@@ -255,7 +256,7 @@ completion content are never rendered.
 - Session name (optional: left empty, it is the folder name, made unique and cut to 50 characters; the empty field previews that exact name). With a worktree on, an empty name's branch is taken from that name
 - Command (claude/gemini/opencode/codex/kimi/custom) — the dialog remembers the last-used tool (persisted per profile, never written to config.toml; an explicit `default_tool` in config wins)
 - Model ID (claude/codex/gemini/opencode/kimi): empty means the tool default; `↓` or `Space` opens the list of known IDs, or type any ID (CLI: `--model`)
-- Reasoning effort (claude/codex): `←`/`→` or `Space` cycles the levels (CLI: `--effort`)
+- Reasoning effort (claude/codex/antigravity): `←`/`→` or `Space` cycles the levels (CLI: `--effort`)
 - Project path (required, supports `~/`)
 - Parent group (auto-selected)
 - Claude options (when Claude is selected): permission mode, Chrome, teammate mode, extra args, start query, and the account row (CLI: `--account`; hidden when no named accounts are configured; starts on `[claude].default_account`, labelled `(default)`, when one is set)
