@@ -1350,8 +1350,10 @@ func (i *Instance) buildAntigravityCommandWithPrompt(prompt string) (string, boo
 }
 
 // antigravityBareLauncher reports whether command is exactly one simple
-// command whose executable is agy, so appending an argument reaches agy
-// itself rather than a comment, a pipe, or another program.
+// command whose executable is agy or the program of the configured Antigravity
+// command (a wrapper that passes its arguments through, matched by file name),
+// so appending an argument reaches agy itself rather than a comment, a pipe,
+// or another program.
 func antigravityBareLauncher(command string) bool {
 	trimmed := strings.TrimSpace(command)
 	commands, ok := shellwords.Commands(trimmed)
@@ -1371,7 +1373,19 @@ func antigravityBareLauncher(command string) bool {
 		}
 	}
 	words = shellwords.CommandWords(words)
-	return len(words) > 0 && path.Base(words[0]) == "agy"
+	if len(words) == 0 {
+		return false
+	}
+	program := path.Base(words[0])
+	if program == "agy" {
+		return true
+	}
+	configured, ok := shellwords.Split(GetToolCommand("antigravity"))
+	if !ok {
+		return false
+	}
+	configured = shellwords.CommandWords(configured)
+	return len(configured) > 0 && program == path.Base(configured[0])
 }
 
 func (i *Instance) buildCodexCommandWithPrompt(baseCommand, prompt string) (string, bool) {

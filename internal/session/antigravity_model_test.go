@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -205,5 +206,59 @@ func TestAntigravityModelCatalogListsGemini4(t *testing.T) {
 		if !slices.Contains(models, want) {
 			t.Errorf("KnownModelIDsForTool(antigravity) = %v, missing %s", models, want)
 		}
+	}
+}
+
+// A wrapper set as [antigravity].command passes its arguments through to agy,
+// so it takes --model, --effort, --prompt-interactive and --conversation too.
+func TestAntigravityBareLauncherAcceptsConfiguredWrapper(t *testing.T) {
+	const wrapper = "/opt/wrappers/agent-deck-agy"
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	config := filepath.Join(home, ".agent-deck", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("[antigravity]\ncommand = \""+wrapper+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ClearUserConfigCache()
+	t.Cleanup(ClearUserConfigCache)
+	if got := GetToolCommand("antigravity"); got != wrapper {
+		t.Fatalf("configured command = %q, want %q", got, wrapper)
+	}
+
+	for command, want := range map[string]bool{
+		wrapper:                true,
+		"agent-deck-agy":       true,
+		"agy":                  true,
+		"my-launcher":          false,
+		wrapper + " | tee log": false,
+	} {
+		if got := antigravityBareLauncher(command); got != want {
+			t.Errorf("antigravityBareLauncher(%q) = %v, want %v", command, got, want)
+		}
+	}
+
+	inst := NewInstanceWithGroupAndTool("agy-wrapper", filepath.Join(home, "repo"), "projects/agy", "antigravity")
+	inst.Command = wrapper
+	if err := inst.ApplyLaunchModel("gemini-4-hydrogen"); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.ApplyLaunchReasoningEffort("high"); err != nil {
+		t.Fatal(err)
+	}
+	flags := wrapper + " --model gemini-4-hydrogen --effort high"
+	if inst.Command != flags {
+		t.Fatalf("Command = %q, want %q", inst.Command, flags)
+	}
+	command, embedded := inst.buildAntigravityCommandWithPrompt("do the work")
+	if !embedded || !strings.HasSuffix(command, flags+" --prompt-interactive 'do the work'") {
+		t.Fatalf("command = %q, embedded = %v", command, embedded)
+	}
+	inst.AntigravitySessionID = "conv-a"
+	inst.AntigravityDetectedAt = time.Now()
+	if got := inst.buildAntigravityResumeCommand(); !strings.HasSuffix(got, flags+" --conversation conv-a") {
+		t.Fatalf("resume command = %q", got)
 	}
 }
