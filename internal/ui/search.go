@@ -239,7 +239,7 @@ func (s *Search) View() string {
 
 	// Show count
 	countStr := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("241")).
+		Foreground(ColorTextDim).
 		Render("  " + formatCount(len(s.results)))
 
 	// Show filter hint when search is empty

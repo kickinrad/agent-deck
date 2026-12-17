@@ -927,6 +927,8 @@ func (h *Home) renderFrame() string {
 			Foreground(ColorBg).
 			Background(ColorYellow).
 			Bold(true).
+			Inline(true). // one row: clip, never wrap
+			Width(h.width).
 			MaxWidth(h.width).
 			Align(lipgloss.Center)
 		b.WriteString(updateStyle.Render(h.renderUpdateBannerText()))
@@ -943,6 +945,8 @@ func (h *Home) renderFrame() string {
 			Foreground(ColorBg).
 			Background(ColorCyan).
 			Bold(true).
+			Inline(true). // one row: clip, never wrap
+			Width(h.width).
 			MaxWidth(h.width).
 			Align(lipgloss.Center)
 		b.WriteString(maintStyle.Render(" " + h.maintenanceMsg + " "))
@@ -2757,7 +2761,7 @@ func (h *Home) renderDebugBar() string {
 
 	debugStyle := lipgloss.NewStyle().
 		Foreground(ColorBg).
-		Background(lipgloss.Color("#FF6600")).
+		Background(ColorOrange).
 		Bold(true).
 		MaxWidth(h.width)
 

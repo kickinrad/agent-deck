@@ -216,9 +216,7 @@ func (z *ZoxidePicker) View() string {
 		hint,
 	)
 
-	dialog := DialogBoxStyle.
-		Width(z.dialogWidth()).
-		Render(content)
+	dialog := renderSurfaceBox(DialogBoxStyle.Width(z.dialogWidth()), content)
 
 	return lipgloss.Place(
 		z.width,
