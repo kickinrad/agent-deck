@@ -80,11 +80,13 @@ func TestAnalyticsPanel_CodexAndAntigravityCostMetrics(t *testing.T) {
 
 		view := ansi.Strip(panel.View())
 		for _, want := range []string{
-			"Usage",
-			"Cost: $3.75",
-			"Children (2): +$1.25",
-			"Tokens: 105,000",
-			"Cache Hit: 80.0%",
+			"Spend",
+			"$3.75",
+			"+$1.25 · 2 children",
+			"cache 80%",
+			"Pace",
+			"4 turns",
+			"avg 2m",
 		} {
 			if !strings.Contains(view, want) {
 				t.Errorf("default cost-only summary missing %q; got:\n%s", want, view)

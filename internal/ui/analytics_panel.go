@@ -22,6 +22,7 @@ type AnalyticsPanel struct {
 	width             int
 	height            int
 	displaySettings   session.AnalyticsDisplaySettings
+	now               func() time.Time
 }
 
 // NewAnalyticsPanel creates a new analytics panel
@@ -72,8 +73,8 @@ func (p *AnalyticsPanel) View() string {
 	var b strings.Builder
 	sectionsRendered := 0
 
-	// Header
-	b.WriteString(p.renderHeader())
+	// Header with model (and effort when recorded by the CLI)
+	b.WriteString(p.renderHeaderFor(a))
 	b.WriteString("\n")
 
 	// Parse gaps: some transcript lines could not be read, so every number
@@ -83,57 +84,81 @@ func (p *AnalyticsPanel) View() string {
 		b.WriteString("\n")
 	}
 
-	// Context bar (default: ON; skipped when there is no transcript context reading)
+	// Default three-line summary: Context, Spend, Pace.
+	var summaryLines []string
 	if hasTranscript && p.displaySettings.GetShowContextBar() {
-		b.WriteString(p.renderOccupancyBar(a.ContextUsage()))
-		b.WriteString("\n\n")
-		sectionsRendered++
+		summaryLines = append(summaryLines, p.renderOccupancyBarWithPeak(a.ContextUsage(), a.PeakContextTokens))
+	}
+	if p.showSpendLine() {
+		if line := p.renderSpendLine(a, hasTranscript); line != "" {
+			summaryLines = append(summaryLines, line)
+		}
+	}
+	if p.showPaceLine() {
+		if line := p.renderPaceLine(a); line != "" {
+			summaryLines = append(summaryLines, line)
+		}
+	}
+	if len(summaryLines) > 0 {
+		b.WriteString(strings.Join(summaryLines, "\n"))
+		b.WriteString("\n")
+		sectionsRendered += len(summaryLines)
 	}
 
-	// Token breakdown (default: OFF)
+	// Opt-in detail sections (all default OFF; controlled by show_* settings).
+	var detailSections []string
 	if p.displaySettings.GetShowTokens() {
-		b.WriteString(p.renderTokensFor(a))
-		b.WriteString("\n")
-		sectionsRendered++
+		detailSections = append(detailSections, p.renderTokensFor(a))
 	}
-
-	// Session info (default: OFF)
 	if p.displaySettings.GetShowSessionInfo() {
-		b.WriteString(p.renderSessionInfoFor(a))
-		b.WriteString("\n")
-		sectionsRendered++
+		detailSections = append(detailSections, p.renderSessionInfoFor(a))
 	}
-
-	// Tool calls (default: ON)
 	if p.displaySettings.GetShowTools() && len(a.ToolCalls) > 0 {
-		b.WriteString(p.renderToolCallsFor(a))
-		b.WriteString("\n")
-		sectionsRendered++
+		detailSections = append(detailSections, p.renderToolCallsFor(a))
 	}
-
-	// Cost estimate (default: OFF)
 	hasCost := !hasTranscript || a.EstimatedCost > 0 ||
 		(supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0) ||
 		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
 	if p.displaySettings.GetShowCost() && hasCost {
-		b.WriteString(p.renderCostFor(a, hasTranscript))
-		sectionsRendered++
+		detailSections = append(detailSections, p.renderCostFor(a, hasTranscript))
 	}
-
-	// If no sections were rendered, show a concise cost summary when cost-only
-	// metrics exist under default settings, otherwise a minimal hint.
-	if sectionsRendered == 0 {
-		if !hasTranscript && p.displaySettings.GetShowContextBar() {
-			b.WriteString(p.renderCostMetricsSummary())
-		} else {
-			dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
-			b.WriteString(dimStyle.Render("Analytics available"))
+	if len(detailSections) > 0 {
+		if len(summaryLines) > 0 {
 			b.WriteString("\n")
-			b.WriteString(dimStyle.Render("(enable sections in config.toml)"))
+		}
+		for i, sec := range detailSections {
+			b.WriteString(sec)
+			if i < len(detailSections)-1 && !strings.HasSuffix(sec, "\n\n") {
+				b.WriteString("\n")
+			}
+			sectionsRendered++
 		}
 	}
 
+	// If no sections were rendered, show a minimal hint.
+	if sectionsRendered == 0 {
+		dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim).Italic(true)
+		b.WriteString(dimStyle.Render("Analytics available"))
+		b.WriteString("\n")
+		b.WriteString(dimStyle.Render("(enable sections in config.toml)"))
+	}
+
 	return b.String()
+}
+
+func (p *AnalyticsPanel) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *AnalyticsPanel) showSpendLine() bool {
+	return p.displaySettings.ShowCost == nil || *p.displaySettings.ShowCost
+}
+
+func (p *AnalyticsPanel) showPaceLine() bool {
+	return p.displaySettings.ShowSessionInfo == nil || *p.displaySettings.ShowSessionInfo
 }
 
 func analyticsFromCostMetrics(m *costs.SessionMetrics) *session.SessionAnalytics {
@@ -141,7 +166,14 @@ func analyticsFromCostMetrics(m *costs.SessionMetrics) *session.SessionAnalytics
 	if !m.FirstEventAt.IsZero() && !m.LastEventAt.IsZero() && m.LastEventAt.After(m.FirstEventAt) {
 		span = m.LastEventAt.Sub(m.FirstEventAt)
 	}
+	model := ""
+	if len(m.Models) == 1 {
+		for k := range m.Models {
+			model = k
+		}
+	}
 	return &session.SessionAnalytics{
+		Model:            model,
 		InputTokens:      int(m.InputTokens),
 		OutputTokens:     int(m.OutputTokens),
 		CacheReadTokens:  int(m.CacheReadTokens),
@@ -151,37 +183,6 @@ func analyticsFromCostMetrics(m *costs.SessionMetrics) *session.SessionAnalytics
 		StartTime:        m.FirstEventAt,
 		LastActive:       m.LastEventAt,
 	}
-}
-
-func (p *AnalyticsPanel) renderCostMetricsSummary() string {
-	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
-	valueStyle := lipgloss.NewStyle().Foreground(ColorAccent)
-	costStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
-	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
-
-	m := p.costMetrics
-	var b strings.Builder
-	b.WriteString(labelStyle.Render("Usage"))
-	b.WriteString("\n")
-
-	costLine := fmt.Sprintf("  %s %s", dimStyle.Render("Cost:"), costStyle.Render(costs.FormatUSD(m.CostMicrodollars)))
-	if p.childrenCount > 0 {
-		costLine += fmt.Sprintf("  %s %s",
-			dimStyle.Render(fmt.Sprintf("Children (%d):", p.childrenCount)),
-			costStyle.Render("+"+costs.FormatUSD(p.childrenCostMicro)),
-		)
-	}
-	b.WriteString(costLine + "\n")
-
-	tokenLine := fmt.Sprintf("  %s %s", dimStyle.Render("Tokens:"), valueStyle.Render(formatNumber64(m.TotalTokens())))
-	if hitRate := m.CacheHitRate(); hitRate > 0 {
-		tokenLine += fmt.Sprintf("  %s %s",
-			dimStyle.Render("Cache Hit:"),
-			valueStyle.Render(fmt.Sprintf("%.1f%%", hitRate*100)),
-		)
-	}
-	b.WriteString(tokenLine + "\n")
-	return b.String()
 }
 
 // renderEmpty renders the panel when no analytics are available
@@ -198,20 +199,48 @@ func (p *AnalyticsPanel) renderEmpty() string {
 	return b.String()
 }
 
-// renderHeader renders the panel header
+// renderHeader renders the panel header without session metadata.
 func (p *AnalyticsPanel) renderHeader() string {
+	return p.renderHeaderFor(nil)
+}
+
+// renderHeaderFor renders the panel header with optional model and effort metadata.
+func (p *AnalyticsPanel) renderHeaderFor(a *session.SessionAnalytics) string {
 	headerStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
+	modelStyle := lipgloss.NewStyle().Foreground(ColorAccent)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
 
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("📊 Session Analytics"))
-	b.WriteString("\n")
-	lineLen := min(p.width-4, 40)
-	if lineLen < 10 {
-		lineLen = 40
+	titleLine := headerStyle.Render("📊 Session Analytics")
+	if model, effort := displayModelAndEffort(a); model != "" {
+		meta := modelStyle.Render(model)
+		if effort != "" {
+			meta += dimStyle.Render(" · " + effort)
+		}
+		titleLine += "  " + meta
 	}
-	b.WriteString(strings.Repeat("─", lineLen))
+	if p.width > 0 && lipgloss.Width(titleLine) > p.width {
+		titleLine = truncateDisplay(titleLine, p.width, "…")
+	}
 
-	return b.String()
+	lineLen := 40
+	if p.width > 0 {
+		lineLen = min(p.width, 40)
+	}
+
+	return titleLine + "\n" + strings.Repeat("─", lineLen)
+}
+
+func displayModelAndEffort(a *session.SessionAnalytics) (model, effort string) {
+	if a == nil {
+		return "", ""
+	}
+	rawModel := strings.TrimSpace(a.Model)
+	base, suffixEffort := costs.SplitEffortSuffix(rawModel)
+	effort = strings.TrimSpace(a.Effort)
+	if effort == "" {
+		effort = suffixEffort
+	}
+	return base, effort
 }
 
 // renderParseGapWarningFor reports transcript lines that could not be read.
@@ -246,21 +275,20 @@ func (p *AnalyticsPanel) renderParseGapWarningFor(a *session.SessionAnalytics) s
 //     is wrong. It names the usage and the figure it exceeded; a window that
 //     could not be resolved names the remedy instead.
 func (p *AnalyticsPanel) renderOccupancyBar(u ctxinspect.Occupancy) string {
+	return p.renderOccupancyBarWithPeak(u, 0)
+}
+
+func (p *AnalyticsPanel) renderOccupancyBarWithPeak(u ctxinspect.Occupancy, peakTokens int) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
 	label := labelStyle.Render("Context")
 
-	// Bar width (max 30 chars for the bar itself)
-	maxBarWidth := 30
-	if p.width > 0 && p.width < 50 {
-		maxBarWidth = p.width - 20
-		if maxBarWidth < 10 {
-			maxBarWidth = 10
-		}
-	}
+	const (
+		defaultBarWidth = 20
+		minBarWidth     = 8
+	)
 
 	if !u.Known {
-		bar := dimStyle.Render(strings.Repeat("·", maxBarWidth))
 		var note string
 		if u.OverLimit {
 			note = lipgloss.NewStyle().Foreground(ColorRed).Bold(true).Render(
@@ -269,7 +297,19 @@ func (p *AnalyticsPanel) renderOccupancyBar(u ctxinspect.Occupancy) string {
 		} else {
 			note = dimStyle.Render("window unknown — " + ctxtext.WindowRemedy())
 		}
-		return fmt.Sprintf("%s [%s] %s", label, bar, note)
+		barWidth := defaultBarWidth
+		if p.width > 0 {
+			fixed := lipgloss.Width(label) + 3 + lipgloss.Width(note) // " [" + "] "
+			if avail := p.width - fixed; avail < barWidth {
+				barWidth = max(minBarWidth, avail)
+			}
+		}
+		bar := dimStyle.Render(strings.Repeat("·", barWidth))
+		line := fmt.Sprintf("%s [%s] %s", label, bar, note)
+		if p.width > 0 && lipgloss.Width(line) > p.width {
+			return truncateDisplay(line, p.width, "…")
+		}
+		return line
 	}
 
 	percent := u.Percent
@@ -283,22 +323,258 @@ func (p *AnalyticsPanel) renderOccupancyBar(u ctxinspect.Occupancy) string {
 		barColor = ColorRed
 	}
 	barStyle := lipgloss.NewStyle().Foreground(barColor)
-
-	filledWidth := int(percent / 100 * float64(maxBarWidth))
-	if filledWidth > maxBarWidth {
-		filledWidth = maxBarWidth
-	}
-	bar := barStyle.Render(strings.Repeat("█", filledWidth)) +
-		dimStyle.Render(strings.Repeat("░", maxBarWidth-filledWidth))
+	percentStyle := lipgloss.NewStyle().Foreground(barColor).Bold(true)
 
 	percentStr := fmt.Sprintf("%.1f%%", percent)
-	suffix := ""
 	if u.Inferred {
 		percentStr = "≈" + percentStr
-		suffix = " " + dimStyle.Render("(window inferred from model id)")
 	}
-	percentStyle := lipgloss.NewStyle().Foreground(barColor).Bold(true)
-	return fmt.Sprintf("%s [%s] %s%s", label, bar, percentStyle.Render(percentStr), suffix)
+	renderedPct := percentStyle.Render(percentStr)
+
+	// Build candidate detail suffixes from richest to leanest so narrow
+	// previews shed secondary context cleanly before truncating.
+	var candidates []string
+	tokenPair := ""
+	if u.Used > 0 && u.Window.Tokens > 0 {
+		tokenPair = fmt.Sprintf("%s/%s", formatCompactTokenAmount(u.Used), formatCompactTokenAmount(u.Window.Tokens))
+	}
+	peakPart := ""
+	if peakTokens > u.Used && peakTokens > 0 {
+		peakPart = fmt.Sprintf("peak %s", formatCompactTokenAmount(peakTokens))
+	}
+	addCandidate := func(parts ...string) {
+		var nonEmpty []string
+		for _, s := range parts {
+			if s != "" {
+				nonEmpty = append(nonEmpty, s)
+			}
+		}
+		if len(nonEmpty) == 0 {
+			return
+		}
+		cand := " " + dimStyle.Render("("+strings.Join(nonEmpty, " · ")+")")
+		for _, existing := range candidates {
+			if existing == cand {
+				return
+			}
+		}
+		candidates = append(candidates, cand)
+	}
+	if u.Inferred {
+		addCandidate(tokenPair, peakPart, "inferred")
+	}
+	addCandidate(tokenPair, peakPart)
+	addCandidate(tokenPair)
+	candidates = append(candidates, "")
+
+	fixedPrefix := lipgloss.Width(label) + 3 + lipgloss.Width(renderedPct) // " [" + "] "
+	chosenDetail := candidates[0]
+	barWidth := defaultBarWidth
+	if p.width > 0 {
+		chosenDetail = ""
+		for _, cand := range candidates {
+			if fixedPrefix+minBarWidth+lipgloss.Width(cand) <= p.width {
+				chosenDetail = cand
+				break
+			}
+		}
+		avail := p.width - fixedPrefix - lipgloss.Width(chosenDetail)
+		switch {
+		case avail >= defaultBarWidth:
+			barWidth = defaultBarWidth
+		case avail >= 4:
+			barWidth = avail
+		default:
+			barWidth = max(1, avail)
+		}
+	}
+
+	filledWidth := int(percent / 100 * float64(barWidth))
+	if filledWidth > barWidth {
+		filledWidth = barWidth
+	}
+	bar := barStyle.Render(strings.Repeat("█", filledWidth)) +
+		dimStyle.Render(strings.Repeat("░", barWidth-filledWidth))
+
+	line := fmt.Sprintf("%s [%s] %s%s", label, bar, renderedPct, chosenDetail)
+	if p.width > 0 && lipgloss.Width(line) > p.width {
+		return truncateDisplay(line, p.width, "…")
+	}
+	return line
+}
+
+func (p *AnalyticsPanel) renderSpendLine(a *session.SessionAnalytics, hasTranscript bool) string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	costStyle := lipgloss.NewStyle().Foreground(ColorGreen).Bold(true)
+	cacheStyle := lipgloss.NewStyle().Foreground(ColorAccent)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	var costMicro int64
+	hasCost := false
+	if p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0 {
+		costMicro = p.costMetrics.CostMicrodollars
+		hasCost = true
+	} else if hasTranscript {
+		est := a.EstimatedCost
+		if est == 0 && supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0 {
+			est = a.CalculateCost("default")
+		}
+		if est > 0 {
+			costMicro = int64(est * 1_000_000)
+			hasCost = true
+		}
+	}
+
+	hasChildren := p.childrenCount > 0 && p.childrenCostMicro > 0
+	hitRate := cacheHitRateFor(a, p.costMetrics)
+	hasCache := hitRate > 0
+
+	if !hasCost && !hasChildren && !hasCache {
+		return ""
+	}
+
+	build := func(compactChildren bool) string {
+		var parts []string
+		if hasCost || hasChildren {
+			var costPart strings.Builder
+			if hasCost {
+				costPart.WriteString(costStyle.Render(formatSpendUSD(costMicro)))
+			}
+			if hasChildren {
+				if hasCost {
+					costPart.WriteString(" ")
+				}
+				childWord := "children"
+				if p.childrenCount == 1 {
+					childWord = "child"
+				}
+				childCountText := fmt.Sprintf("%d %s", p.childrenCount, childWord)
+				if compactChildren {
+					childCountText = fmt.Sprintf("%dch", p.childrenCount)
+				}
+				costPart.WriteString(dimStyle.Render("("))
+				costPart.WriteString(costStyle.Render("+" + formatSpendUSD(p.childrenCostMicro)))
+				costPart.WriteString(dimStyle.Render(" · " + childCountText + ")"))
+			}
+			parts = append(parts, costPart.String())
+		}
+		if hasCache {
+			parts = append(parts, dimStyle.Render("cache ")+cacheStyle.Render(fmt.Sprintf("%.0f%%", hitRate*100)))
+		}
+		return labelStyle.Render("Spend  ") + " " + strings.Join(parts, dimStyle.Render(" · "))
+	}
+
+	line := build(false)
+	if p.width > 0 && lipgloss.Width(line) > p.width && hasChildren {
+		line = build(true)
+	}
+	if p.width > 0 && lipgloss.Width(line) > p.width {
+		return truncateDisplay(line, p.width, "…")
+	}
+	return line
+}
+
+func (p *AnalyticsPanel) renderPaceLine(a *session.SessionAnalytics) string {
+	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	valueStyle := lipgloss.NewStyle().Foreground(ColorText)
+	dimStyle := lipgloss.NewStyle().Foreground(ColorTextDim)
+
+	hasTurns := a.TotalTurns > 0
+	hasAvg := a.TotalTurns > 0 && a.Duration > 0
+	hasActive := !a.LastActive.IsZero()
+	if !hasTurns && !hasAvg && !hasActive {
+		return ""
+	}
+
+	build := func(compactActive bool) string {
+		var parts []string
+		if hasTurns {
+			turnWord := "turns"
+			if a.TotalTurns == 1 {
+				turnWord = "turn"
+			}
+			parts = append(parts, valueStyle.Render(fmt.Sprintf("%d %s", a.TotalTurns, turnWord)))
+		}
+		if hasAvg {
+			avg := a.Duration / time.Duration(a.TotalTurns)
+			if avgStr := formatCompactDuration(avg); avgStr != "" {
+				parts = append(parts, dimStyle.Render("avg ")+valueStyle.Render(avgStr))
+			}
+		}
+		if hasActive {
+			rel := humanizeSince(p.nowTime().Sub(a.LastActive))
+			if compactActive {
+				parts = append(parts, dimStyle.Render(rel))
+			} else {
+				parts = append(parts, dimStyle.Render("active "+rel))
+			}
+		}
+		return labelStyle.Render("Pace   ") + " " + strings.Join(parts, dimStyle.Render(" · "))
+	}
+
+	line := build(false)
+	if p.width > 0 && lipgloss.Width(line) > p.width && hasActive {
+		line = build(true)
+	}
+	if p.width > 0 && lipgloss.Width(line) > p.width {
+		return truncateDisplay(line, p.width, "…")
+	}
+	return line
+}
+
+func cacheHitRateFor(a *session.SessionAnalytics, m *costs.SessionMetrics) float64 {
+	if a != nil && a.CacheReadTokens > 0 {
+		nonCachedInput := a.InputTokens
+		cacheWrite := a.CacheWriteTokens
+		if a.CacheIncludedInInput {
+			nonCachedInput = max(a.InputTokens-a.CacheReadTokens, 0)
+			cacheWrite = 0
+		}
+		return costs.CacheHitRate(int64(nonCachedInput), int64(a.CacheReadTokens), int64(cacheWrite))
+	}
+	if m != nil {
+		return m.CacheHitRate()
+	}
+	return 0
+}
+
+func formatCompactTokenAmount(n int) string {
+	s := ctxtext.TokenAmount(n)
+	s = strings.Replace(s, ".0M", "M", 1)
+	s = strings.Replace(s, ".0k", "k", 1)
+	return s
+}
+
+func formatSpendUSD(microdollars int64) string {
+	if microdollars > 0 && microdollars < 10_000 {
+		return fmt.Sprintf("$%.4f", float64(microdollars)/1_000_000)
+	}
+	return costs.FormatUSD(microdollars)
+}
+
+func formatCompactDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	if d < time.Second {
+		return "<1s"
+	}
+	hours := int(d.Hours())
+	minutes := int(d.Minutes()) % 60
+	seconds := int(d.Seconds()) % 60
+	if hours > 0 {
+		if minutes > 0 {
+			return fmt.Sprintf("%dh %dm", hours, minutes)
+		}
+		return fmt.Sprintf("%dh", hours)
+	}
+	if minutes > 0 {
+		if seconds > 0 {
+			return fmt.Sprintf("%dm %ds", minutes, seconds)
+		}
+		return fmt.Sprintf("%dm", minutes)
+	}
+	return fmt.Sprintf("%ds", seconds)
 }
 
 func (p *AnalyticsPanel) renderTokensFor(a *session.SessionAnalytics) string {

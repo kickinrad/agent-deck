@@ -8,7 +8,10 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 )
 
 // forEachJSONLine streams non-empty lines from path using readTranscriptLine so
@@ -102,6 +105,9 @@ func ParseAntigravityAnalytics(path string) (*SessionAnalytics, error) {
 
 		if step.Model != "" {
 			analytics.Model = step.Model
+			if _, effort := costs.SplitEffortSuffix(step.Model); effort != "" {
+				analytics.Effort = effort
+			}
 		}
 
 		analytics.InputTokens += step.InputTokens
@@ -135,10 +141,13 @@ type codexAnalyticsRecord struct {
 	Timestamp time.Time `json:"timestamp"`
 	Type      string    `json:"type"`
 	Payload   struct {
-		Type  string `json:"type"`
-		Model string `json:"model"`
-		Name  string `json:"name"`
-		Info  *struct {
+		Type              string          `json:"type"`
+		Model             string          `json:"model"`
+		Effort            string          `json:"effort"`
+		ReasoningEffort   string          `json:"reasoning_effort"`
+		CollaborationMode json.RawMessage `json:"collaboration_mode"`
+		Name              string          `json:"name"`
+		Info              *struct {
 			Total              *codexTokenUsage `json:"total_token_usage"`
 			Last               *codexTokenUsage `json:"last_token_usage"`
 			ModelContextWindow int              `json:"model_context_window"`
@@ -181,6 +190,9 @@ func ParseCodexAnalytics(path string) (*SessionAnalytics, error) {
 		case rec.Type == "turn_context":
 			if p.Model != "" {
 				analytics.Model = p.Model
+			}
+			if effort := codexTurnEffort(p.Effort, p.ReasoningEffort, p.CollaborationMode); effort != "" {
+				analytics.Effort = effort
 			}
 		case rec.Type == "event_msg" && p.Type == "token_count":
 			if p.Info == nil || p.Info.Total == nil || p.Info.Last == nil || *p.Info.Total == lastTotal {
@@ -232,4 +244,25 @@ func ParseCodexAnalytics(path string) (*SessionAnalytics, error) {
 
 	finalizeHarnessAnalytics(analytics, toolCounts, firstTime, lastTime)
 	return analytics, nil
+}
+
+func codexTurnEffort(effort, reasoningEffort string, collaborationMode json.RawMessage) string {
+	if s := strings.TrimSpace(effort); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(reasoningEffort); s != "" {
+		return s
+	}
+	if len(collaborationMode) == 0 {
+		return ""
+	}
+	var mode struct {
+		Settings struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		} `json:"settings"`
+	}
+	if json.Unmarshal(collaborationMode, &mode) == nil {
+		return strings.TrimSpace(mode.Settings.ReasoningEffort)
+	}
+	return ""
 }
