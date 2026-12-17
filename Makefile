@@ -211,17 +211,16 @@ changelog-release:
 	@if [ "$(origin VERSION)" != "command line" ]; then echo "usage: make changelog-release VERSION=X.Y.Z [DATE=YYYY-MM-DD]"; exit 2; fi
 	./scripts/changelog-release.sh $(VERSION) $(DATE)
 
-# Local release using GoReleaser
-# Prerequisites: brew install goreleaser
-# Required env: GITHUB_TOKEN
-# HOMEBREW_TAP_GITHUB_TOKEN is NOT needed: with brews.skip_upload GoReleaser only
-# generates dist/homebrew/Formula/agent-deck.rb and never touches the tap. CI's
-# post-publish step owns the push (#1763), so a local release does not update the
-# tap at all.
+# Fork release, run on a pushed tag: the fork gate, a GoReleaser build and
+# `gh release create` (kickinrad/agent-deck#33). Needs docker, goreleaser (or
+# mise) and a signed-in gh; no GITHUB_TOKEN. No Homebrew tap update and no SLSA
+# provenance: those live in .github/workflows/release.yml.
+GORELEASER ?= $(if $(shell goreleaser --version 2>/dev/null),goreleaser,mise x goreleaser@latest -- goreleaser)
+
 release-local:
 	@echo "=== Pre-flight checks ==="
-	@goreleaser --version > /dev/null 2>&1 || (echo "ERROR: goreleaser not runnable. Run: mise use -g goreleaser@latest" && exit 1)
-	@test -n "$$GITHUB_TOKEN" || (echo "ERROR: GITHUB_TOKEN not set" && exit 1)
+	@$(GORELEASER) --version > /dev/null 2>&1 || (echo "ERROR: goreleaser not runnable. Run: mise use -g goreleaser@latest" && exit 1)
+	@gh auth status > /dev/null 2>&1 || (echo "ERROR: gh is not signed in" && exit 1)
 	@TAG=$$(git describe --tags --exact-match 2>/dev/null) || (echo "ERROR: HEAD is not tagged. Run: git tag vX.Y.Z" && exit 1); \
 	CODE_VERSION=$$(grep '^var Version' cmd/agent-deck/main.go | head -1 | sed 's/.*= "\([^"]*\)".*/\1/'); \
 	TAG_VERSION=$${TAG#v}; \
@@ -230,17 +229,13 @@ release-local:
 		*) echo "ERROR: Tag $$TAG is not v$$CODE_VERSION-kickinrad.<n> (fork tags ship on an unmodified upstream Version)"; exit 1 ;; \
 	esac; \
 	echo "Version: $$TAG_VERSION"
-	@echo "=== Running tests (in Docker: tests never run on the host) ==="
-	$(MAKE) verify-docker
-	@echo "=== Running GoReleaser ==="
-	goreleaser release --clean
-	@echo "=== Draft release built ==="
-	@echo "Assets are attached to a DRAFT (.goreleaser.yml release.draft, #1759)."
-	@echo "Verify the assets, then publish it yourself — CI's publish step does not run for a local release:"
-	@echo "  gh release view $$(git describe --tags --exact-match) --repo kickinrad/agent-deck"
-	@echo "  gh release edit $$(git describe --tags --exact-match) --repo kickinrad/agent-deck --draft=false --latest=false"
-	@echo "Note: no SLSA provenance happens for a local release; it lives in"
-	@echo ".github/workflows/release.yml. Prefer pushing the tag and letting CI do it."
+	@echo "=== Fork gate (in Docker: tests never run on the host) ==="
+	./scripts/fork-gate.sh
+	@echo "=== Building with GoReleaser ==="
+	$(GORELEASER) release --clean --skip=publish
+	@echo "=== Publishing the pre-release ==="
+	gh release create "$$(git describe --tags --exact-match)" dist/*.tar.gz dist/checksums.txt \
+		--repo kickinrad/agent-deck --verify-tag --prerelease --latest=false --generate-notes
 
 # Web UI test targets
 # Vitest (unit) + Playwright (e2e + screenshot regression). Both run against

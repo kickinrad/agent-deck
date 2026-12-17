@@ -25,8 +25,9 @@
 > **Releasing the fork:** rebase the fork's patches onto the new upstream release tag and
 > merge the result into `stack`. Tag that commit `v<upstream>-kickinrad.<n>` and push the tag.
 > When GitHub Actions runs on the fork, the tag push builds and publishes the release. Otherwise
-> run `make release-local` on the tagged commit, check the draft's assets, and publish it as a
-> pre-release with `gh release edit <tag> --draft=false --latest=false`.
+> run `make release-local` on the tagged commit: it runs `scripts/fork-gate.sh` (static checks and
+> plain `go test` on the packages changed since the last fork tag), builds with GoReleaser and
+> publishes a pre-release with `gh release create`.
 
 Agent Deck runs all your AI coding agents (Claude Code, Codex, Gemini CLI, Antigravity CLI, OpenCode and more) in one terminal and shows which ones are working, waiting, or done.
 
