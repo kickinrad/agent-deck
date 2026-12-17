@@ -129,13 +129,14 @@ Default is `false`: agent-deck never touches `settings.json` for this. When on, 
 
 Track token usage and costs across all your AI agent sessions in real-time.
 
-- **Automatic collection** — Claude Code hook integration reads transcript files on each turn. Gemini/Codex/MiniMax support via output parsing (untested). Antigravity (agy) usage is read from each model step in its `transcript.jsonl` step log, with the effort suffix (`-high`, `-low`, ...) dropped from the model ID for pricing
+- **Automatic collection** — Claude Code hook integration reads transcript files on each turn. Gemini/MiniMax support via output parsing (untested). Codex and Antigravity (agy) usage is read from their own transcripts whenever a session's turn ends in the TUI: Codex from each `token_count` event in its rollout under `CODEX_HOME/sessions`, agy from each model step in its `transcript.jsonl` step log, with the effort suffix (`-high`, `-low`, ...) dropped from the model ID for pricing
 - **28 models priced** — Claude Fable 5/5.1/5.2, Opus 4.6/4.7/5.5, Sonnet 4.6/5/5.5, Haiku 4.5/5.5, Gemini 4 Carbon/Neon/Hydrogen, Gemini 2.5 Pro/Flash, GPT-6 Sol, GPT-6.3 Astra, GPT-5.6 Terra, GPT-4o/4.1, o3, o4-mini, MiniMax M3/M2.7/M2.7-highspeed/M2.5/M2.5-highspeed, with a daily refresh of the pricing cache
 - **TUI dashboard** — press `$` to view today/week/month costs, top sessions, model breakdown
 - **Web dashboard** — `/costs` page with Chart.js charts, group drill-down, session detail views, SSE live updates
 - **Budget limits** — configurable daily/weekly/monthly/per-group/per-session limits with 80% warning and 100% hard stop (untested)
-- **Historical sync** — `agent-deck costs sync` backfills cost data from existing Claude transcript files
-- **Recompute costs** — `agent-deck costs recompute` recalculates `cost_microdollars` for every cost event using current pricing data. Useful after a pricing-data update to retroactively price events that landed at $0 because the model was missing from the pricer. Pass `--dry-run` to preview.
+- **Historical sync** — `agent-deck costs sync` backfills cost data from existing Claude, Codex and Antigravity transcripts; re-running it imports nothing twice
+- **Recompute costs** — `agent-deck costs recompute` recalculates `cost_microdollars` for every cost event using current pricing data. Pass `--dry-run` to preview.
+- **Reprice $0 events** — `agent-deck costs reprice` (or `costs sync --reprice`) prices only the events stored at $0 because their model was missing from the pricer, and leaves every priced event as recorded.
 - **Export** — CSV/JSON export from web dashboard
 - **Dashboard data from the CLI** — `agent-deck costs daily|sessions|models|groups|budgets --json` returns the same figures and shapes as the web dashboard (`sessions`, `models` and `groups` take `--period today|7d|30d|all`). See the CLI reference for the JSON fields.
 

@@ -137,6 +137,7 @@ var excludedCommands = []excludedCommand{
 	{"system stats", "reports live host CPU/load/memory/disk numbers; not byte-stable by design, unlike a scrubbable timestamp"},
 	{"costs sync", "mutates cost_events (imports usage from provider logs)"},
 	{"costs recompute", "mutates cost_events (rewrites cost_microdollars; --dry-run form is the safe one but not the default)"},
+	{"costs reprice", "mutates cost_events (prices rows stored at $0)"},
 	{"watcher import", "requires a positional file argument before flags are parsed, so --help alone is not a safe probe; also mutates config"},
 	{"watcher install-skill", "requires a positional skill argument before flags are parsed, so --help alone is not a safe probe; also mutates the filesystem"},
 }
@@ -309,7 +310,7 @@ func helpSpecs() []goldenSpec {
 		"watcher list", "watcher create", "watcher start", "watcher stop", "watcher status",
 		"watcher test", "watcher routes",
 		"agent adopt", "system stats",
-		"costs sync", "costs summary", "costs recompute",
+		"costs sync", "costs summary", "costs recompute", "costs reprice",
 		"costs daily", "costs sessions", "costs models", "costs groups", "costs budgets",
 		"file bundle",
 		// Probed by clients (the macOS app) for feature detection.

@@ -1,0 +1,4 @@
+Usage: agent-deck costs reprice
+
+Price the cost_events stored at $0.00 whose model the pricing table now
+knows. Rows that already carry a cost are left as recorded.

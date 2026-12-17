@@ -1614,9 +1614,10 @@ Commands accept:
 Cost commands use the selected profile (`-p <name>`) and its stored, priced cost events.
 
 ```bash
-agent-deck costs sync
+agent-deck costs sync [--reprice]
 agent-deck costs summary [--json]
 agent-deck costs recompute [--dry-run]
+agent-deck costs reprice
 agent-deck costs daily --json [--days N]
 agent-deck costs sessions --json [--limit N] [--period today|7d|30d|all]
 agent-deck costs models --json [--period today|7d|30d|all]

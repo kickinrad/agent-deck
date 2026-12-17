@@ -1,7 +1,6 @@
 package costs
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -30,43 +29,41 @@ type SyncResult struct {
 }
 
 // SyncSession holds the info needed to locate a session's transcript.
+// Claude sessions name it by ClaudeSessionID and ProjectPath; Codex and
+// Antigravity sessions by TranscriptPath, which the caller resolves (the
+// rollout under CODEX_HOME/sessions, the agy step log).
 type SyncSession struct {
 	InstanceID      string
 	ClaudeSessionID string
 	ProjectPath     string
 	Tool            string
+	TranscriptPath  string
 }
 
-// SyncFromTranscripts reads historical usage from Claude transcript files
-// and backfills cost_events for managed sessions.
+// SyncFromTranscripts reads historical usage from the Claude, Codex and
+// Antigravity transcripts of managed sessions and backfills cost_events.
 func SyncFromTranscripts(store *Store, pricer *Pricer, sessions []SyncSession) SyncResult {
 	var result SyncResult
 
-	claudeDir, err := sandboxguard.HomeJoin("Claude config dir (~/.claude)", ".claude")
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("get home dir: %v", err))
-		return result
-	}
-
 	importer := NewUsageImporter(store, pricer)
 	for _, sess := range sessions {
-		if sess.Tool != "claude" || sess.ClaudeSessionID == "" {
+		path, err := syncTranscriptPath(sess)
+		if err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			return result
+		}
+		if path == "" {
 			continue
 		}
 
 		result.SessionsScanned++
-
-		// Derive transcript path: ~/.claude/projects/<slugified-path>/<session-id>.jsonl
-		sluggedPath := slugifyProjectPath(sess.ProjectPath)
-		transcriptPath := filepath.Join(claudeDir, "projects", sluggedPath, sess.ClaudeSessionID+".jsonl")
-
-		if _, err := os.Stat(transcriptPath); os.IsNotExist(err) {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
 			continue
 		}
 
-		events, err := reader.ScanClaudeUsage(context.Background(), transcriptPath)
+		events, err := ScanTranscriptUsage(sess.Tool, path)
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("scan %s: %v", transcriptPath, err))
+			result.Errors = append(result.Errors, fmt.Sprintf("scan %s: %v", path, err))
 		}
 		imported, skipped, errs := importer.Import(sess.InstanceID, events)
 		result.EventsImported += imported
@@ -75,6 +72,26 @@ func SyncFromTranscripts(store *Store, pricer *Pricer, sessions []SyncSession) S
 	}
 
 	return result
+}
+
+// syncTranscriptPath is the transcript of sess, or "" when its tool has no
+// scanner or the session names no transcript.
+func syncTranscriptPath(sess SyncSession) (string, error) {
+	if _, ok := transcriptScanners[sess.Tool]; !ok {
+		return "", nil
+	}
+	if sess.Tool != ToolClaude || sess.TranscriptPath != "" {
+		return sess.TranscriptPath, nil
+	}
+	if sess.ClaudeSessionID == "" {
+		return "", nil
+	}
+	claudeDir, err := sandboxguard.HomeJoin("Claude config dir (~/.claude)", ".claude")
+	if err != nil {
+		return "", fmt.Errorf("get home dir: %w", err)
+	}
+	// ~/.claude/projects/<slugified-path>/<session-id>.jsonl
+	return filepath.Join(claudeDir, "projects", slugifyProjectPath(sess.ProjectPath), sess.ClaudeSessionID+".jsonl"), nil
 }
 
 // UsageImporter writes reader usage events as cost_events, deduplicated on

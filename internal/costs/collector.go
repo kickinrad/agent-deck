@@ -27,7 +27,6 @@ func NewCollector(pricer *Pricer) *Collector {
 			&GeminiOutputParser{pricer: pricer},
 			&OpenAIOutputParser{pricer: pricer},
 			&MiniMaxOutputParser{pricer: pricer},
-			&AntigravityTranscriptParser{pricer: pricer},
 		},
 		pricer: pricer,
 	}

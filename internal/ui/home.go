@@ -1036,7 +1036,7 @@ type Home struct {
 	lastOrphanSweep time.Time    // last time the primary polled for orphaned sessions
 	// Cost tracking
 	costStore            *costs.Store
-	costPricer           *costs.Pricer
+	costUsageSync        *costs.LiveUsageSync // nil when cost tracking is off
 	costBudget           *costs.BudgetChecker
 	costToday            atomic.Int64 // microdollars
 	costYesterday        atomic.Int64 // microdollars
@@ -1979,6 +1979,7 @@ func (h *Home) backgroundStatusUpdate() {
 				// has oscillated >3 times within 60s. One alert per burst.
 				session.GlobalFlickerDetector().Observe(inst.ID, string(newStatus))
 				tracker.record(inst.ID, inst.Title, inst.Tool, string(oldStatus), string(newStatus))
+				h.syncEndedTurnUsage(inst, oldStatus)
 			}
 			return nil
 		})

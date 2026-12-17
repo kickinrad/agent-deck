@@ -11,7 +11,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
-const costsUsage = "Usage: agent-deck costs <sync|summary|recompute|daily|sessions|models|groups|budgets>"
+const costsUsage = "Usage: agent-deck costs <sync|summary|recompute|reprice|daily|sessions|models|groups|budgets>"
 
 func handleCosts(profile string, args []string) {
 	if len(args) > 0 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
@@ -30,19 +30,35 @@ func handleCosts(profile string, args []string) {
 			exitCLI(1)
 		}
 	case "sync":
+		const syncUsage = "Usage: agent-deck costs sync [--reprice]"
 		if helpRequested(args[1:]) || (len(args) == 2 && args[1] == "help") {
-			fmt.Println("Usage: agent-deck costs sync")
+			fmt.Println(syncUsage)
 			return
 		}
-		if len(args) != 1 {
-			fmt.Fprintln(os.Stderr, "Usage: agent-deck costs sync")
+		reprice := len(args) == 2 && args[1] == "--reprice"
+		if len(args) != 1 && !reprice {
+			fmt.Fprintln(os.Stderr, syncUsage)
 			exitCLI(1)
 		}
-		handleCostsSync(profile)
+		handleCostsSync(profile, reprice)
 	case "summary":
 		handleCostsSummary(profile, args[1:])
 	case "recompute":
 		handleCostsRecompute(profile, args[1:])
+	case "reprice":
+		if helpRequested(args[1:]) || (len(args) == 2 && args[1] == "help") {
+			fmt.Println("Usage: agent-deck costs reprice")
+			fmt.Println("\nPrice the cost_events stored at $0.00 whose model the pricing table now")
+			fmt.Println("knows. Rows that already carry a cost are left as recorded.")
+			return
+		}
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "Usage: agent-deck costs reprice")
+			exitCLI(1)
+		}
+		costStore, storage := openCostStore(profile)
+		defer storage.Close()
+		repriceZeroCost(costStore, newPricerFromConfig())
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown costs subcommand: %s\n", args[0])
 		fmt.Fprintln(os.Stderr, costsUsage)
@@ -87,7 +103,7 @@ func newPricerFromConfig() *costs.Pricer {
 	return costs.NewPricer(pricerCfg)
 }
 
-func handleCostsSync(profile string) {
+func handleCostsSync(profile string, reprice bool) {
 	costStore, storage := openCostStore(profile)
 	defer storage.Close()
 	pricer := newPricerFromConfig()
@@ -100,35 +116,47 @@ func handleCostsSync(profile string) {
 
 	var syncSessions []costs.SyncSession
 	for _, inst := range instances {
-		if inst.Tool != "claude" || inst.ClaudeSessionID == "" {
+		sess := costs.SyncSession{InstanceID: inst.ID, Tool: inst.Tool}
+		if inst.Tool == costs.ToolClaude && inst.ClaudeSessionID != "" {
+			sess.ClaudeSessionID = inst.ClaudeSessionID
+			sess.ProjectPath = inst.ProjectPath
+		} else if sess.Tool, sess.TranscriptPath = session.HooklessUsageTranscript(inst); sess.TranscriptPath == "" {
 			continue
 		}
-		syncSessions = append(syncSessions, costs.SyncSession{
-			InstanceID:      inst.ID,
-			ClaudeSessionID: inst.ClaudeSessionID,
-			ProjectPath:     inst.ProjectPath,
-			Tool:            inst.Tool,
-		})
+		syncSessions = append(syncSessions, sess)
 	}
 
 	if len(syncSessions) == 0 {
-		fmt.Println("No Claude sessions found to sync.")
-		return
-	}
+		fmt.Println("No Claude, Codex or Antigravity sessions found to sync.")
+	} else {
+		fmt.Printf("Syncing cost data for %d session(s)...\n", len(syncSessions))
+		result := costs.SyncFromTranscripts(costStore, pricer, syncSessions)
 
-	fmt.Printf("Syncing cost data for %d Claude session(s)...\n", len(syncSessions))
-	result := costs.SyncFromTranscripts(costStore, pricer, syncSessions)
-
-	fmt.Printf("\nResults:\n")
-	fmt.Printf("  Sessions scanned: %d\n", result.SessionsScanned)
-	fmt.Printf("  Events imported:  %d\n", result.EventsImported)
-	fmt.Printf("  Events skipped:   %d (already tracked)\n", result.EventsSkipped)
-	if len(result.Errors) > 0 {
-		fmt.Printf("  Errors:           %d\n", len(result.Errors))
-		for _, e := range result.Errors {
-			fmt.Printf("    - %s\n", e)
+		fmt.Printf("\nResults:\n")
+		fmt.Printf("  Sessions scanned: %d\n", result.SessionsScanned)
+		fmt.Printf("  Events imported:  %d\n", result.EventsImported)
+		fmt.Printf("  Events skipped:   %d (already tracked)\n", result.EventsSkipped)
+		if len(result.Errors) > 0 {
+			fmt.Printf("  Errors:           %d\n", len(result.Errors))
+			for _, e := range result.Errors {
+				fmt.Printf("    - %s\n", e)
+			}
 		}
 	}
+	if reprice {
+		repriceZeroCost(costStore, pricer)
+	}
+}
+
+// repriceZeroCost prices the $0.00 rows whose model now has a price and
+// reports how many it updated.
+func repriceZeroCost(store *costs.Store, pricer *costs.Pricer) {
+	updated, err := store.RepriceZeroCost(context.Background(), pricer)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		exitCLI(1)
+	}
+	fmt.Printf("Repriced %d zero-cost event(s).\n", updated)
 }
 
 func handleCostsSummary(profile string, args []string) {
