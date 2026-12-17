@@ -42,7 +42,7 @@ func registerRowsFlags(fs interface {
 	return rowsFlags{
 		v1:         fs.Bool("v1", false, "Slice-6 output (turns with role/kind/text, turn frames) instead of rows"),
 		transcript: fs.String("transcript", "", "Read this Claude Code JSONL, Codex rollout or Pi session instead of a session's"),
-		harness:    fs.String("harness", "", "With --transcript: claude, codex or pi"),
+		harness:    fs.String("harness", "", "With --transcript: claude, codex, pi or antigravity"),
 	}
 }
 
@@ -88,7 +88,7 @@ func resolveRowsTarget(profile, ref string, f rowsFlags) (*rowsTarget, error) {
 	if *f.transcript != "" {
 		h := *f.harness
 		if !query.SupportsDirectRows(h) {
-			return nil, fmt.Errorf("--transcript needs --harness claude, codex or pi")
+			return nil, fmt.Errorf("--transcript needs --harness claude, codex, pi or antigravity")
 		}
 		return &rowsTarget{direct: true, src: query.RowsSource{Harness: h, Path: *f.transcript}, session: query.RowsSession{Harness: h, Path: *f.transcript}}, nil
 	}

@@ -38,6 +38,9 @@ func LiveRowsSource(inst *Instance, peers []*Instance) (query.RowsSource, query.
 	if native == "" {
 		native = inst.CodexSessionID
 	}
+	if h == "antigravity" {
+		native = inst.effectiveAntigravitySessionID()
+	}
 	resolve := func() (string, error) {
 		if h == "pi" {
 			// Pi: the exact session document, or why there is none (no

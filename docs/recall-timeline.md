@@ -199,7 +199,7 @@ has no `before_cursor`, so paging stops. A `through_cursor` can also bootstrap
 an older-history read from that snapshot's end. Appended records do not move
 the historical snapshot; rewritten, truncated or moved sources require resync.
 `--before` requires a positive limit, cannot combine with `--since`, `--tail`,
-`--agent` or `--v1`, and is supported for directly read Claude, Codex and Pi transcripts.
+`--agent` or `--v1`, and is supported for directly read Claude, Codex, Pi and Antigravity transcripts.
 Older cores reject the unknown option, allowing clients to fall back to tail
 pagination. Pages transmit only the requested rows. The native parser still
 uses growing windows through the snapshot end to preserve later tool results

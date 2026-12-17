@@ -135,6 +135,8 @@ func LiveTranscriptPath(inst *Instance, peers []*Instance) string {
 			return ""
 		}
 		return artifact.Path
+	case inst.Tool == "antigravity":
+		return antigravityTranscriptPath(inst)
 	}
 	return ""
 }

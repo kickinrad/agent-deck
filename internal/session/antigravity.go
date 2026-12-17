@@ -598,6 +598,29 @@ func antigravityDataDir() string {
 	return sandboxguard.MustHome("Antigravity CLI data dir (~/.gemini/antigravity-cli)", filepath.Join(home, ".gemini", "antigravity-cli"))
 }
 
+// antigravityTranscriptPath is the step log agy writes for the session's
+// conversation, brain/<id>/.system_generated/logs/transcript.jsonl under the
+// data dir, or "" when the session has no conversation, runs on another
+// machine or in a sandbox, or the file does not exist yet.
+func antigravityTranscriptPath(inst *Instance) string {
+	if inst.IsSSH() || inst.IsSandboxed() {
+		return ""
+	}
+	id, err := normalizeToolSessionID(FieldAntigravitySessionID, inst.effectiveAntigravitySessionID())
+	if err != nil || id == "" {
+		return ""
+	}
+	dir := antigravityDataDir()
+	if dir == "" {
+		return ""
+	}
+	path := filepath.Join(dir, "brain", id, ".system_generated", "logs", "transcript.jsonl")
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	return path
+}
+
 type antigravityConversationMetadataFile struct {
 	Conversations map[string]antigravityConversationEntry `json:"conversations"`
 }

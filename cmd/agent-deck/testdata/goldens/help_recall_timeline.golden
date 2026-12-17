@@ -10,7 +10,7 @@ With --kinds or --skip-empty-body, --tail and --limit count kept rows. A native 
   -before string
     	Return older rows before this before_cursor (requires --limit N)
   -harness string
-    	With --transcript: claude, codex or pi
+    	With --transcript: claude, codex, pi or antigravity
   -json
     	Output canonical JSON
   -kinds string
