@@ -107,8 +107,9 @@ func TestLoadMenuSnapshot_QuietShellReuseYieldsToPaneChange(t *testing.T) {
 	}
 
 	// respawn-pane -k with a silent command changes pane_current_command
-	// without new output.
-	tmuxCmd("respawn-pane", "-k", "-t", "agentdeck_mp-0002", "sleep 300")
+	// without new output. exec, because a dash default shell otherwise stays
+	// as the pane's foreground command.
+	tmuxCmd("respawn-pane", "-k", "-t", "agentdeck_mp-0002", "exec sleep 300")
 	time.Sleep(500 * time.Millisecond) // let the new process become the foreground command
 	commanded, _ := reloadCharged(t, svc)
 	t.Logf("after a foreground command change: %d tmux processes (unchanged %d)", commanded, quiet)
