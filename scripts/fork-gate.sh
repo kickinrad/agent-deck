@@ -62,18 +62,20 @@ GOVER=$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' go.mod)
 [ -n "$GOVER" ] || GOVER=$(awk '$1 == "go" { print $2; exit }' go.mod)
 
 # The container has no network for modules: fill the host cache it mounts.
+# The tests run as the host user, who can read that cache whatever its modes.
 go mod download >>"$LOG" 2>&1 || { echo "STAGE test FAIL (go mod download, see $LOG)"; exit 1; }
 
 # shellcheck disable=SC2016 # expanded inside the container, not here
 SCRIPT='set -euo pipefail
 apt-get update -qq >/dev/null
 apt-get install -y -qq tmux zoxide >/dev/null
-useradd --create-home --uid 10001 verify
+useradd --create-home --non-unique --uid "$HOST_UID" verify
 mkdir /work
 tar -C /src --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . | tar -C /work -xf -
 chown -R verify:verify /work
 cd /work
-exec setpriv --reuid=10001 --regid=10001 --clear-groups env HOME=/home/verify bash -c '\''
+exec setpriv --reuid="$HOST_UID" --regid="$(id -g verify)" --clear-groups env HOME=/home/verify bash -c '\''
+  set -euo pipefail
   # A test package may exist only behind build tags; go test rejects those.
   list=$(go list -e -f "{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}" $PKGS)
   [ -z "$list" ] || go test -p 4 -timeout 12m $list
@@ -81,7 +83,7 @@ exec setpriv --reuid=10001 --regid=10001 --clear-groups env HOME=/home/verify ba
 
 if "$DOCKER_BIN" run --rm "${CAPS[@]}" \
   -v "$ROOT":/src:ro -v "$(go env GOMODCACHE)":/gomod:ro \
-  -e PKGS="$pkgs" -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local \
+  -e HOST_UID="$(id -u)" -e PKGS="$pkgs" -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local \
   -e GOFLAGS='-mod=readonly -buildvcs=false' \
   -e AGENTDECK_SKIP_UPDATE_CHECK=1 -e AGENTDECK_TEST_CONTAINER=1 -e PERF_BUDGET_MULTIPLIER=2.0 \
   "golang:${GOVER}-bookworm" bash -c 'export PATH=$PATH:/usr/local/go/bin; '"$SCRIPT" >>"$LOG" 2>&1; then
