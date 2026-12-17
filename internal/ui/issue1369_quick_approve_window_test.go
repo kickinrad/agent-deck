@@ -70,7 +70,7 @@ func armHomeWithOneWindowRow(t *testing.T, windowTool string, windowIndex int) (
 func TestQuickApprove_ClaudeWindowRow_TargetsThatWindow(t *testing.T) {
 	home, inst, capture := armHomeWithOneWindowRow(t, "claude", 3)
 
-	home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 
 	if len(capture.calls) != 1 {
 		t.Fatalf("expected exactly 1 quick-approve dispatch, got %d: %+v", len(capture.calls), capture.calls)
@@ -90,7 +90,7 @@ func TestQuickApprove_ClaudeWindowRow_TargetsThatWindow(t *testing.T) {
 func TestQuickApprove_NonClaudeWindowRow_NoOp(t *testing.T) {
 	home, _, capture := armHomeWithOneWindowRow(t, "shell", 2)
 
-	home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 
 	if len(capture.calls) != 0 {
 		t.Fatalf("expected no dispatch for a non-claude window, got %+v", capture.calls)

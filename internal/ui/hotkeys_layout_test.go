@@ -20,7 +20,7 @@ func TestJcukenAliasReachesTheSameAction(t *testing.T) {
 	}{
 		{"т", "n", hotkeyNewSession},
 		{"щ", "o", hotkeyPromptSession},
-		{"ф", "a", hotkeyQuickApprove},
+		{"ф", "a", hotkeyPersonaPicker},
 		{"а", "f", hotkeyQuickFork},
 		{"в", "d", hotkeyDelete},
 		{"ь", "m", hotkeyMCPManager},

@@ -97,7 +97,8 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `O` | Toggle preview orientation (right / below — portrait monitors) |
 | `<` / `>` | Shrink / grow preview pane by 5% (or drag the divider with the mouse) |
 | `u` | Mark unread, idle -> waiting (**rebindable**) |
-| `a` | Quick approve — sends `1` to Claude (**rebindable**) |
+| `Alt+y` | Quick approve — sends `1` to Claude (**rebindable**) |
+| `a` | New session for a persona in `~/.personas` (**rebindable**) |
 | `o` | Prompt session — send a one-line prompt without attaching (**rebindable**) |
 | `Q` | Queue a message for after the current turn (`queue_message`, **rebindable**) |
 | `C` | Inspect full context — everything the agent is being sent, ranked by cost (`context_inspector`, **rebindable**) |

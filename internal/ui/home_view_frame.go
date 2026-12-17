@@ -674,6 +674,9 @@ func (h *Home) renderFrame() string {
 	if h.zoxidePicker.IsVisible() {
 		return h.zoxidePicker.View()
 	}
+	if h.personaPicker.IsVisible() {
+		return h.personaPicker.View()
+	}
 	if h.showCostDashboard {
 		return h.costDashboard.View()
 	}

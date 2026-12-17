@@ -208,6 +208,7 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 		whatsNewDialog:            NewWhatsNewDialog(),
 		telemetryDialog:           NewTelemetryDialog(),
 		zoxidePicker:              NewZoxidePicker(),
+		personaPicker:             NewPersonaPicker(),
 		feedbackSender:            feedback.NewSender(),
 		watcherPanel:              NewWatcherPanel(),
 		agentsPanel:               NewAgentsPanel(),

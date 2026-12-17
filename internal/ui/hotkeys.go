@@ -29,6 +29,7 @@ const (
 	hotkeyCycleTimeFilter  = "cycle_time_filter"
 	hotkeyMarkUnread       = "mark_unread"
 	hotkeyQuickApprove     = "quick_approve"
+	hotkeyPersonaPicker    = "persona_picker"
 	hotkeyPromptSession    = "prompt_session" // #1410: prompt the highlighted session without attaching
 	hotkeyQueueMessage     = "queue_message"
 	hotkeyToggleYolo       = "toggle_yolo"
@@ -77,14 +78,8 @@ const (
 	hotkeyTriggers = "triggers"
 	// hotkeyAgentsPanel opens the Agents tab.
 	//
-	// The design mockup asks for "a". Every plain letter that reads as
-	// "agents" is already taken by a shipped binding — "a" is quick_approve,
-	// "A" is archive_session, and "G" is the hardcoded global-search case in
-	// updateInner — and rebinding one of those out from under existing muscle
-	// memory is not this feature's call to make. "alt+a" keeps the mockup's
-	// mnemonic on a chord that nothing else claims. A user who would rather
-	// have the bare key can set [hotkeys].agents_panel = "a" and move
-	// quick_approve.
+	// Bare "a" opens the persona picker and "A" archives, so the Agents tab
+	// takes the "alt+a" chord.
 	hotkeyAgentsPanel = "agents_panel"
 	// hotkeyReportProblem opens the "Report a problem" form: a bug
 	// or idea becomes a structured GitHub issue through internal/issuereport,
@@ -158,6 +153,7 @@ var hotkeyActionOrder = []string{
 	hotkeyCycleTimeFilter,
 	hotkeyMarkUnread,
 	hotkeyQuickApprove,
+	hotkeyPersonaPicker,
 	hotkeyPromptSession,
 	hotkeyQueueMessage,
 	hotkeyToggleYolo,
@@ -220,7 +216,8 @@ var defaultHotkeyBindings = map[string]string{
 	hotkeyCycleGroupView:   "t",
 	hotkeyCycleTimeFilter:  "*",
 	hotkeyMarkUnread:       "u",
-	hotkeyQuickApprove:     "a",
+	hotkeyQuickApprove:     "alt+y",
+	hotkeyPersonaPicker:    "a",
 	hotkeyPromptSession:    "o",
 	hotkeyQueueMessage:     "Q",
 	hotkeyToggleYolo:       "y",

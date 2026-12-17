@@ -4116,7 +4116,7 @@ func TestHandleMainKeyQuickApproveWaitingSession(t *testing.T) {
 	home.cursor = 0
 	home.instanceByID[inst.ID] = inst
 
-	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 	if _, ok := model.(*Home); !ok {
 		t.Fatal("handleMainKey should return *Home")
 	}
@@ -4141,7 +4141,7 @@ func TestHandleMainKeyQuickApproveOnRunningSession(t *testing.T) {
 	home.cursor = 0
 	home.instanceByID[inst.ID] = inst
 
-	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 	if _, ok := model.(*Home); !ok {
 		t.Fatal("handleMainKey should return *Home")
 	}
@@ -4159,7 +4159,7 @@ func TestHandleMainKeyQuickApproveOnGroupItem(t *testing.T) {
 	}
 	home.cursor = 0
 
-	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 	if _, ok := model.(*Home); !ok {
 		t.Fatal("handleMainKey should return *Home")
 	}
@@ -4183,7 +4183,7 @@ func TestHandleMainKeyQuickApproveSkipsNonClaudeTool(t *testing.T) {
 	home.cursor = 0
 	home.instanceByID[inst.ID] = inst
 
-	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	model, _ := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Alt: true})
 	if _, ok := model.(*Home); !ok {
 		t.Fatal("handleMainKey should return *Home")
 	}
