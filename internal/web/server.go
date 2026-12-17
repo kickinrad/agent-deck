@@ -82,11 +82,15 @@ type Server struct {
 	timelineSlotsMu sync.Mutex
 	timelineSlots   []*timelineSlot
 
-	costStore   *costs.Store
-	mutator     SessionMutator
-	skills      SkillsService
-	mcpMgr      MCPManager
-	remoteFleet RemoteFleetLoader
+	costStore *costs.Store
+	// sessionActivityLoader returns optional recall activity counts for a
+	// session (turns, tool_calls, errors, interrupts, compacts). Defaults to
+	// defaultLoadSessionActivity; injectable for tests.
+	sessionActivityLoader func(sessionID string) *sessionActivity
+	mutator               SessionMutator
+	skills                SkillsService
+	mcpMgr                MCPManager
+	remoteFleet           RemoteFleetLoader
 	// remoteTimelineRunner opens a remote's runner for the remote timeline
 	// route; nil means the configured SSH runner. Tests inject a fake.
 	remoteTimelineRunner func(name string) (remoteTimelineRunner, error)
@@ -134,14 +138,15 @@ func NewServer(cfg Config) *Server {
 		mutationLimiter = rate.NewLimiter(rate.Inf, 0)
 	}
 	s := &Server{
-		cfg:              cfg,
-		menuData:         menuData,
-		remoteFleet:      cfg.RemoteFleet,
-		menuSubscribers:  make(map[chan struct{}]struct{}),
-		mutationLimiter:  mutationLimiter,
-		hookStatusLoader: defaultLoadHookStatuses,
-		annotationReader: &stateDBAnnotationReader{},
-		systemStats:      &systemStatsCache{},
+		cfg:                   cfg,
+		menuData:              menuData,
+		remoteFleet:           cfg.RemoteFleet,
+		menuSubscribers:       make(map[chan struct{}]struct{}),
+		mutationLimiter:       mutationLimiter,
+		hookStatusLoader:      defaultLoadHookStatuses,
+		sessionActivityLoader: defaultLoadSessionActivity,
+		annotationReader:      &stateDBAnnotationReader{},
+		systemStats:           &systemStatsCache{},
 	}
 	s.annotationLoader = s.annotationReader.load
 	if s.remoteFleet == nil {

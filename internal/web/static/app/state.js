@@ -261,6 +261,10 @@ export const systemStatsSignal = signal(null)
 // SSE snapshot lands; the pane handles the null case with a skeleton.
 export const commandCenterSignal = signal(null)
 
+// Per-session analytics metrics from POST /api/costs/batch (map of sessionId ->
+// { cost_usd, tokens, cache_hit_rate, events }).
+export const sessionMetricsSignal = signal({})
+
 // Monotonic request token. Six call sites now reach this, one of them driven
 // by the menu SSE stream, so overlapping requests are routine -- and without a
 // guard an older response completing last would overwrite a newer archived

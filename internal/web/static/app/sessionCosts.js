@@ -5,7 +5,7 @@
 // run. A failed fetch keeps the last known costs.
 import { effect } from '@preact/signals'
 import { apiFetch } from './api.js'
-import { sessionsSignal, sessionCostsSignal } from './state.js'
+import { sessionsSignal, sessionCostsSignal, sessionMetricsSignal } from './state.js'
 
 const REFRESH_MS = 60000
 
@@ -17,11 +17,13 @@ export function sessionIds(items) {
 export async function hydrateSessionCosts(ids) {
   if (ids.length === 0) {
     sessionCostsSignal.value = {}
+    sessionMetricsSignal.value = {}
     return
   }
   try {
     const data = await apiFetch('POST', '/api/costs/batch', { ids }, { quiet: true })
     sessionCostsSignal.value = data.costs || {}
+    sessionMetricsSignal.value = data.metrics || {}
   } catch (_) {
     // Keep the last known costs; the next tick retries.
   }

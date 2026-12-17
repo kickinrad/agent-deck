@@ -108,6 +108,111 @@ function ChildNode({ node, depth, rootId }) {
 }
 
 const EVENTS_POLL_MS = 30000
+const USAGE_POLL_MS = 30000
+
+function formatTokens(n) {
+  const v = Number(n) || 0
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
+  return `${Math.round(v)}`
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const secs = Math.round(ms / 1000)
+  if (secs < 60) return `${secs}s`
+  const mins = Math.floor(secs / 60)
+  const remSecs = secs % 60
+  if (mins < 60) return remSecs > 0 ? `${mins}m ${remSecs}s` : `${mins}m`
+  const hrs = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`
+}
+
+function SessionUsage({ session }) {
+  const { data } = usePolledJSON(
+    `/api/costs/session?id=${encodeURIComponent(session.id)}`,
+    USAGE_POLL_MS,
+  )
+
+  if (!data) {
+    if (session.cost <= 0 && session.tokens <= 0) {
+      return html`<${NoData} msg="cost data not available for this session"/>`
+    }
+    return html`
+      ${session.cost > 0 && html`
+        <div class="kv"><span class="k">cost</span><span class="v ok">$${session.cost.toFixed(2)}</span></div>`}
+      ${session.tokens > 0 && html`
+        <div class="kv"><span class="k">tokens</span><span class="v">${formatTokens(session.tokens)}</span></div>`}
+    `
+  }
+
+  const costUSD = Number(data.cost_usd) || 0
+  const inTok = Number(data.input_tokens) || 0
+  const outTok = Number(data.output_tokens) || 0
+  const cacheR = Number(data.cache_read) || 0
+  const cacheW = Number(data.cache_write) || 0
+  const totalTokens = inTok + outTok + cacheR + cacheW
+  const childrenCount = Number(data.children_count) || 0
+  const childrenCost = Number(data.children_cost_usd) || 0
+  const modelEntries = Object.entries(data.models || {}).sort((a, b) => (b[1] || 0) - (a[1] || 0))
+
+  if (costUSD <= 0 && totalTokens <= 0 && childrenCount <= 0 && !data.activity) {
+    return html`<${NoData} msg="cost data not available for this session"/>`
+  }
+
+  let spanLabel = ''
+  if (data.first_event_at && data.last_event_at && data.events > 0) {
+    const startMs = Date.parse(data.first_event_at)
+    const endMs = Date.parse(data.last_event_at)
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      const spanMs = endMs - startMs
+      const avgMs = spanMs / data.events
+      spanLabel = spanMs > 0
+        ? `${formatDuration(spanMs)} · ${formatDuration(avgMs)}/turn`
+        : `${data.events} ${data.events === 1 ? 'event' : 'events'}`
+    }
+  }
+
+  const act = data.activity
+
+  return html`
+    <div class="kv" data-testid="rail-usage-cost">
+      <span class="k">cost</span>
+      <span class="v ok">
+        $${costUSD.toFixed(2)}${childrenCount > 0 ? ` + $${childrenCost.toFixed(2)} (${childrenCount} ${childrenCount === 1 ? 'child' : 'children'})` : ''}
+      </span>
+    </div>
+    ${totalTokens > 0 && html`
+      <div class="kv" data-testid="rail-usage-tokens" title=${`in ${inTok} / out ${outTok} / cache R ${cacheR} / W ${cacheW}`}>
+        <span class="k">tokens</span>
+        <span class="v">${formatTokens(inTok)} / ${formatTokens(outTok)} / ${formatTokens(cacheR)}R / ${formatTokens(cacheW)}W</span>
+      </div>
+      <div class="kv" data-testid="rail-usage-cache">
+        <span class="k">cache hit</span>
+        <span class="v">${Math.round((Number(data.cache_hit_rate) || 0) * 100)}%</span>
+      </div>
+    `}
+    ${modelEntries.map(([model, usd]) => html`
+      <div class="kv" key=${'model:' + model} data-testid="rail-usage-model">
+        <span class="k" title=${model}>${model}</span>
+        <span class="v">$${(Number(usd) || 0).toFixed(2)}</span>
+      </div>
+    `)}
+    ${spanLabel && html`
+      <div class="kv" data-testid="rail-usage-span">
+        <span class="k">span</span>
+        <span class="v">${spanLabel}</span>
+      </div>
+    `}
+    ${act && html`
+      <div class="kv" data-testid="rail-usage-activity">
+        <span class="k">activity</span>
+        <span class="v">${act.tool_calls || 0} tools · ${act.errors || 0} err · ${act.compacts || 0} compacts</span>
+      </div>
+    `}
+  `
+}
 
 // sessionEvents picks the watcher events routed to one session, newest first.
 export function sessionEvents(watchers, sessionId) {
@@ -222,10 +327,7 @@ export function RightRail() {
         `}
         ${panels.usage && html`
           <${Card} title="USAGE" testid="rail-card-usage">
-            ${session.cost > 0
-              ? html`<div class="kv"><span class="k">cost</span><span class="v ok">$${session.cost.toFixed(2)}</span></div>`
-              : html`<${NoData} msg="cost data not available for this session"/>`}
-            ${session.tokens > 0 && html`<div class="kv"><span class="k">tokens</span><span class="v">${(session.tokens/1000).toFixed(1)}k</span></div>`}
+            <${SessionUsage} key=${session.id} session=${session}/>
           </${Card}>
         `}
         ${panels.mcps && html`
