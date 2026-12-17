@@ -43,6 +43,9 @@ var configKeys = []ConfigKey{
 			return "dark"
 		},
 		set: func(c *UserConfig, v any) { c.Theme = v.(string) }},
+	{Key: "palette", Section: "General", Label: "Palette", Help: "TUI colours; the theme key picks their dark or light variant", Type: "enum", Values: []string{PaletteTokyoNight, PaletteTokyoMono}, Aliases: []string{"ui.palette"},
+		get: func(c *UserConfig) any { return c.GetPalette() },
+		set: func(c *UserConfig, v any) { c.Palette = v.(string) }},
 	{Key: "default_tool", Section: "General", Label: "Default tool", Help: "Tool preselected for new sessions (empty = none)", Type: "string",
 		get: func(c *UserConfig) any { return c.DefaultTool },
 		set: func(c *UserConfig, v any) { c.DefaultTool = v.(string) }},

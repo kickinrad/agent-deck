@@ -19,15 +19,20 @@ const (
 // currentTheme holds the active theme (set at init)
 var currentTheme Theme = ThemeDark
 
-// Dark Theme - Tokyo Night
-var darkColors = struct {
+// paletteColors is every colour one variant (dark or light) of a palette sets.
+type paletteColors struct {
 	Bg, Surface, Border, Text, TextDim  lipgloss.Color
 	Accent, Purple, Cyan, Green, Yellow lipgloss.Color
 	Orange, Red, Comment                lipgloss.Color
-	// Brand mark dots (running, waiting, idle) for a dark terminal: the
-	// brand kit's values, with its fixed 256- and 16-colour fallbacks.
+	// MenuBg is the fill of floating menus, one step off Surface.
+	MenuBg lipgloss.Color
+	// Brand mark dots (running, waiting, idle): the brand kit's values for a
+	// dark or a light terminal, with its fixed 256- and 16-colour fallbacks.
 	BrandRunning, BrandWaiting, BrandIdle lipgloss.CompleteColor
-}{
+}
+
+// Dark Theme - Tokyo Night
+var darkColors = paletteColors{
 	Bg:      lipgloss.Color("#1a1b26"),
 	Surface: lipgloss.Color("#24283b"),
 	Border:  lipgloss.Color("#414868"),
@@ -41,6 +46,7 @@ var darkColors = struct {
 	Orange:  lipgloss.Color("#ff9e64"),
 	Red:     lipgloss.Color("#f7768e"),
 	Comment: lipgloss.Color("#787fa0"),
+	MenuBg:  lipgloss.Color("#292e42"),
 
 	BrandRunning: lipgloss.CompleteColor{TrueColor: "#5CC98F", ANSI256: "78", ANSI: "2"},
 	BrandWaiting: lipgloss.CompleteColor{TrueColor: "#E8B464", ANSI256: "179", ANSI: "3"},
@@ -48,13 +54,7 @@ var darkColors = struct {
 }
 
 // Light Theme - Tokyo Night Light variant
-var lightColors = struct {
-	Bg, Surface, Border, Text, TextDim  lipgloss.Color
-	Accent, Purple, Cyan, Green, Yellow lipgloss.Color
-	Orange, Red, Comment                lipgloss.Color
-	// Brand mark dots for a light terminal (darker, readable on white).
-	BrandRunning, BrandWaiting, BrandIdle lipgloss.CompleteColor
-}{
+var lightColors = paletteColors{
 	Bg:      lipgloss.Color("#d5d6db"),
 	Surface: lipgloss.Color("#e9e9ec"),
 	Border:  lipgloss.Color("#9699a3"),
@@ -68,10 +68,76 @@ var lightColors = struct {
 	Orange:  lipgloss.Color("#965027"),
 	Red:     lipgloss.Color("#8c4351"),
 	Comment: lipgloss.Color("#6a6d7c"),
+	MenuBg:  lipgloss.Color("#dcdde2"),
 
 	BrandRunning: lipgloss.CompleteColor{TrueColor: "#485E30", ANSI256: "64", ANSI: "2"},
 	BrandWaiting: lipgloss.CompleteColor{TrueColor: "#855710", ANSI256: "94", ANSI: "3"},
 	BrandIdle:    lipgloss.CompleteColor{TrueColor: "#5E6170", ANSI256: "60", ANSI: "0"},
+}
+
+// Tokyo Mono Night and Day: the web theme's values (design-tokens.css,
+// data-theme="tokyo-mono"), Tokyo Night's accents on neutral greys. Bg is the
+// kit's terminal background, so nothing painted with it reads as a box.
+var tokyoMonoNightColors = paletteColors{
+	Bg:      lipgloss.Color("#292929"),
+	Surface: lipgloss.Color("#333333"),
+	Border:  lipgloss.Color("#3d3d3d"),
+	Text:    lipgloss.Color("#d6d6d6"),
+	TextDim: lipgloss.Color("#adadad"),
+	Accent:  lipgloss.Color("#7aa2f7"),
+	Purple:  lipgloss.Color("#bb9af7"),
+	Cyan:    lipgloss.Color("#7dcfff"),
+	Green:   lipgloss.Color("#9ece6a"),
+	Yellow:  lipgloss.Color("#e0af68"),
+	Orange:  lipgloss.Color("#ff9e64"),
+	Red:     lipgloss.Color("#f79178"),
+	Comment: lipgloss.Color("#adadad"),
+	MenuBg:  lipgloss.Color("#3d3d3d"),
+
+	BrandRunning: darkColors.BrandRunning,
+	BrandWaiting: darkColors.BrandWaiting,
+	BrandIdle:    darkColors.BrandIdle,
+}
+
+var tokyoMonoDayColors = paletteColors{
+	Bg:      lipgloss.Color("#ffffff"),
+	Surface: lipgloss.Color("#ebebeb"),
+	Border:  lipgloss.Color("#d1d1d1"),
+	Text:    lipgloss.Color("#424242"),
+	TextDim: lipgloss.Color("#616161"),
+	Accent:  lipgloss.Color("#2e7de9"),
+	Purple:  lipgloss.Color("#9854f1"),
+	Cyan:    lipgloss.Color("#007197"),
+	Green:   lipgloss.Color("#587539"),
+	Yellow:  lipgloss.Color("#8c6c3e"),
+	Orange:  lipgloss.Color("#cf7b20"),
+	Red:     lipgloss.Color("#cb290d"),
+	Comment: lipgloss.Color("#616161"),
+	MenuBg:  lipgloss.Color("#e0e0e0"),
+
+	BrandRunning: lightColors.BrandRunning,
+	BrandWaiting: lightColors.BrandWaiting,
+	BrandIdle:    lightColors.BrandIdle,
+}
+
+// palettes maps each config palette to its dark and light variants.
+var palettes = map[string]struct{ dark, light *paletteColors }{
+	session.PaletteTokyoNight: {&darkColors, &lightColors},
+	session.PaletteTokyoMono:  {&tokyoMonoNightColors, &tokyoMonoDayColors},
+}
+
+// currentPalette is the palette InitTheme reads.
+var currentPalette = session.PaletteTokyoNight
+
+// SetPalette selects the palette for the next InitTheme call. An unknown name
+// selects Tokyo Night.
+func SetPalette(name string) {
+	themeMu.Lock()
+	defer themeMu.Unlock()
+	if _, ok := palettes[name]; !ok {
+		name = session.PaletteTokyoNight
+	}
+	currentPalette = name
 }
 
 // Active color variables (set by InitTheme)
@@ -89,6 +155,7 @@ var (
 	ColorOrange  lipgloss.Color
 	ColorRed     lipgloss.Color
 	ColorComment lipgloss.Color
+	ColorMenuBg  lipgloss.Color
 
 	// Brand mark dot colours (see RenderBrandMark).
 	ColorBrandRunning lipgloss.CompleteColor
@@ -105,43 +172,29 @@ var themeMu sync.RWMutex
 func InitTheme(theme string) {
 	themeMu.Lock()
 	defer themeMu.Unlock()
+	currentTheme = ThemeDark
+	colors := palettes[currentPalette].dark
 	if theme == "light" {
 		currentTheme = ThemeLight
-		ColorBg = lightColors.Bg
-		ColorSurface = lightColors.Surface
-		ColorBorder = lightColors.Border
-		ColorText = lightColors.Text
-		ColorTextDim = lightColors.TextDim
-		ColorAccent = lightColors.Accent
-		ColorPurple = lightColors.Purple
-		ColorCyan = lightColors.Cyan
-		ColorGreen = lightColors.Green
-		ColorYellow = lightColors.Yellow
-		ColorOrange = lightColors.Orange
-		ColorRed = lightColors.Red
-		ColorComment = lightColors.Comment
-		ColorBrandRunning = lightColors.BrandRunning
-		ColorBrandWaiting = lightColors.BrandWaiting
-		ColorBrandIdle = lightColors.BrandIdle
-	} else {
-		currentTheme = ThemeDark
-		ColorBg = darkColors.Bg
-		ColorSurface = darkColors.Surface
-		ColorBorder = darkColors.Border
-		ColorText = darkColors.Text
-		ColorTextDim = darkColors.TextDim
-		ColorAccent = darkColors.Accent
-		ColorPurple = darkColors.Purple
-		ColorCyan = darkColors.Cyan
-		ColorGreen = darkColors.Green
-		ColorYellow = darkColors.Yellow
-		ColorOrange = darkColors.Orange
-		ColorRed = darkColors.Red
-		ColorComment = darkColors.Comment
-		ColorBrandRunning = darkColors.BrandRunning
-		ColorBrandWaiting = darkColors.BrandWaiting
-		ColorBrandIdle = darkColors.BrandIdle
+		colors = palettes[currentPalette].light
 	}
+	ColorBg = colors.Bg
+	ColorSurface = colors.Surface
+	ColorBorder = colors.Border
+	ColorText = colors.Text
+	ColorTextDim = colors.TextDim
+	ColorAccent = colors.Accent
+	ColorPurple = colors.Purple
+	ColorCyan = colors.Cyan
+	ColorGreen = colors.Green
+	ColorYellow = colors.Yellow
+	ColorOrange = colors.Orange
+	ColorRed = colors.Red
+	ColorComment = colors.Comment
+	ColorMenuBg = colors.MenuBg
+	ColorBrandRunning = colors.BrandRunning
+	ColorBrandWaiting = colors.BrandWaiting
+	ColorBrandIdle = colors.BrandIdle
 	// Reinitialize styles with new colors
 	initStyles()
 }

@@ -3978,12 +3978,8 @@ func renderSurfaceBox(style lipgloss.Style, content string) string {
 // renderSuggestionsDropdown renders the path suggestions as a standalone block
 // for overlay positioning. Returns empty string if no suggestions to show.
 // dropdownMenuBg returns a slightly elevated background color for floating menus.
-// Dark theme: one step brighter than Surface. Light theme: one step darker.
 func dropdownMenuBg() lipgloss.Color {
-	if currentTheme == ThemeLight {
-		return lipgloss.Color("#dcdde2")
-	}
-	return lipgloss.Color("#292e42")
+	return ColorMenuBg
 }
 
 func (d *NewDialog) renderSuggestionsDropdown() string {

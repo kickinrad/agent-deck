@@ -91,6 +91,10 @@ type UserConfig struct {
 	// Theme sets the color scheme: "dark" (default), "light", or "system"
 	Theme string `toml:"theme,omitempty"`
 
+	// Palette sets the TUI's colours: "tokyo-night" (default) or "tokyo-mono".
+	// Theme still picks the dark or light variant.
+	Palette string `toml:"palette,omitempty"`
+
 	// Tools defines custom AI tool configurations
 	Tools map[string]ToolDef `toml:"tools,omitempty"`
 
@@ -5657,6 +5661,29 @@ func GetTheme() string {
 	default:
 		return "dark"
 	}
+}
+
+// Palette names accepted by the palette config key.
+const (
+	PaletteTokyoNight = "tokyo-night"
+	PaletteTokyoMono  = "tokyo-mono"
+)
+
+// GetPalette returns the configured TUI palette, defaulting to Tokyo Night.
+func GetPalette() string {
+	config, err := LoadUserConfig()
+	if err != nil || config == nil {
+		return PaletteTokyoNight
+	}
+	return config.GetPalette()
+}
+
+// GetPalette returns c's palette, defaulting to Tokyo Night.
+func (c *UserConfig) GetPalette() string {
+	if c.Palette == PaletteTokyoMono {
+		return PaletteTokyoMono
+	}
+	return PaletteTokyoNight
 }
 
 // ResolveTheme resolves the configured theme to "dark" or "light".
