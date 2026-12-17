@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/claude"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/ctxtext"
@@ -132,18 +133,6 @@ func (a *SessionAnalytics) TotalTokens() int {
 	return a.InputTokens + a.OutputTokens + a.CacheReadTokens + a.CacheWriteTokens + a.ThoughtsTokens + a.ToolTokens
 }
 
-var antigravityEffortSuffixes = []string{"-none", "-low", "-medium", "-high", "-xhigh", "-max"}
-
-func stripEffortSuffix(model string) string {
-	lower := strings.ToLower(model)
-	for _, suffix := range antigravityEffortSuffixes {
-		if strings.HasSuffix(lower, suffix) {
-			return model[:len(model)-len(suffix)]
-		}
-	}
-	return model
-}
-
 // resolvedWindow is the window before observed usage gets its say: the
 // AGENTDECK_CONTEXT_WINDOW override, then a harness-reported window, then
 // the Gemini or Claude model-id registry, then unknown.
@@ -160,7 +149,7 @@ func (a *SessionAnalytics) resolvedWindow() ctxinspect.WindowInfo {
 			Detail: "harness reported model_context_window",
 		}
 	}
-	base := stripEffortSuffix(strings.TrimSpace(a.Model))
+	base := costs.StripEffortSuffix(strings.TrimSpace(a.Model))
 	if lower := strings.ToLower(base); strings.HasPrefix(lower, "gemini") {
 		return ctxinspect.WindowInfo{
 			Tokens: GeminiContextWindowForModel(lower),

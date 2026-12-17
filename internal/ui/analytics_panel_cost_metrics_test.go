@@ -317,3 +317,25 @@ func TestAnalyticsPanel_AllFourCLIsUnifiedLayout(t *testing.T) {
 		})
 	}
 }
+
+func TestAnalyticsPanel_NoFabricatedSonnetCostForNonClaude(t *testing.T) {
+	for _, model := range []string{"gpt-5-codex", "gemini-4-neon-medium"} {
+		t.Run(model, func(t *testing.T) {
+			panel := NewAnalyticsPanel()
+			panel.SetSize(80, 30)
+			panel.SetDisplaySettings(allSectionsEnabled())
+			panel.SetAnalytics(&session.SessionAnalytics{
+				Model:                model,
+				InputTokens:          50_000,
+				OutputTokens:         10_000,
+				CurrentContextTokens: 50_000,
+				TotalTurns:           3,
+			})
+
+			view := ansi.Strip(panel.View())
+			if strings.Contains(view, "Estimated:") {
+				t.Errorf("%s with nil costMetrics must not fabricate a Sonnet estimate, got:\n%s", model, view)
+			}
+		})
+	}
+}

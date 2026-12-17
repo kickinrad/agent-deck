@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// forEachJSONLine calls fn with every non-empty line of the file at path.
-// Uses ReadBytes('\n') so long lines (e.g. Codex session_meta with full
-// instructions) never fail with bufio.ErrTooLong.
+// forEachJSONLine streams non-empty lines from path using readTranscriptLine so
+// corrupt or oversized lines are capped at maxTranscriptLineBytes instead of
+// causing unbounded allocations.
 func forEachJSONLine(path string, fn func(line []byte)) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -21,17 +21,19 @@ func forEachJSONLine(path string, fn func(line []byte)) error {
 	}
 	defer f.Close()
 
-	r := bufio.NewReaderSize(f, 64*1024)
+	r := bufio.NewReaderSize(f, transcriptReaderBufBytes)
 	for {
-		line, err := r.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			fn(line)
+		raw, _, tooLong, readErr := readTranscriptLine(r, maxTranscriptLineBytes)
+		if !tooLong {
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+				fn(trimmed)
+			}
 		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
 		}
 	}
 }

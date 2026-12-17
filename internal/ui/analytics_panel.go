@@ -112,7 +112,8 @@ func (p *AnalyticsPanel) View() string {
 	}
 
 	// Cost estimate (default: OFF)
-	hasCost := !hasTranscript || a.EstimatedCost > 0 || a.TotalTokens() > 0 ||
+	hasCost := !hasTranscript || a.EstimatedCost > 0 ||
+		(supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0) ||
 		(p.costMetrics != nil && p.costMetrics.CostMicrodollars > 0) || p.childrenCount > 0
 	if p.displaySettings.GetShowCost() && hasCost {
 		b.WriteString(p.renderCostFor(a, hasTranscript))
@@ -150,14 +151,6 @@ func analyticsFromCostMetrics(m *costs.SessionMetrics) *session.SessionAnalytics
 		StartTime:        m.FirstEventAt,
 		LastActive:       m.LastEventAt,
 	}
-}
-
-func (p *AnalyticsPanel) renderGeminiContextBar() string {
-	return p.renderContextBar()
-}
-
-func (p *AnalyticsPanel) renderGeminiTokens() string {
-	return p.renderTokens()
 }
 
 func (p *AnalyticsPanel) renderCostMetricsSummary() string {
@@ -239,11 +232,6 @@ func (p *AnalyticsPanel) renderParseGapWarningFor(a *session.SessionAnalytics) s
 	))
 }
 
-// renderContextBar renders the context bar for the current analytics session.
-func (p *AnalyticsPanel) renderContextBar() string {
-	return p.renderOccupancyBar(p.analytics.ContextUsage())
-}
-
 // renderOccupancyBar draws one context reading with its trust attached.
 //
 // Three shapes, because the denominator has three states (issue #2026):
@@ -311,11 +299,6 @@ func (p *AnalyticsPanel) renderOccupancyBar(u ctxinspect.Occupancy) string {
 	}
 	percentStyle := lipgloss.NewStyle().Foreground(barColor).Bold(true)
 	return fmt.Sprintf("%s [%s] %s%s", label, bar, percentStyle.Render(percentStr), suffix)
-}
-
-// renderTokens renders the token breakdown section for the current analytics.
-func (p *AnalyticsPanel) renderTokens() string {
-	return p.renderTokensFor(p.analytics)
 }
 
 func (p *AnalyticsPanel) renderTokensFor(a *session.SessionAnalytics) string {
@@ -498,10 +481,11 @@ func (p *AnalyticsPanel) renderCostFor(a *session.SessionAnalytics, hasTranscrip
 			}
 		}
 	} else {
-		// Calculate cost if not already set
+		// Use precomputed estimate, or fall back to default Sonnet pricing only
+		// for Claude/MiniMax/empty models so Codex/Antigravity sessions never
+		// display a fabricated Claude dollar figure when store metrics are absent.
 		cost := a.EstimatedCost
-		if cost == 0 && a.TotalTokens() > 0 {
-			// Use default Sonnet pricing
+		if cost == 0 && supportsDefaultSonnetEstimate(a.Model) && a.TotalTokens() > 0 {
 			cost = a.CalculateCost("default")
 		}
 
@@ -524,6 +508,13 @@ func (p *AnalyticsPanel) renderCostFor(a *session.SessionAnalytics, hasTranscrip
 	}
 
 	return b.String()
+}
+
+// supportsDefaultSonnetEstimate reports whether a model ID is eligible for the
+// legacy Claude Sonnet transcript cost fallback when store metrics are absent.
+func supportsDefaultSonnetEstimate(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "" || strings.HasPrefix(lower, "claude") || strings.HasPrefix(lower, "minimax")
 }
 
 type modelCostEntry struct {
