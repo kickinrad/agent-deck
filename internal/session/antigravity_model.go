@@ -21,31 +21,41 @@ func (i *Instance) applyAntigravityModel(model string) error {
 	if err := validateAntigravityModel(model); err != nil {
 		return err
 	}
-	base, err := antigravityCommandWithoutModel(i.antigravityCommand())
-	if err != nil {
-		return err
-	}
-	i.Command = base + " --model " + shellescape.Quote(model)
-	return nil
+	return i.setAntigravityFlag("--model", model)
 }
 
 // clearAntigravityModel removes --model from the launch command, so agy falls
 // back to the model chosen in its own /model menu.
 func (i *Instance) clearAntigravityModel() error {
-	if strings.TrimSpace(i.Command) == "" {
-		return nil
-	}
-	base, err := antigravityCommandWithoutModel(i.antigravityCommand())
-	if err != nil {
-		return err
-	}
-	i.Command = base
-	return nil
+	return i.setAntigravityFlag("--model", "")
 }
 
 // AntigravityLaunchModel returns the --model value of the session's launch
 // command, or "" when none is set.
 func (i *Instance) AntigravityLaunchModel() string {
+	return i.antigravityFlagValue("--model")
+}
+
+// setAntigravityFlag replaces flag's value on the launch command, or drops the
+// flag when value is empty. Callers validate value first.
+func (i *Instance) setAntigravityFlag(flag, value string) error {
+	if value == "" && strings.TrimSpace(i.Command) == "" {
+		return nil
+	}
+	base, err := antigravityCommandWithoutFlag(i.antigravityCommand(), flag)
+	if err != nil {
+		return err
+	}
+	if value != "" {
+		base += " " + flag + " " + shellescape.Quote(value)
+	}
+	i.Command = base
+	return nil
+}
+
+// antigravityFlagValue returns the last value of flag (`--flag v` or
+// `--flag=v`) on the session's launch command, or "" when none is set.
+func (i *Instance) antigravityFlagValue(flag string) string {
 	if i == nil || i.Tool != "antigravity" {
 		return ""
 	}
@@ -53,17 +63,17 @@ func (i *Instance) AntigravityLaunchModel() string {
 	if !ok {
 		return ""
 	}
-	model := ""
+	value := ""
 	for idx := 0; idx < len(tokens); idx++ {
 		switch tok := tokens[idx]; {
-		case tok == "--model" && idx+1 < len(tokens):
-			model = tokens[idx+1]
+		case tok == flag && idx+1 < len(tokens):
+			value = tokens[idx+1]
 			idx++
-		case strings.HasPrefix(tok, "--model="):
-			model = strings.TrimPrefix(tok, "--model=")
+		case strings.HasPrefix(tok, flag+"="):
+			value = strings.TrimPrefix(tok, flag+"=")
 		}
 	}
-	return model
+	return value
 }
 
 func validateAntigravityModel(model string) error {
@@ -84,13 +94,14 @@ func validateAntigravityModel(model string) error {
 	return nil
 }
 
-// antigravityCommandWithoutModel drops any --model flag from a plain agy
-// command. A command agent-deck cannot rewrite safely (shell syntax, or an
-// executable that is not agy) is refused: set --model in that command instead.
-func antigravityCommandWithoutModel(command string) (string, error) {
+// antigravityCommandWithoutFlag drops every flag (with its value) from a
+// plain agy command. A command agent-deck cannot rewrite safely (shell syntax,
+// or an executable that is not agy) is refused: set the flag in that command
+// instead.
+func antigravityCommandWithoutFlag(command, flag string) (string, error) {
 	trimmed := strings.TrimSpace(command)
 	if !antigravityBareLauncher(trimmed) {
-		return "", fmt.Errorf("cannot set a model on Antigravity command %q: put --model in the command itself", trimmed)
+		return "", fmt.Errorf("cannot set %s on Antigravity command %q: put it in the command itself", flag, trimmed)
 	}
 	tokens, ok := shellwords.Split(trimmed)
 	if !ok {
@@ -100,16 +111,16 @@ func antigravityCommandWithoutModel(command string) (string, error) {
 	kept := make([]string, 0, len(tokens))
 	for idx := 0; idx < len(tokens); idx++ {
 		tok := tokens[idx]
-		if idx > cmdStart && tok == "--model" {
+		if idx > cmdStart && tok == flag {
 			idx++ // skip paired value
 			continue
 		}
-		if idx > cmdStart && strings.HasPrefix(tok, "--model=") {
+		if idx > cmdStart && strings.HasPrefix(tok, flag+"=") {
 			continue
 		}
 		quoted, ok := quoteAntigravityToken(tok, true)
 		if !ok {
-			return "", fmt.Errorf("cannot rewrite Antigravity command %q: put --model in the command itself", trimmed)
+			return "", fmt.Errorf("cannot rewrite Antigravity command %q: put %s in the command itself", trimmed, flag)
 		}
 		kept = append(kept, quoted)
 	}

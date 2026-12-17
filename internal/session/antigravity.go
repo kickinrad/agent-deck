@@ -581,6 +581,15 @@ func (i *Instance) buildAntigravityResumeCommand() string {
 	return command
 }
 
+// antigravityLaunchPrefix is what every agy launch (start, restart, fork)
+// runs ahead of the agy command: the env sources, then the AGENTDECK_*
+// identity exported inline so hooks and a nested `agent-deck` inside agy
+// resolve this session and profile.
+func (i *Instance) antigravityLaunchPrefix() string {
+	return i.buildEnvSourceCommand() + fmt.Sprintf("AGENTDECK_INSTANCE_ID=%s AGENTDECK_TITLE=%s AGENTDECK_TOOL=%s AGENTDECK_PROFILE=%s ",
+		shellescape.Quote(i.ID), shellescape.Quote(i.Title), i.Tool, shellescape.Quote(sessionProfileEnvValue()))
+}
+
 func antigravityDataDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

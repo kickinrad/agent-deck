@@ -240,10 +240,16 @@ func isWakeableCodexTool(tool string) bool {
 	return tool == "codex"
 }
 
-// wakeNeedsDrainHint reports whether target has no prompt-time inbox drain
-// and is a harness that can run one when told: the codex tool.
+// wakeDrainHarness reports whether tool has no prompt-time inbox drain but
+// runs one when its wake line names it: the codex tool and Antigravity (agy).
+func wakeDrainHarness(tool string) bool {
+	return isWakeableCodexTool(tool) || tool == "antigravity"
+}
+
+// wakeNeedsDrainHint reports whether target's wake line must name the drain
+// command (wakeDrainHarness).
 func wakeNeedsDrainHint(target *Instance) bool {
-	return target != nil && isWakeableCodexTool(target.Tool)
+	return target != nil && wakeDrainHarness(target.Tool)
 }
 
 // wakeLineFor is the line typed into target's pane for message. A Codex
@@ -298,6 +304,11 @@ func wakeNeedsInputPrompt(target *Instance) bool {
 		return false
 	}
 	if IsCodexCompatible(target.Tool) && !IsClaudeCompatible(target.Tool) {
+		return true
+	}
+	// agy's sign-in and workspace-trust menus are idle too: the guard keeps a
+	// wake line out of them.
+	if target.Tool == "antigravity" {
 		return true
 	}
 	return IsClaudeCompatible(target.Tool) && !isConductorSession(target)

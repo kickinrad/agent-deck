@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	ConductorAgentClaude = "claude"
-	ConductorAgentCodex  = "codex"
-	ConductorAgentHermes = "hermes"
-	ConductorAgentPi     = "pi"
+	ConductorAgentClaude      = "claude"
+	ConductorAgentCodex       = "codex"
+	ConductorAgentHermes      = "hermes"
+	ConductorAgentPi          = "pi"
+	ConductorAgentAntigravity = "antigravity" // the Antigravity CLI, agy
 
 	ConductorSessionTitlePrefix     = "conductor-"
 	ConductorHeartbeatMessagePrefix = "Heartbeat:"
@@ -69,6 +70,13 @@ var conductorAgentSpecs = map[string]ConductorAgentSpec{
 		Agent:                  ConductorAgentPi,
 		DisplayName:            "Pi",
 		DefaultCommand:         "pi",
+		InstructionsFileName:   "AGENTS.md",
+		SupportsClearOnCompact: false,
+	},
+	ConductorAgentAntigravity: {
+		Agent:                  ConductorAgentAntigravity,
+		DisplayName:            "Antigravity",
+		DefaultCommand:         "agy",
 		InstructionsFileName:   "AGENTS.md",
 		SupportsClearOnCompact: false,
 	},
@@ -997,7 +1005,7 @@ func conductorPerNameTemplateFor(agent string) string {
 
 // previousConductorAgentSpec reports the spec of the agent a conductor is
 // being switched away from, but only when that agent writes the same
-// instructions file as the incoming spec (codex and pi both use AGENTS.md).
+// instructions file as the incoming spec (codex, pi and antigravity all use AGENTS.md).
 // Those are the cases where the incoming setup must replace the previous
 // agent's generated content instead of leaving it stale.
 func previousConductorAgentSpec(existing *ConductorMeta, spec ConductorAgentSpec) (ConductorAgentSpec, bool) {
@@ -1197,7 +1205,7 @@ func SetupConductorWithAgent(name, profile, agent string, heartbeatEnabled bool,
 		content := renderConductorInstructionsTemplate(perNameTemplate, name, profile, spec)
 		oldGenerations := renderConductorInstructionsGenerations(perNameTemplate, name, profile, spec)
 		// When the conductor is switching between two agents that share an
-		// instructions filename (codex and pi both read AGENTS.md), the sibling
+		// instructions filename (codex, pi and antigravity all read AGENTS.md), the sibling
 		// agent's generated content is replaceable too; otherwise it would be
 		// stranded under the new agent's name. Hand edits and symlinks stay.
 		if previousSpec, ok := previousConductorAgentSpec(existing, spec); ok {
@@ -1211,7 +1219,7 @@ func SetupConductorWithAgent(name, profile, agent string, heartbeatEnabled bool,
 	}
 	// Drop instructions files left behind by other agents. Keying off the
 	// filename rather than the agent name matters because agents can share one
-	// (codex and pi both read AGENTS.md): removing by agent would delete the
+	// (codex, pi and antigravity all read AGENTS.md): removing by agent would delete the
 	// file this run just wrote. Only untouched generated content is deleted; a
 	// hand-edited file is moved aside instead (#2435).
 	staleFiles := make(map[string]bool)

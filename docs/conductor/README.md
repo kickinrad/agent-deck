@@ -113,7 +113,7 @@ Format is freeform markdown; each entry is timestamped.
 
 ```bash
 # Create
-agent-deck conductor setup <name> [--description "..."] [--agent claude|codex|hermes|pi] \
+agent-deck conductor setup <name> [--description "..."] [--agent claude|codex|hermes|pi|antigravity] \
     [--heartbeat|--no-heartbeat] [--instructions-md path] [--policy-md path]
 # Re-running setup without --agent keeps the conductor's current agent.
 # Switching agents with --agent deletes the old agent's instructions file only

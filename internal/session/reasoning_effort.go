@@ -9,6 +9,8 @@ import (
 var (
 	claudeReasoningEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 	codexReasoningEfforts  = []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+	// agy --help: "Reasoning effort for the current CLI session (none|low|medium|high|xhigh|max)".
+	antigravityReasoningEfforts = []string{"none", "low", "medium", "high", "xhigh", "max"}
 )
 
 // LaunchReasoningEffortsForTool returns the supported per-session effort
@@ -79,6 +81,8 @@ func staticReasoningEffortsForTool(tool string) []string {
 		efforts = claudeReasoningEfforts
 	case IsCodexCompatible(tool):
 		efforts = codexReasoningEfforts
+	case tool == "antigravity":
+		efforts = antigravityReasoningEfforts
 	}
 	return append([]string(nil), efforts...)
 }
@@ -133,6 +137,8 @@ func (i *Instance) LaunchReasoningEffort() string {
 		if opts := i.GetCodexOptions(); opts != nil {
 			return strings.TrimSpace(opts.ReasoningEffort)
 		}
+	case i.Tool == "antigravity":
+		return i.antigravityFlagValue("--effort")
 	}
 	return ""
 }
@@ -169,6 +175,10 @@ func (i *Instance) ApplyLaunchReasoningEffort(effort string) error {
 		}
 		opts.ReasoningEffort = effort
 		return i.SetCodexOptions(opts)
+	case i.Tool == "antigravity":
+		// Like --model, the flag lives in the launch command, so restart and
+		// fork keep it.
+		return i.setAntigravityFlag("--effort", effort)
 	default:
 		return fmt.Errorf("reasoning effort is not supported for tool %q", i.Tool)
 	}
