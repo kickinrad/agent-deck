@@ -564,6 +564,7 @@ func (s *SettingsPanel) GetConfig() *session.UserConfig {
 
 	// Preserve original MCPs, Tools, and Docker settings.
 	if s.originalConfig != nil {
+		config.Palette = s.originalConfig.Palette
 		config.MCPs = s.originalConfig.MCPs
 		config.Tools = s.originalConfig.Tools
 		config.MCPPool = s.originalConfig.MCPPool
