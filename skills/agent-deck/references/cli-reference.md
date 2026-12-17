@@ -146,6 +146,7 @@ Both JSON forms always include `account`: the exact stored per-session slot, inc
 
 ```bash
 agent-deck remove <id|title> [--force]   # a session whose process is alive needs --force (exit 1 without), like session remove
+agent-deck remove <id|title> --prune-worktree   # also delete its git worktree if unused (kept by default)
 agent-deck rm  # Alias
 ```
 

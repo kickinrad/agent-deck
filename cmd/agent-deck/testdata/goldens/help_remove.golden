@@ -1,16 +1,18 @@
-Usage: agent-deck remove <id|title> [--force]
+Usage: agent-deck remove <id|title> [--force] [--prune-worktree]
 
-Remove a session by ID or title: kills its process, removes its
-worktree (unless another session still uses it) and deletes it from
-the registry. A session whose process is still alive (and that is not
-stopped or errored) is refused (exit 1) unless --force is given, the
-same guard as 'session remove'.
+Remove a session by ID or title: kills its process and deletes it from
+the registry. Its git worktree is kept unless --prune-worktree is given
+and no other session still uses it. A session whose process is still
+alive (and that is not stopped or errored) is refused (exit 1) unless
+--force is given, the same guard as 'session remove'.
 
 Options:
   -force
     	Kill and remove a session whose process is still alive (destructive)
   -json
     	Output as JSON
+  -prune-worktree
+    	Also remove the git worktree if no other session uses it (destructive)
   -q	Minimal output (short)
   -quiet
     	Minimal output

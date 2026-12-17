@@ -3772,15 +3772,16 @@ func handleRemove(profile string, args []string) {
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
 	force := fs.Bool("force", false, "Kill and remove a session whose process is still alive (destructive)")
+	pruneWorktree := fs.Bool("prune-worktree", false, "Also remove the git worktree if no other session uses it (destructive)")
 
 	fs.Usage = func() {
-		fmt.Println("Usage: agent-deck remove <id|title> [--force]")
+		fmt.Println("Usage: agent-deck remove <id|title> [--force] [--prune-worktree]")
 		fmt.Println()
-		fmt.Println("Remove a session by ID or title: kills its process, removes its")
-		fmt.Println("worktree (unless another session still uses it) and deletes it from")
-		fmt.Println("the registry. A session whose process is still alive (and that is not")
-		fmt.Println("stopped or errored) is refused (exit 1) unless --force is given, the")
-		fmt.Println("same guard as 'session remove'.")
+		fmt.Println("Remove a session by ID or title: kills its process and deletes it from")
+		fmt.Println("the registry. Its git worktree is kept unless --prune-worktree is given")
+		fmt.Println("and no other session still uses it. A session whose process is still")
+		fmt.Println("alive (and that is not stopped or errored) is refused (exit 1) unless")
+		fmt.Println("--force is given, the same guard as 'session remove'.")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -3865,23 +3866,12 @@ func handleRemove(profile string, args []string) {
 	// this removal was never allowed to touch.
 	_ = inst.RetireServiceUnit(serviceUnitOwnership)
 
-	// Preserve a worktree when its session may still be running or another
-	// profile may still use it (#1449).
-	worktreeKept := false
-	if inst.IsWorktree() {
-		worktreeKept, _ = keepWorktreeAfterStop(inst, instances, newWorktreeRemovalGuard(profile), stopErr, false, *jsonOutput)
-	}
-	if inst.IsWorktree() && !worktreeKept {
-		if backend, err := detectAndCreateBackend(inst.WorktreeRepoRoot); err == nil {
-			if err := backend.RemoveWorktree(inst.WorktreePath, false); err != nil {
-				if !*jsonOutput {
-					fmt.Printf("Warning: failed to remove worktree: %v\n", err)
-				}
-			}
-			_ = backend.PruneWorktrees()
-		} else if !*jsonOutput {
-			fmt.Printf("Warning: failed to initialize VCS for worktree cleanup: %v\n", err)
-		}
+	// The worktree may hold uncommitted work, so it is deleted only on
+	// --prune-worktree, and then only when its session is stopped and no
+	// other session or profile still uses it (#1449).
+	worktreeKept := inst.IsWorktree()
+	if *pruneWorktree {
+		worktreeKept, _ = pruneSessionWorktree(inst, instances, newWorktreeRemovalGuard(profile), stopErr, false, *jsonOutput)
 	}
 
 	// Rebuild instance list without the deleted session and persist groups.
@@ -3921,7 +3911,7 @@ func handleRemove(profile string, args []string) {
 			"title":         removedTitle,
 			"removed":       true,
 			"profile":       storage.Profile(),
-			"worktree_kept": worktreeKept, // another session still uses it
+			"worktree_kept": worktreeKept,
 		},
 	)
 }
