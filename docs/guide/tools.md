@@ -129,8 +129,8 @@ Default is `false`: agent-deck never touches `settings.json` for this. When on, 
 
 Track token usage and costs across all your AI agent sessions in real-time.
 
-- **Automatic collection** — Claude Code hook integration reads transcript files on each turn. Gemini/Codex/MiniMax support via output parsing (untested)
-- **15 models priced** — Claude Opus 4.6/4.7, Sonnet 4.6, Haiku 4.5, Gemini Pro/Flash, GPT-4o/4.1, o3, o4-mini, MiniMax M3/M2.7/M2.7-highspeed/M2.5/M2.5-highspeed with daily price refresh
+- **Automatic collection** — Claude Code hook integration reads transcript files on each turn. Gemini/Codex/MiniMax support via output parsing (untested). Antigravity (agy) usage is read from each model step in its `transcript.jsonl` step log, with the effort suffix (`-high`, `-low`, ...) dropped from the model ID for pricing
+- **28 models priced** — Claude Fable 5/5.1/5.2, Opus 4.6/4.7/5.5, Sonnet 4.6/5/5.5, Haiku 4.5/5.5, Gemini 4 Carbon/Neon/Hydrogen, Gemini 2.5 Pro/Flash, GPT-6 Sol, GPT-6.3 Astra, GPT-5.6 Terra, GPT-4o/4.1, o3, o4-mini, MiniMax M3/M2.7/M2.7-highspeed/M2.5/M2.5-highspeed, with a daily refresh of the pricing cache
 - **TUI dashboard** — press `$` to view today/week/month costs, top sessions, model breakdown
 - **Web dashboard** — `/costs` page with Chart.js charts, group drill-down, session detail views, SSE live updates
 - **Budget limits** — configurable daily/weekly/monthly/per-group/per-session limits with 80% warning and 100% hard stop (untested)

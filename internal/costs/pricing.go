@@ -56,40 +56,66 @@ func usdToMicro(usd float64) int64 {
 	return int64(math.Round(usd * 1_000_000))
 }
 
-func priceFromUSD(input, output, cacheRead, cacheWrite float64) ModelPrice {
+func (m pricingCacheModel) price() ModelPrice {
 	return ModelPrice{
-		InputPerMtokMicro:      usdToMicro(input),
-		OutputPerMtokMicro:     usdToMicro(output),
-		CacheReadPerMtokMicro:  usdToMicro(cacheRead),
-		CacheWritePerMtokMicro: usdToMicro(cacheWrite),
+		InputPerMtokMicro:      usdToMicro(m.InputPerMtok),
+		OutputPerMtokMicro:     usdToMicro(m.OutputPerMtok),
+		CacheReadPerMtokMicro:  usdToMicro(m.CacheReadPerMtok),
+		CacheWritePerMtokMicro: usdToMicro(m.CacheWritePerMtok),
 	}
+}
+
+// defaultPrices is the built-in price table in USD per million tokens: the
+// Pricer's last fallback and what the Fetcher writes to pricing.json. Cache
+// writes are the 5-minute rate; a zero rate means the provider bills none.
+var defaultPrices = map[string]pricingCacheModel{
+	// Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
+	// (writes 1.25x input; Haiku 5.5 at its rate for prompts up to 100K).
+	"claude-fable-5-2":  {InputPerMtok: 8, OutputPerMtok: 40, CacheReadPerMtok: 0.20, CacheWritePerMtok: 10},
+	"claude-fable-5-1":  {InputPerMtok: 10, OutputPerMtok: 50, CacheReadPerMtok: 0.25, CacheWritePerMtok: 12.50},
+	"claude-fable-5":    {InputPerMtok: 10, OutputPerMtok: 50, CacheReadPerMtok: 1, CacheWritePerMtok: 12.50},
+	"claude-opus-5-5":   {InputPerMtok: 4, OutputPerMtok: 20, CacheReadPerMtok: 0.20, CacheWritePerMtok: 5},
+	"claude-opus-4-7":   {InputPerMtok: 5, OutputPerMtok: 25, CacheReadPerMtok: 0.50, CacheWritePerMtok: 6.25},
+	"claude-opus-4-6":   {InputPerMtok: 5, OutputPerMtok: 25, CacheReadPerMtok: 0.50, CacheWritePerMtok: 6.25},
+	"claude-sonnet-5-5": {InputPerMtok: 2, OutputPerMtok: 10, CacheReadPerMtok: 0.10, CacheWritePerMtok: 2.50},
+	"claude-sonnet-5":   {InputPerMtok: 2, OutputPerMtok: 10, CacheReadPerMtok: 0.20, CacheWritePerMtok: 2.50},
+	"claude-sonnet-4-6": {InputPerMtok: 3, OutputPerMtok: 15, CacheReadPerMtok: 0.30, CacheWritePerMtok: 3.75},
+	"claude-haiku-5-5":  {InputPerMtok: 0.10, OutputPerMtok: 0.50, CacheReadPerMtok: 0.01, CacheWritePerMtok: 0.125},
+	"claude-haiku-4-5":  {InputPerMtok: 1, OutputPerMtok: 5, CacheReadPerMtok: 0.10, CacheWritePerMtok: 1.25},
+	// Google: https://aistudio.google.com/docs/pricing (paid tier; Gemini 4
+	// caching is implicit, with no write charge).
+	"gemini-4-carbon":   {InputPerMtok: 4, OutputPerMtok: 20, CacheReadPerMtok: 0.20},
+	"gemini-4-neon":     {InputPerMtok: 3, OutputPerMtok: 15, CacheReadPerMtok: 0.15},
+	"gemini-4-hydrogen": {InputPerMtok: 1.50, OutputPerMtok: 7.50, CacheReadPerMtok: 0.075},
+	"gemini-2.5-pro":    {InputPerMtok: 1.25, OutputPerMtok: 10},
+	"gemini-2.5-flash":  {InputPerMtok: 0.15, OutputPerMtok: 0.60},
+	// OpenAI: https://developers.openai.com/api/docs/pricing (standard tier,
+	// prompts up to 272K tokens; cache writes are free).
+	"gpt-6.3-astra": {InputPerMtok: 8, OutputPerMtok: 40, CacheReadPerMtok: 0.40},
+	"gpt-6-sol":     {InputPerMtok: 2, OutputPerMtok: 10, CacheReadPerMtok: 0.20},
+	"gpt-5.6-terra": {InputPerMtok: 2, OutputPerMtok: 12, CacheReadPerMtok: 0.20},
+	"gpt-4o":        {InputPerMtok: 2.50, OutputPerMtok: 10},
+	"gpt-4.1":       {InputPerMtok: 2, OutputPerMtok: 8},
+	"o3":            {InputPerMtok: 2, OutputPerMtok: 8},
+	"o4-mini":       {InputPerMtok: 1.10, OutputPerMtok: 4.40},
+	// MiniMax: https://www.minimaxi.com/en/pricing
+	"MiniMax-M3":             {InputPerMtok: 0.60, OutputPerMtok: 2.40, CacheReadPerMtok: 0.12},
+	"MiniMax-M2.7":           {InputPerMtok: 0.30, OutputPerMtok: 1.20, CacheReadPerMtok: 0.06, CacheWritePerMtok: 0.375},
+	"MiniMax-M2.7-highspeed": {InputPerMtok: 0.35, OutputPerMtok: 1.40},
+	"MiniMax-M2.5":           {InputPerMtok: 0.50, OutputPerMtok: 2},
+	"MiniMax-M2.5-highspeed": {InputPerMtok: 0.15, OutputPerMtok: 0.60},
 }
 
 // NewPricer creates a Pricer with hardcoded defaults and optional overrides.
 func NewPricer(cfg PricerConfig) *Pricer {
 	p := &Pricer{
-		defaults: map[string]ModelPrice{
-			// Anthropic rates: https://docs.anthropic.com/en/docs/about-claude/pricing
-			"claude-opus-4-7":   priceFromUSD(5.0, 25.0, 0.50, 6.25),
-			"claude-opus-4-6":   priceFromUSD(5.0, 25.0, 0.50, 6.25),
-			"claude-sonnet-4-6": priceFromUSD(3.0, 15.0, 0.30, 3.75),
-			"claude-haiku-4-5":  priceFromUSD(1.0, 5.0, 0.10, 1.25),
-			"gemini-2.5-pro":    priceFromUSD(1.25, 10.0, 0, 0),
-			"gemini-2.5-flash":  priceFromUSD(0.15, 0.60, 0, 0),
-			"gpt-4o":            priceFromUSD(2.50, 10.0, 0, 0),
-			"gpt-4.1":           priceFromUSD(2.0, 8.0, 0, 0),
-			"o3":                priceFromUSD(2.0, 8.0, 0, 0),
-			"o4-mini":           priceFromUSD(1.10, 4.40, 0, 0),
-			// MiniMax models (https://www.minimaxi.com/en/pricing)
-			"MiniMax-M3":             priceFromUSD(0.60, 2.40, 0.12, 0),
-			"MiniMax-M2.7":           priceFromUSD(0.30, 1.20, 0.06, 0.375),
-			"MiniMax-M2.7-highspeed": priceFromUSD(0.35, 1.40, 0, 0),
-			"MiniMax-M2.5":           priceFromUSD(0.50, 2.00, 0, 0),
-			"MiniMax-M2.5-highspeed": priceFromUSD(0.15, 0.60, 0, 0),
-		},
+		defaults:  make(map[string]ModelPrice, len(defaultPrices)),
 		cached:    make(map[string]ModelPrice),
 		overrides: make(map[string]ModelPrice),
 		cachePath: cfg.CachePath,
+	}
+	for model, m := range defaultPrices {
+		p.defaults[model] = m.price()
 	}
 
 	for model, ov := range cfg.Overrides {
@@ -121,12 +147,7 @@ func (p *Pricer) LoadCache() error {
 	p.cacheTime = cf.FetchedAt
 	p.cached = make(map[string]ModelPrice, len(cf.Models))
 	for model, m := range cf.Models {
-		p.cached[model] = ModelPrice{
-			InputPerMtokMicro:      usdToMicro(m.InputPerMtok),
-			OutputPerMtokMicro:     usdToMicro(m.OutputPerMtok),
-			CacheReadPerMtokMicro:  usdToMicro(m.CacheReadPerMtok),
-			CacheWritePerMtokMicro: usdToMicro(m.CacheWritePerMtok),
-		}
+		p.cached[model] = m.price()
 	}
 	return nil
 }
