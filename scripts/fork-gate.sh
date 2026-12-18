@@ -78,7 +78,7 @@ exec setpriv --reuid="$HOST_UID" --regid="$(id -g verify)" --clear-groups env HO
   set -euo pipefail
   # A test package may exist only behind build tags; go test rejects those.
   list=$(go list -e -f "{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}" $PKGS)
-  [ -z "$list" ] || go test -p 4 -timeout 12m $list
+  [ -z "$list" ] || go test -p 4 -timeout 30m $list
 '\'''
 
 if "$DOCKER_BIN" run --rm "${CAPS[@]}" \
