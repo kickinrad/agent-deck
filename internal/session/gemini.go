@@ -261,6 +261,7 @@ func UpdateGeminiAnalyticsFromDisk(projectPath, sessionID string, analytics *Gem
 	analytics.ReportedTotalTokens = 0
 	analytics.CurrentContextTokens = 0
 	analytics.CurrentContextCachedTokens = 0
+	analytics.PeakContextTokens = 0
 	analytics.TotalTurns = 0
 	analytics.Model = ""
 	for _, msg := range session.Messages {
@@ -278,6 +279,9 @@ func UpdateGeminiAnalyticsFromDisk(projectPath, sessionID string, analytics *Gem
 			// of that same number, tracked alongside it rather than added to it.
 			analytics.CurrentContextTokens = msg.Tokens.Input
 			analytics.CurrentContextCachedTokens = msg.Tokens.Cached
+			if msg.Tokens.Input > analytics.PeakContextTokens {
+				analytics.PeakContextTokens = msg.Tokens.Input
+			}
 
 			// Extract model from the last gemini message that has one
 			if msg.Model != "" {

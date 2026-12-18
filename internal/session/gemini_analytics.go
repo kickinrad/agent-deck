@@ -33,6 +33,10 @@ type GeminiSessionAnalytics struct {
 	// from cache on that same turn.
 	CurrentContextCachedTokens int `json:"current_context_cached_tokens"`
 
+	// PeakContextTokens is the largest prompt input seen across turns in the
+	// session file.
+	PeakContextTokens int `json:"peak_context_tokens,omitempty"`
+
 	// Session metrics
 	TotalTurns int           `json:"total_turns"`
 	Duration   time.Duration `json:"duration"`
@@ -171,6 +175,10 @@ func (a *GeminiSessionAnalytics) ToSessionAnalytics() *SessionAnalytics {
 	if model == "" {
 		model = "default"
 	}
+	peak := a.PeakContextTokens
+	if peak == 0 {
+		peak = a.CurrentContextTokens
+	}
 	return &SessionAnalytics{
 		InputTokens:          a.InputTokens,
 		OutputTokens:         a.OutputTokens,
@@ -180,7 +188,7 @@ func (a *GeminiSessionAnalytics) ToSessionAnalytics() *SessionAnalytics {
 		ReportedTotalTokens:  a.ReportedTotalTokens,
 		CacheIncludedInInput: true,
 		CurrentContextTokens: a.CurrentContextTokens,
-		PeakContextTokens:    a.CurrentContextTokens,
+		PeakContextTokens:    peak,
 		TotalTurns:           a.TotalTurns,
 		Duration:             a.Duration,
 		StartTime:            a.StartTime,

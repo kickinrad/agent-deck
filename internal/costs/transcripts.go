@@ -85,17 +85,25 @@ type antigravityStep struct {
 // (gemini-4-hydrogen-high); the price and context window belong to the base model.
 var antigravityEffortSuffixes = []string{"-none", "-low", "-medium", "-high", "-xhigh", "-max"}
 
+// SplitEffortSuffix splits a trailing Antigravity reasoning-effort suffix
+// (case-insensitively) from a model ID, returning the base model and lowercase
+// effort level. When no known effort suffix is present, effort is "".
+func SplitEffortSuffix(model string) (base, effort string) {
+	lower := strings.ToLower(model)
+	for _, suffix := range antigravityEffortSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return model[:len(model)-len(suffix)], suffix[1:]
+		}
+	}
+	return model, ""
+}
+
 // StripEffortSuffix removes a trailing Antigravity reasoning-effort suffix
 // (case-insensitively) so callers resolve pricing and context windows on the
 // base model ID.
 func StripEffortSuffix(model string) string {
-	lower := strings.ToLower(model)
-	for _, suffix := range antigravityEffortSuffixes {
-		if strings.HasSuffix(lower, suffix) {
-			return model[:len(model)-len(suffix)]
-		}
-	}
-	return model
+	base, _ := SplitEffortSuffix(model)
+	return base
 }
 
 // ScanAntigravityUsage returns one usage record per PLANNER_RESPONSE step

@@ -62,6 +62,10 @@ type SessionAnalytics struct {
 	// Model ID from the last assistant message (e.g. "claude-opus-4-6")
 	Model string `json:"model,omitempty"`
 
+	// Effort is the reasoning effort level recorded by the harness, if any
+	// (e.g. "medium", "high"). Empty when the CLI does not record effort.
+	Effort string `json:"effort,omitempty"`
+
 	// Subagents
 	Subagents []SubagentInfo `json:"subagents"`
 
