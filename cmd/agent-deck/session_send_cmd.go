@@ -752,6 +752,18 @@ func handleSessionSend(profile string, args []string) {
 			sendRes.draftSaved)
 	}
 
+	// A socket write is never acknowledged in-band. Claude does record the
+	// message in its transcript under the frame's msg_id, so read that back
+	// (bounded; --no-wait reads once) to say truthfully whether it landed. A
+	// miss leaves the send unconfirmed, never failed or resent.
+	if sendRes.transport == "socket" && trackTurn {
+		receiptPath, receiptCursor := turnPath, turnCursor
+		if receiptPath == "" {
+			receiptPath, _ = inst.GetJSONLPathChecked(instances)
+		}
+		sendRes = confirmSocketReceipt(sendRes, session.TurnQuery{Path: receiptPath, Cursor: receiptCursor}, socketReceiptWindow(*noWait), awaitSocketReceipt)
+	}
+
 	sendData := sendSuccessData(inst, message, sendRes, *wait)
 	sendData["tagged"] = tagged
 	if session.IsCodexCompatible(inst.Tool) {
@@ -831,7 +843,7 @@ func handleSessionSend(profile string, args []string) {
 			// verification can: the write completed, and Claude's inbox says
 			// nothing back (maintainer review of #2100).
 			if sendRes.transport == "socket" {
-				summary = fmt.Sprintf("Wrote message to '%s' inbox (unacknowledged: Claude's inbox never confirms delivery)", inst.Title)
+				summary = socketSendSummary(inst.Title, sendRes)
 			}
 			out.Success(summary, sendData)
 			if journalSendOutcome(sendRes.delivery, nil) != health.SendConfirmed {
@@ -855,7 +867,7 @@ func handleSessionSend(profile string, args []string) {
 		// JSON --wait suppressed the eager ack, so emit its single result here.
 		fmt.Fprintln(os.Stderr, sendSkippedWaitWarning(inst.Title, skippedOutcome))
 		if *jsonOutput {
-			out.Success(fmt.Sprintf("Wrote message to '%s' inbox (unacknowledged)", inst.Title), sendData)
+			out.Success(socketSendSummary(inst.Title, sendRes), sendData)
 		}
 		recordSendEventOnce()
 		return
@@ -1334,6 +1346,10 @@ type sendDeliveryResult struct {
 	// the socket write happened (socket transport only), from a status probe
 	// taken immediately before the write.
 	targetBusyAtSend bool
+	// socketAcknowledged reports that Claude's transcript holds this socket
+	// message's msg_id: the out-of-band receipt the socket never sends in-band.
+	// Never set by the write itself, only by confirmSocketReceipt.
+	socketAcknowledged bool
 	// busyProbeFailed reports that the same probe could read no status at
 	// all, so busyness is unknown. Kept separate from targetBusyAtSend:
 	// both make --wait decline to wait, but only one of them is a fact about
@@ -1391,10 +1407,13 @@ func (r sendDeliveryResult) jsonFields() map[string]interface{} {
 		fields["confirmation"] = deliveryConfirmation(r.delivery)
 	}
 	if r.transport == "socket" {
-		// Claude's inbox never confirms delivery in-band, so nothing can
-		// flip this today. The field exists so a caller can distinguish
-		// "written, unconfirmed" from a future receipt path that confirms.
-		fields["acknowledged"] = false
+		// Claude's socket never confirms in-band. acknowledged turns true
+		// only when Claude's transcript holds this message's msg_id
+		// (confirmSocketReceipt), which also makes confirmation "confirmed".
+		fields["acknowledged"] = r.socketAcknowledged
+		if r.socketAcknowledged {
+			fields["confirmation"] = send.ConfirmationConfirmed
+		}
 		// Each surfaced only when true: absence is the common case and
 		// carries no information. They are mutually exclusive — a probe
 		// that failed established nothing about the target.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -404,6 +405,57 @@ func executeSocketSend(
 		return sendDeliveryResult{delivery: deliverySocketWriteFailed, transport: "socket"}, err
 	}
 	return sendDeliveryResult{delivery: deliveryQueuedSocket, transport: "socket", socketMsgID: msgID}, nil
+}
+
+// socketReceiptWindowDefault bounds how long a default or --wait socket send
+// waits for Claude to record the message before reporting it unconfirmed. An
+// idle target records it at once; a target mid-turn may take it up only at the
+// next boundary, and the send must not hang on that.
+const socketReceiptWindowDefault = 3 * time.Second
+
+// socketReceiptWindow is the receipt wait for one send: --no-wait reads the
+// transcript once and never waits.
+func socketReceiptWindow(noWait bool) time.Duration {
+	if noWait {
+		return 0
+	}
+	return socketReceiptWindowDefault
+}
+
+// confirmSocketReceipt turns a committed socket write into a confirmed one when
+// Claude's transcript holds the message's msg_id. Claude's socket never answers
+// in-band, so this out-of-band read is the only truthful confirmation. It never
+// changes res.delivery and never triggers a resend: a missing record, a missing
+// transcript path or an unreadable transcript all leave the send unconfirmed,
+// not failed.
+func confirmSocketReceipt(
+	res sendDeliveryResult,
+	q session.TurnQuery,
+	window time.Duration,
+	await func(session.TurnQuery, time.Duration) (bool, error),
+) sendDeliveryResult {
+	if res.transport != "socket" || res.socketMsgID == "" || q.Path == "" {
+		return res
+	}
+	q.MsgID = res.socketMsgID
+	q.ReceiptOnly = true
+	if received, err := await(q, window); err == nil && received {
+		res.socketAcknowledged = true
+	}
+	return res
+}
+
+// awaitSocketReceipt is confirmSocketReceipt's real awaiter.
+func awaitSocketReceipt(q session.TurnQuery, window time.Duration) (bool, error) {
+	return session.AwaitSocketReceipt(q, window, 100*time.Millisecond)
+}
+
+// socketSendSummary is the human line for a socket send.
+func socketSendSummary(title string, res sendDeliveryResult) string {
+	if res.socketAcknowledged {
+		return fmt.Sprintf("Delivered message to '%s' (confirmed: it is in the session's transcript)", title)
+	}
+	return fmt.Sprintf("Wrote message to '%s' inbox (unconfirmed: not in its transcript yet; it takes the message up at the next turn boundary)", title)
 }
 
 // busyProbeResult is the outcome of the pre-write busy probe. It is

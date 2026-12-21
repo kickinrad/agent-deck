@@ -45,6 +45,9 @@ type TurnQuery struct {
 	MsgID     string
 	Cursor    int64
 	NotBefore time.Time
+	// ReceiptOnly makes MsgID the only match, so a record with the same text
+	// but another origin cannot stand in for a socket message's receipt.
+	ReceiptOnly bool
 }
 
 // ErrTurnResponseIncomplete is returned by AwaitTurnResponse together with the
@@ -199,7 +202,11 @@ func scanTurn(q TurnQuery, cursor int64, matchPrompt bool) (TurnIdentity, int64,
 			continue
 		}
 		body, human := humanPrompt(rec)
-		sent := !matchPrompt || promptMatches(body, want) || (q.MsgID != "" && rec.Origin.MsgID == q.MsgID)
+		byMsgID := q.MsgID != "" && rec.Origin.MsgID == q.MsgID
+		sent := byMsgID
+		if !q.ReceiptOnly {
+			sent = !matchPrompt || promptMatches(body, want) || byMsgID
+		}
 		if !human || !sent || recordTooOld(rec, q.NotBefore) {
 			continue
 		}
@@ -239,6 +246,29 @@ func AwaitTurnIdentity(q TurnQuery, timeout, poll time.Duration) (TurnIdentity, 
 // Cursor, NotBefore, complete-record and UUID guards still apply.
 func AwaitObservedTurn(q TurnQuery, timeout, poll time.Duration) (TurnIdentity, error) {
 	return awaitTurn(q, timeout, poll, false)
+}
+
+// AwaitSocketReceipt reports whether Claude has durably recorded the socket
+// message q.MsgID, searching from q.Cursor. Claude's socket never answers, but
+// it writes the message into the conversation transcript as a user record
+// stamped with the frame's msg_id on origin; that record is the receipt. It
+// waits up to window (a window of 0 is one read, no waiting) and reports
+// false, with no error, when the record has not appeared: that is "not yet
+// confirmed", never a delivery failure. An error means the transcript could
+// not be trusted (it is shorter than the pre-send cursor).
+func AwaitSocketReceipt(q TurnQuery, window, poll time.Duration) (bool, error) {
+	q.ReceiptOnly = true
+	if window <= 0 {
+		_, _, found, err := scanTurnIdentity(q, q.Cursor)
+		return found, err
+	}
+	if _, err := awaitTurn(q, window, poll, true); err != nil {
+		if errors.Is(err, ErrTranscriptTruncated) {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 func awaitTurn(q TurnQuery, timeout, poll time.Duration, matchPrompt bool) (TurnIdentity, error) {

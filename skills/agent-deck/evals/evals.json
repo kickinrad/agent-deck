@@ -5114,7 +5114,7 @@
     {
       "id": 197,
       "prompt": "I set send_transport = \"auto\". A `session send --json` to a Claude session came back with delivery queued_socket and submitted false. Did it fail, and will agent-deck retry it over tmux keystrokes?",
-      "expected_output": "Not a failure: queued_socket means the bytes were written to Claude's messaging socket, but Claude's inbox sends no acknowledgement, so nothing confirms acceptance (submitted/acknowledged false). Once a socket write starts it is never retried on tmux, even on failure, to avoid double delivery; the tmux fallback happens only when a check fails before any byte is written.",
+      "expected_output": "Not a failure: queued_socket means the bytes were written to Claude's messaging socket. The socket sends no acknowledgement, so agent-deck reads the target's transcript for the message's msg_id; found sets acknowledged true and confirmation confirmed, otherwise acknowledged stays false and confirmation unknown (submitted stays false). Once a socket write starts it is never retried on tmux, even on failure, to avoid double delivery; the tmux fallback happens only when a check fails before any byte is written.",
       "files": [],
       "area": "core",
       "promises": [
