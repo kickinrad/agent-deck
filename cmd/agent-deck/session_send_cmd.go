@@ -666,8 +666,25 @@ func handleSessionSend(profile string, args []string) {
 		ledgerReq = session.SpoolCommsSend(ledgerSender, inst.ID, message, ledgerSendVia(inst), "")
 	}
 	sendRes, sendErr := performSend(inst, tmuxSess, message, *noWait || busyAcceptsInput, tun, sendTransportValue, *wait, hookStatus, nil, nil)
+	// A socket write is never acknowledged in-band. Claude does record the
+	// message in its transcript under the frame's msg_id, so read that back
+	// (bounded; --no-wait reads once) before anything reports this send's
+	// outcome. A miss leaves it unconfirmed, never failed or resent. The read
+	// spends the --timeout that --wait and --stream share, so its deadline is
+	// kept for the reply phases below.
+	var receiptDeadline time.Time
+	if sendErr == nil && sendRes.transport == "socket" && trackTurn {
+		if (*wait || *stream) && *timeout > 0 {
+			receiptDeadline = budget.completionDeadline()
+		}
+		receiptPath, receiptCursor := turnPath, turnCursor
+		if receiptPath == "" {
+			receiptPath, _ = inst.GetJSONLPathChecked(instances)
+		}
+		sendRes = confirmSocketReceipt(sendRes, session.TurnQuery{Path: receiptPath, Cursor: receiptCursor}, socketReceiptWindow(*noWait, receiptDeadline), awaitSocketReceipt)
+	}
 	if ledgerReq != "" {
-		session.SpoolCommsDelivery(ledgerSender, inst.ID, ledgerReq, ledgerDeliveryState(sendRes.delivery, sendErr), sendRes.transport, ledgerDeliveryReason(sendErr), false)
+		session.SpoolCommsDelivery(ledgerSender, inst.ID, ledgerReq, ledgerDeliveryState(sendRes, sendErr), sendRes.transport, ledgerDeliveryReason(sendErr), false)
 	}
 	// Computed now (accurate ack_ms), journaled after the verdict at every
 	// exit path below — never before it, per the same rule applied to
@@ -831,10 +848,10 @@ func handleSessionSend(profile string, args []string) {
 			// verification can: the write completed, and Claude's inbox says
 			// nothing back (maintainer review of #2100).
 			if sendRes.transport == "socket" {
-				summary = fmt.Sprintf("Wrote message to '%s' inbox (unacknowledged: Claude's inbox never confirms delivery)", inst.Title)
+				summary = socketSendSummary(inst.Title, sendRes)
 			}
 			out.Success(summary, sendData)
-			if journalSendOutcome(sendRes.delivery, nil) != health.SendConfirmed {
+			if sendRes.journalOutcome(nil) != health.SendConfirmed {
 				out.QuietNotice(summary)
 			}
 			recordSendEventOnce()
@@ -849,13 +866,16 @@ func handleSessionSend(profile string, args []string) {
 	// identity, observing completion, and reading the reply. Each phase gets
 	// what is left, never a fresh copy (PR #2043 round 2).
 	waitDeadline := budget.completionDeadline()
+	if !receiptDeadline.IsZero() {
+		waitDeadline = receiptDeadline
+	}
 
 	if skippedOutcome != "" {
 		// Refuse attribution before waiting for any transcript path or turn.
 		// JSON --wait suppressed the eager ack, so emit its single result here.
 		fmt.Fprintln(os.Stderr, sendSkippedWaitWarning(inst.Title, skippedOutcome))
 		if *jsonOutput {
-			out.Success(fmt.Sprintf("Wrote message to '%s' inbox (unacknowledged)", inst.Title), sendData)
+			out.Success(socketSendSummary(inst.Title, sendRes), sendData)
 		}
 		recordSendEventOnce()
 		return
@@ -1334,6 +1354,10 @@ type sendDeliveryResult struct {
 	// the socket write happened (socket transport only), from a status probe
 	// taken immediately before the write.
 	targetBusyAtSend bool
+	// socketAcknowledged reports that Claude's transcript holds this socket
+	// message's msg_id: the out-of-band receipt the socket never sends in-band.
+	// Never set by the write itself, only by confirmSocketReceipt.
+	socketAcknowledged bool
 	// busyProbeFailed reports that the same probe could read no status at
 	// all, so busyness is unknown. Kept separate from targetBusyAtSend:
 	// both make --wait decline to wait, but only one of them is a fact about
@@ -1391,10 +1415,13 @@ func (r sendDeliveryResult) jsonFields() map[string]interface{} {
 		fields["confirmation"] = deliveryConfirmation(r.delivery)
 	}
 	if r.transport == "socket" {
-		// Claude's inbox never confirms delivery in-band, so nothing can
-		// flip this today. The field exists so a caller can distinguish
-		// "written, unconfirmed" from a future receipt path that confirms.
-		fields["acknowledged"] = false
+		// Claude's socket never confirms in-band. acknowledged turns true
+		// only when Claude's transcript holds this message's msg_id
+		// (confirmSocketReceipt), which also makes confirmation "confirmed".
+		fields["acknowledged"] = r.socketAcknowledged
+		if r.socketAcknowledged {
+			fields["confirmation"] = send.ConfirmationConfirmed
+		}
 		// Each surfaced only when true: absence is the common case and
 		// carries no information. They are mutually exclusive — a probe
 		// that failed established nothing about the target.

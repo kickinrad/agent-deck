@@ -235,14 +235,15 @@ func journalSendOutcome(delivery string, sendErr error) string {
 
 // sendEventDetail computes one send's journal detail. ack_ms is only known
 // for a confirmed send: the time from the first byte to the observed
-// acceptance. Computed once, right after performSend returns, so the moved
+// acceptance. Computed once, right after performSend returns and any socket
+// receipt is read, so the moved
 // journal write (recordSendEvent, run after the verdict) still measures the
 // real send latency rather than however long the verdict took to print.
 //
 // The detail also says who sent what (issue #2481): see sendJournalMeta.
 // All additive keys: a reader that predates them ignores them.
 func sendEventDetail(res sendDeliveryResult, sendErr error, sentAt time.Time, meta sendJournalMeta) map[string]any {
-	outcome := journalSendOutcome(res.delivery, sendErr)
+	outcome := res.journalOutcome(sendErr)
 	detail := map[string]any{"outcome": outcome, "delivery": res.delivery, "transport": res.transport}
 	if outcome == health.SendConfirmed {
 		detail["ack_ms"] = health.Milliseconds(time.Since(sentAt))

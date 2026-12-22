@@ -90,8 +90,8 @@ func ledgerSendVia(inst *session.Instance) string {
 // ledgerDeliveryState maps a send's delivery classification onto the
 // ledger's delivery states: landed (submission confirmed), typed (sent,
 // landing not observed), failed.
-func ledgerDeliveryState(delivery string, sendErr error) string {
-	switch journalSendOutcome(delivery, sendErr) {
+func ledgerDeliveryState(res sendDeliveryResult, sendErr error) string {
+	switch res.journalOutcome(sendErr) {
 	case health.SendConfirmed:
 		return comms.StateLanded
 	case health.SendUnconfirmed:
