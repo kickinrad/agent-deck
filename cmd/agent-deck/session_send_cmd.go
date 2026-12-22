@@ -666,8 +666,25 @@ func handleSessionSend(profile string, args []string) {
 		ledgerReq = session.SpoolCommsSend(ledgerSender, inst.ID, message, ledgerSendVia(inst), "")
 	}
 	sendRes, sendErr := performSend(inst, tmuxSess, message, *noWait || busyAcceptsInput, tun, sendTransportValue, *wait, hookStatus, nil, nil)
+	// A socket write is never acknowledged in-band. Claude does record the
+	// message in its transcript under the frame's msg_id, so read that back
+	// (bounded; --no-wait reads once) before anything reports this send's
+	// outcome. A miss leaves it unconfirmed, never failed or resent. The read
+	// spends the --timeout that --wait and --stream share, so its deadline is
+	// kept for the reply phases below.
+	var receiptDeadline time.Time
+	if sendErr == nil && sendRes.transport == "socket" && trackTurn {
+		if (*wait || *stream) && *timeout > 0 {
+			receiptDeadline = budget.completionDeadline()
+		}
+		receiptPath, receiptCursor := turnPath, turnCursor
+		if receiptPath == "" {
+			receiptPath, _ = inst.GetJSONLPathChecked(instances)
+		}
+		sendRes = confirmSocketReceipt(sendRes, session.TurnQuery{Path: receiptPath, Cursor: receiptCursor}, socketReceiptWindow(*noWait, receiptDeadline), awaitSocketReceipt)
+	}
 	if ledgerReq != "" {
-		session.SpoolCommsDelivery(ledgerSender, inst.ID, ledgerReq, ledgerDeliveryState(sendRes.delivery, sendErr), sendRes.transport, ledgerDeliveryReason(sendErr), false)
+		session.SpoolCommsDelivery(ledgerSender, inst.ID, ledgerReq, ledgerDeliveryState(sendRes, sendErr), sendRes.transport, ledgerDeliveryReason(sendErr), false)
 	}
 	// Computed now (accurate ack_ms), journaled after the verdict at every
 	// exit path below — never before it, per the same rule applied to
@@ -752,18 +769,6 @@ func handleSessionSend(profile string, args []string) {
 			sendRes.draftSaved)
 	}
 
-	// A socket write is never acknowledged in-band. Claude does record the
-	// message in its transcript under the frame's msg_id, so read that back
-	// (bounded; --no-wait reads once) to say truthfully whether it landed. A
-	// miss leaves the send unconfirmed, never failed or resent.
-	if sendRes.transport == "socket" && trackTurn {
-		receiptPath, receiptCursor := turnPath, turnCursor
-		if receiptPath == "" {
-			receiptPath, _ = inst.GetJSONLPathChecked(instances)
-		}
-		sendRes = confirmSocketReceipt(sendRes, session.TurnQuery{Path: receiptPath, Cursor: receiptCursor}, socketReceiptWindow(*noWait), awaitSocketReceipt)
-	}
-
 	sendData := sendSuccessData(inst, message, sendRes, *wait)
 	sendData["tagged"] = tagged
 	if session.IsCodexCompatible(inst.Tool) {
@@ -846,7 +851,7 @@ func handleSessionSend(profile string, args []string) {
 				summary = socketSendSummary(inst.Title, sendRes)
 			}
 			out.Success(summary, sendData)
-			if journalSendOutcome(sendRes.delivery, nil) != health.SendConfirmed {
+			if sendRes.journalOutcome(nil) != health.SendConfirmed {
 				out.QuietNotice(summary)
 			}
 			recordSendEventOnce()
@@ -861,6 +866,9 @@ func handleSessionSend(profile string, args []string) {
 	// identity, observing completion, and reading the reply. Each phase gets
 	// what is left, never a fresh copy (PR #2043 round 2).
 	waitDeadline := budget.completionDeadline()
+	if !receiptDeadline.IsZero() {
+		waitDeadline = receiptDeadline
+	}
 
 	if skippedOutcome != "" {
 		// Refuse attribution before waiting for any transcript path or turn.

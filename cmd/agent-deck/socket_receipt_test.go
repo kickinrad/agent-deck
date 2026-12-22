@@ -1,10 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/comms"
+	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
@@ -72,11 +79,79 @@ func TestConfirmSocketReceipt_NoTranscriptPathIsUnknown(t *testing.T) {
 }
 
 func TestSocketReceiptWindow(t *testing.T) {
-	if got := socketReceiptWindow(true); got != 0 {
-		t.Fatalf("--no-wait window = %s, want 0 (one read, no waiting)", got)
+	cases := []struct {
+		name     string
+		noWait   bool
+		deadline time.Time
+		min, max time.Duration
+	}{
+		{"--no-wait reads once", true, time.Time{}, 0, 0},
+		{"default waits the fixed window", false, time.Time{}, socketReceiptWindowDefault, socketReceiptWindowDefault},
+		{"a distant deadline keeps the window", false, time.Now().Add(time.Hour), socketReceiptWindowDefault, socketReceiptWindowDefault},
+		{"a near deadline caps the window", false, time.Now().Add(time.Second), 0, time.Second},
+		{"a passed deadline reads once", false, time.Now().Add(-time.Second), 0, 0},
+		{"--no-wait with a deadline still reads once", true, time.Now().Add(time.Hour), 0, 0},
 	}
-	if got := socketReceiptWindow(false); got <= 0 || got > 5*time.Second {
-		t.Fatalf("default window = %s, want a short bounded wait", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := socketReceiptWindow(tc.noWait, tc.deadline); got < tc.min || got > tc.max {
+				t.Fatalf("window = %s, want %s..%s", got, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+// A confirmed socket send is a confirmed send everywhere: --quiet stays silent
+// and `session metrics` counts it confirmed with its ack time.
+func TestSessionSendSocketReceipt_QuietAndMetrics(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	home, env := launchSocketFixture(t, "receipt")
+	out, stderr, code := runAgentDeckEnv(t, home, "", env, "session", "send", "socket-wait",
+		"--no-tag", "-q", "--timeout", "30s", "reply ok")
+	if code != 0 || strings.TrimSpace(out+stderr) != "" {
+		t.Fatalf("confirmed -q send must be silent: %d %q %q", code, out, stderr)
+	}
+	out, stderr, code = runAgentDeckEnv(t, home, "", env, "session", "metrics", "socket-wait", "--json", "--since", "1h")
+	if code != 0 {
+		t.Fatalf("metrics failed: %d %s %s", code, out, stderr)
+	}
+	var metrics struct {
+		Sends struct {
+			Confirmed   int      `json:"confirmed"`
+			Unconfirmed int      `json:"unconfirmed"`
+			AckP50      *float64 `json:"ack_p50_ms"`
+		} `json:"sends"`
+	}
+	if err := json.Unmarshal([]byte(out), &metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.Sends.Confirmed != 1 || metrics.Sends.Unconfirmed != 0 || metrics.Sends.AckP50 == nil {
+		t.Fatalf("sends = %s, want one confirmed with an ack time", out)
+	}
+}
+
+// The receipt wait spends the shared --timeout; it is not added to it. The
+// readiness wait already used part of the 4s here, so what is left after the
+// write is under 3s; an uncapped window ends 3s or more after the frame.
+func TestSessionSendSocketWait_ReceiptWindowWithinTimeout(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux unavailable")
+	}
+	home, env := launchSocketFixture(t, "silent")
+	out, stderr, code := runAgentDeckEnv(t, home, "", env, "session", "send", "socket-wait",
+		"--no-tag", "--wait", "--timeout", "4s", "--json", "reply ok")
+	finished := time.Now()
+	if code != 1 {
+		t.Fatalf("an unanswered --wait must time out: %d %s %s", code, out, stderr)
+	}
+	info, err := os.Stat(filepath.Join(home, "socket-wait-frame"))
+	if err != nil {
+		t.Fatalf("fixture did not receive the message: %v (%s %s)", err, out, stderr)
+	}
+	if elapsed := finished.Sub(info.ModTime()); elapsed > 2800*time.Millisecond {
+		t.Fatalf("--timeout 4s ran %s after the message was written", elapsed)
 	}
 }
 
@@ -97,6 +172,34 @@ func TestSendDeliveryResult_JSONFields_SocketReceipt(t *testing.T) {
 	failed := sendDeliveryResult{delivery: deliverySocketWriteFailed, transport: "socket"}.jsonFields()
 	if failed["acknowledged"] != false || failed["confirmation"] != "failed" {
 		t.Fatalf("failed fields = %v/%v; want false, failed", failed["acknowledged"], failed["confirmation"])
+	}
+}
+
+// The metrics journal and the comms ledger both read a confirmed socket send as
+// confirmed; an unconfirmed or failed one keeps its old outcome.
+func TestSocketReceiptOutcome(t *testing.T) {
+	acked := socketRes()
+	acked.socketAcknowledged = true
+	cases := []struct {
+		name        string
+		res         sendDeliveryResult
+		err         error
+		wantJournal string
+		wantLedger  string
+	}{
+		{"receipt read", acked, nil, health.SendConfirmed, comms.StateLanded},
+		{"no receipt", socketRes(), nil, health.SendUnconfirmed, comms.StateTyped},
+		{"write failed", sendDeliveryResult{delivery: deliverySocketWriteFailed, transport: "socket"}, errors.New("boom"), health.SendFailed, comms.StateFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.res.journalOutcome(tc.err); got != tc.wantJournal {
+				t.Fatalf("journal = %q, want %q", got, tc.wantJournal)
+			}
+			if got := ledgerDeliveryState(tc.res, tc.err); got != tc.wantLedger {
+				t.Fatalf("ledger = %q, want %q", got, tc.wantLedger)
+			}
+		})
 	}
 }
 

@@ -32,63 +32,15 @@ func TestSessionSendSocketWaitPeerReply(t *testing.T) {
 				// out). The 300ms modes stay serial: they time the wait.
 				t.Parallel()
 			}
-			// Short HOME keeps the Unix socket below the platform path limit.
-			home, err := os.MkdirTemp("", "socket-wait-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(home) })
-			config := filepath.Join(home, ".config", "agent-deck")
-			binDir := filepath.Join(home, "bin")
-			tmuxDir := filepath.Join(home, "tmux")
-			for _, dir := range []string{config, binDir, tmuxDir} {
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// The fixture never draws Claude's "Resume from summary" picker, so
-			// launch would poll 3s for it on every mode; this test is about
-			// the socket wait, not the picker (covered by its own tests).
-			cfg := "send_transport = 'auto'\n\n[claude]\nauto_resume_summary = false\n"
-			if err := os.WriteFile(filepath.Join(config, "config.toml"), []byte(cfg), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			shim := "#!/bin/sh\nexec \"$SOCKET_WAIT_TEST_BINARY\" -test.run=^TestSocketWaitClaudeFixture$ -- \"$@\" 2>\"$HOME/socket-wait-helper.stderr\"\n"
-			if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(shim), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			env := []string{
-				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-				// A reused tmux server retains the first launch's environment.
-				// Each fixture needs its own HOME, helper and mode in that env.
-				"TMUX_TMPDIR=" + tmuxDir,
-				"SOCKET_WAIT_TEST_BINARY=" + os.Args[0], "SOCKET_WAIT_FIXTURE=" + mode,
-				"AGENT_DECK_TASK6_HELPER_PROCESS=1",
-			}
-			out, stderr, code := runAgentDeckEnv(t, home, "", env, "launch", home,
-				"--title", "socket-wait", "--cmd", "claude", "--no-parent", "--no-wait", "--no-assert-done", "--json")
-			if code != 0 {
-				t.Fatalf("fixture launch failed: %d %s %s", code, out, stderr)
-			}
-			t.Cleanup(func() { runAgentDeckEnv(t, home, "", env, "session", "stop", "socket-wait") })
-			deadline := time.Now().Add(10 * time.Second)
-			for {
-				if _, err := os.Stat(filepath.Join(home, "socket-wait-ready")); err == nil {
-					break
-				}
-				if time.Now().After(deadline) {
-					diagnostic, _ := os.ReadFile(filepath.Join(home, "socket-wait-helper.stderr"))
-					t.Fatalf("fixture did not publish its verified socket record: helper stderr=%s", diagnostic)
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			out, stderr, code = runAgentDeckEnv(t, home, "", env, "session", "send", "socket-wait",
+			home, env := launchSocketFixture(t, mode)
+			out, stderr, code := runAgentDeckEnv(t, home, "", env, "session", "send", "socket-wait",
 				"--no-tag", "--no-wait", "--wait", "--timeout", budget, "--json", "reply ok")
 			finished := time.Now()
 			t.Logf("send exit=%d stdout=%s stderr=%s", code, out, stderr)
 			// Busy waits may return before the receiver flushes its frame marker.
-			deadline = time.Now().Add(time.Second)
+			deadline := time.Now().Add(time.Second)
 			var frame []byte
+			var err error
 			for {
 				frame, err = os.ReadFile(filepath.Join(home, "socket-wait-frame"))
 				if err == nil || time.Now().After(deadline) {
@@ -133,6 +85,63 @@ func TestSessionSendSocketWaitPeerReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// launchSocketFixture launches a "socket-wait" session whose claude is
+// TestSocketWaitClaudeFixture in the given mode, with send_transport = auto.
+func launchSocketFixture(t *testing.T, mode string) (string, []string) {
+	t.Helper()
+	// Short HOME keeps the Unix socket below the platform path limit.
+	home, err := os.MkdirTemp("", "socket-wait-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	config := filepath.Join(home, ".config", "agent-deck")
+	binDir := filepath.Join(home, "bin")
+	tmuxDir := filepath.Join(home, "tmux")
+	for _, dir := range []string{config, binDir, tmuxDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The fixture never draws Claude's "Resume from summary" picker, so
+	// launch would poll 3s for it on every mode; this test is about
+	// the socket wait, not the picker (covered by its own tests).
+	cfg := "send_transport = 'auto'\n\n[claude]\nauto_resume_summary = false\n"
+	if err := os.WriteFile(filepath.Join(config, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shim := "#!/bin/sh\nexec \"$SOCKET_WAIT_TEST_BINARY\" -test.run=^TestSocketWaitClaudeFixture$ -- \"$@\" 2>\"$HOME/socket-wait-helper.stderr\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		// A reused tmux server retains the first launch's environment.
+		// Each fixture needs its own HOME, helper and mode in that env.
+		"TMUX_TMPDIR=" + tmuxDir,
+		"SOCKET_WAIT_TEST_BINARY=" + os.Args[0], "SOCKET_WAIT_FIXTURE=" + mode,
+		"AGENT_DECK_TASK6_HELPER_PROCESS=1",
+	}
+	out, stderr, code := runAgentDeckEnv(t, home, "", env, "launch", home,
+		"--title", "socket-wait", "--cmd", "claude", "--no-parent", "--no-wait", "--no-assert-done", "--json")
+	if code != 0 {
+		t.Fatalf("fixture launch failed: %d %s %s", code, out, stderr)
+	}
+	t.Cleanup(func() { runAgentDeckEnv(t, home, "", env, "session", "stop", "socket-wait") })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(home, "socket-wait-ready")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			diagnostic, _ := os.ReadFile(filepath.Join(home, "socket-wait-helper.stderr"))
+			t.Fatalf("fixture did not publish its verified socket record: helper stderr=%s", diagnostic)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return home, env
 }
 
 // The helper is only the external paid tool; every parent assertion invokes
@@ -212,6 +221,12 @@ func TestSocketWaitClaudeFixture(t *testing.T) {
 		}
 	}
 	paint(mode == "busy")
+	// These two are sent to without --no-wait, so the readiness wait must see
+	// a composer drawn the way Claude draws it, between two borders.
+	if mode == "receipt" || mode == "silent" {
+		rule := strings.Repeat("─", 40)
+		fmt.Printf("\x1b[2J\x1b[HClaude Code\n%s\n❯ \n%s\n", rule, rule)
+	}
 	if err := os.WriteFile(filepath.Join(home, "socket-wait-ready"), []byte("ready"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +242,18 @@ func TestSocketWaitClaudeFixture(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "socket-wait-frame"), line, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if mode != "dropped" && mode != "busy" {
+	// receipt: record the message under the frame's msg_id, as Claude does.
+	// silent: take the frame and record nothing.
+	if mode == "receipt" {
+		var sent struct {
+			MsgID string `json:"msg_id"`
+		}
+		if err := json.Unmarshal(line, &sent); err != nil || sent.MsgID == "" {
+			t.Fatalf("frame carries no msg_id: %s %v", line, err)
+		}
+		appendJSONL(t, transcript, fmt.Sprintf(`{"type":"user","uuid":"peer-user","sessionId":%q,"timestamp":%q,"isMeta":true,"origin":{"kind":"peer","msg_id":%q},"message":{"role":"user","content":"Another Claude session sent a message:\nreply ok"}}`, sid, time.Now().UTC().Format(time.RFC3339Nano), sent.MsgID))
+	}
+	if mode != "dropped" && mode != "busy" && mode != "receipt" && mode != "silent" {
 		if mode == "late-turn" {
 			time.Sleep(200 * time.Millisecond)
 		}

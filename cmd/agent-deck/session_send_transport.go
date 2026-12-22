@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
@@ -414,12 +415,27 @@ func executeSocketSend(
 const socketReceiptWindowDefault = 3 * time.Second
 
 // socketReceiptWindow is the receipt wait for one send: --no-wait reads the
-// transcript once and never waits.
-func socketReceiptWindow(noWait bool) time.Duration {
+// transcript once and never waits. deadline is the end of the --timeout that
+// --wait and --stream share with this wait, zero when there is none; the window
+// never runs past it.
+func socketReceiptWindow(noWait bool, deadline time.Time) time.Duration {
 	if noWait {
 		return 0
 	}
-	return socketReceiptWindowDefault
+	if deadline.IsZero() {
+		return socketReceiptWindowDefault
+	}
+	return max(0, min(socketReceiptWindowDefault, time.Until(deadline)))
+}
+
+// journalOutcome is journalSendOutcome for a whole result: a socket write whose
+// receipt was read back is a confirmed send, although its delivery value still
+// names only the write.
+func (r sendDeliveryResult) journalOutcome(sendErr error) string {
+	if sendErr == nil && r.socketAcknowledged {
+		return health.SendConfirmed
+	}
+	return journalSendOutcome(r.delivery, sendErr)
 }
 
 // confirmSocketReceipt turns a committed socket write into a confirmed one when
