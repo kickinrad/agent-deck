@@ -133,7 +133,7 @@ func handleTriggersList(profile string, args []string) {
 	sessionRef := fs.String("session", "", "What wakes this session (id or title)")
 	kind := fs.String("kind", "", "Only this kind (launchd, systemd, cron, watcher, heartbeat, channel, interval, session, ssh, cli, job)")
 	healthFlag := fs.String("health", "", "Only this health (ok, failing, dead-target, never-fired, unknown) or problems")
-	all := fs.Bool("all", false, "Also show session-to-session and shell (cli) senders")
+	all := fs.Bool("all", false, "Also show session-to-session, shell (cli) and retired systemd senders")
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck triggers [list] [--host H|all] [--session S] [--kind K] [--health H|problems] [--all] [--json]")
 		fmt.Println()

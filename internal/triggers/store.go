@@ -136,7 +136,9 @@ func Load(db *statedb.StateDB, resolve Resolver, host string, now time.Time) ([]
 	if err != nil {
 		return nil, err
 	}
-	return Build(rows, stats, resolve, host, now), nil
+	views := Build(rows, stats, resolve, host, now)
+	markRetired(views, host)
+	return views, nil
 }
 
 // SetMute mutes (until > now) or unmutes (zero) a trigger and publishes it.
