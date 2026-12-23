@@ -52,6 +52,12 @@ Session-to-session sends (`session:<id>`) and a person typing at a shell
 (`cli`) are recorded too, but they are messages, not triggers: they show only
 with `--all`.
 
+A sender inferred from a systemd user unit is retired once systemd reports the
+unit `not-found` (a finished transient unit, or a removed one). A retired row
+leaves the list and the badge, shows only with `--all` (`"retired": true`) and
+keeps its fire log. Rows you labeled with `--source`, and rows systemd cannot
+answer for, are never retired.
+
 ## Commands
 
 | Command | What it does |
@@ -104,8 +110,8 @@ exit 2 (`NOT_FOUND`), like an unknown session.
 ```
 
 Every key is always present, empty (`""`) when unknown, except `last_fire`
-(omitted when the trigger never fired) and `muted_until` (omitted when not
-muted); `noop_share_24h` is `null` without fires in the last 24 h. `verb` is
+(omitted when the trigger never fired), `muted_until` (omitted when not
+muted) and `retired` (omitted unless true); `noop_share_24h` is `null` without fires in the last 24 h. `verb` is
 `""` when the scan could not read it, `target.as_written` is `""` when the
 target is held in a variable the scan could not resolve. `paused` is always `false`: agent-deck never pauses host jobs. All
 fields are additive; readers ignore keys they do not know.

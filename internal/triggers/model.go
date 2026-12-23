@@ -43,8 +43,8 @@ type Target struct {
 }
 
 // View is one trigger in `triggers --json` (docs: CONTRACT in #2702).
-// Every key is always present (empty when unknown) except last_fire and
-// muted_until, which are omitted, and noop_share_24h, which is null.
+// Every key is always present (empty when unknown) except last_fire,
+// muted_until and retired, which are omitted, and noop_share_24h, which is null.
 type View struct {
 	ID           string     `json:"id"`
 	Host         string     `json:"host"`
@@ -66,6 +66,9 @@ type View struct {
 	MutedUntil   *time.Time `json:"muted_until,omitempty"`
 	Paused       bool       `json:"paused"`
 	Runnable     bool       `json:"runnable"`
+	// Retired marks an inferred systemd sender whose unit is gone (see Load);
+	// lists and badges leave it out unless All.
+	Retired bool `json:"retired,omitempty"`
 
 	// firesBySession is the 24 h fire count per receiving session id; it
 	// feeds the reverse view and the row badge.
@@ -192,7 +195,7 @@ type Filter struct {
 	Kind      string
 	Health    string // a health value, or "problems"
 	SessionID string // reverse view: what wakes this session
-	All       bool   // include session and cli senders
+	All       bool   // include session, cli and retired senders
 }
 
 // Apply returns the matching views, sorted by host, kind and source (the
@@ -201,6 +204,9 @@ func (f Filter) Apply(in []View) []View {
 	var out []View
 	for _, v := range in {
 		if !f.All && !v.IsTriggerKind() && f.Kind != v.Kind {
+			continue
+		}
+		if !f.All && v.Retired {
 			continue
 		}
 		if f.Kind != "" && v.Kind != f.Kind {
@@ -248,7 +254,7 @@ type Badge struct {
 func Badges(views []View) map[string]Badge {
 	out := map[string]Badge{}
 	for _, v := range views {
-		if !v.IsTriggerKind() {
+		if !v.IsTriggerKind() || v.Retired {
 			continue
 		}
 		seen := map[string]bool{}
