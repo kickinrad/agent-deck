@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // NtfyAdapter implements WatcherAdapter by subscribing to an ntfy topic via
@@ -18,6 +19,7 @@ import (
 // backoff on disconnection and resumes from the last received message ID.
 type NtfyAdapter struct {
 	server string       // ntfy server URL (e.g., "https://ntfy.sh")
+	alias  string       // watcher name; events carry it in place of the topic
 	topic  string       // topic name
 	token  string       // optional ntfy access token, sent as a Bearer header
 	client *http.Client // HTTP client for requests
@@ -39,7 +41,7 @@ type ntfyMessage struct {
 	ID      string   `json:"id"`
 	Time    int64    `json:"time"`
 	Event   string   `json:"event"` // "open", "keepalive", "message"
-	Topic   string   `json:"topic"`
+	Topic   string   `json:"topic,omitempty"`
 	Message string   `json:"message"`
 	Title   string   `json:"title"`
 	Tags    []string `json:"tags"`
@@ -64,6 +66,7 @@ func (a *NtfyAdapter) Setup(_ context.Context, config AdapterConfig) error {
 	}
 	a.server = strings.TrimRight(a.server, "/")
 	a.token = config.Settings["token"]
+	a.alias = config.Name
 	warnPublicNtfyTopic("ntfy", a.server, a.topic, a.token)
 
 	// Streaming client: no timeout on body reads (context handles cancellation).
@@ -184,7 +187,15 @@ func (a *NtfyAdapter) streamOnce(ctx context.Context, events chan<- Event) (time
 			continue // skip "open" and "keepalive" events
 		}
 
-		// Normalize to Event
+		// Normalize to Event. The topic is a bearer capability and anyone who
+		// holds it chooses the text, so the topic never leaves the adapter
+		// and the text is bounded.
+		msg.Topic = ""
+		msg.Title = a.sanitize(msg.Title, ntfyMaxTitleRunes)
+		msg.Message = a.sanitize(msg.Message, ntfyMaxBodyRunes)
+		for i := range msg.Tags {
+			msg.Tags[i] = a.sanitize(msg.Tags[i], ntfyMaxTitleRunes)
+		}
 		subject := msg.Title
 		if subject == "" {
 			subject = firstLine(msg.Message, 200)
@@ -192,14 +203,18 @@ func (a *NtfyAdapter) streamOnce(ctx context.Context, events chan<- Event) (time
 		if subject == "" {
 			subject = "ntfy notification"
 		}
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			continue
+		}
 
 		evt := Event{
 			Source:     "ntfy",
-			Sender:     fmt.Sprintf("ntfy:%s@%s", a.topic, host),
+			Sender:     fmt.Sprintf("ntfy:%s@%s", a.alias, host),
 			Subject:    subject,
 			Body:       msg.Message,
 			Timestamp:  time.Unix(msg.Time, 0),
-			RawPayload: json.RawMessage(append([]byte(nil), scanner.Bytes()...)),
+			RawPayload: raw,
 			Cursor:     msg.ID,
 		}
 
@@ -242,6 +257,28 @@ func (a *NtfyAdapter) HealthCheck() error {
 		return errors.New("ntfy stream stopped receiving frames")
 	}
 	return nil
+}
+
+// Caps on the text of one ntfy message, in runes.
+const (
+	ntfyMaxTitleRunes = 200
+	ntfyMaxBodyRunes  = 2000
+)
+
+// sanitize hides the topic, drops control characters other than newline and
+// tab, and cuts s to maxRunes.
+func (a *NtfyAdapter) sanitize(s string, maxRunes int) string {
+	s = strings.ReplaceAll(s, a.topic, "[topic]")
+	s = strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			return -1
+		}
+		return r
+	}, s)
+	if runes := []rune(s); len(runes) > maxRunes {
+		s = string(runes[:maxRunes])
+	}
+	return s
 }
 
 // hostFromURL extracts the hostname from a URL string (e.g., "ntfy.sh" from

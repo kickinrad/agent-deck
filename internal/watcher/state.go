@@ -36,6 +36,17 @@ type WatcherState struct {
 	ReplayFrom time.Time `json:"replay_from,omitzero"`
 }
 
+// healthWindowCap is how many probe samples state.json keeps.
+const healthWindowCap = 64
+
+// LastProbe is when the engine last health-checked the adapter; zero if never.
+func (s *WatcherState) LastProbe() time.Time {
+	if len(s.HealthWindow) == 0 {
+		return time.Time{}
+	}
+	return s.HealthWindow[len(s.HealthWindow)-1].TS
+}
+
 // Health classifies the persisted state with the thresholds
 // HealthTracker.Check uses: an unhealthy adapter or 10+ errors is an error,
 // 3+ errors a warning. Keep the two in lockstep.
