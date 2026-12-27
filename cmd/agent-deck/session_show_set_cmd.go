@@ -243,6 +243,10 @@ func handleSessionShow(profile string, args []string) {
 	if inst.Tool == "antigravity" {
 		jsonData["antigravity_session_id"] = inst.AntigravitySessionID
 	}
+	if name := inst.ListedConductorName(); name != "" {
+		jsonData["is_conductor"] = true
+		jsonData["conductor_name"] = name
+	}
 	if session.IsClaudeCompatible(inst.Tool) {
 		jsonData["claude_session_id"] = inst.ClaudeSessionID
 		jsonData["can_restart"] = inst.CanRestart()

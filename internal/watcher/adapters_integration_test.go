@@ -84,7 +84,7 @@ func TestEngine_Integration_AllAdapters(t *testing.T) {
 
 	// Now we know the ntfy sender format and can add routing
 	ntfyHost := hostFromURL(ntfyServer.URL)
-	ntfySender := fmt.Sprintf("ntfy:testtopic@%s", ntfyHost)
+	ntfySender := fmt.Sprintf("ntfy:ntfy-watcher@%s", ntfyHost)
 	clients[ntfySender] = ClientEntry{
 		Conductor: "ntfy-conductor",
 		Group:     "ntfy/inbox",

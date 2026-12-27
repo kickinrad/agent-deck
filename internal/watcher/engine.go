@@ -182,6 +182,10 @@ type Engine struct {
 	// reaper processes triage result files (D-08). Set by Start().
 	reaper *triageReaper
 
+	// stateMu serializes read-modify-write of a watcher's state.json between
+	// writerLoop and healthLoop.
+	stateMu sync.Mutex
+
 	// unqueued holds, in arrival order and unstored, the routed events the
 	// outbox could not queue yet. A routed event for a conductor with held
 	// events waits behind them, so each conductor still gets its events in
@@ -677,6 +681,9 @@ func (e *Engine) handleEvent(env eventEnvelope, last bool) {
 	var routedTo string
 	if e.cfg.Router != nil {
 		result := e.cfg.Router.Match(env.event.Sender)
+		if result == nil && env.event.LegacySender != "" {
+			result = e.cfg.Router.Match(env.event.LegacySender)
+		}
 		if result != nil {
 			routedTo = result.Conductor
 		}
@@ -800,9 +807,17 @@ func (e *Engine) handleEvent(env eventEnvelope, last bool) {
 			ErrorCount:     hs.ConsecutiveErrors,
 			AdapterHealthy: hs.Status != HealthStatusError,
 		}
+		e.stateMu.Lock()
+		// Read again under the lock: a probe may have failed since hs was taken.
+		now := env.tracker.Check()
+		snapshot.ErrorCount = now.ConsecutiveErrors
+		snapshot.AdapterHealthy = now.Status != HealthStatusError
 		prev, err := LoadState(watcherName)
 		if err != nil {
 			prev = nil
+		}
+		if prev != nil {
+			snapshot.HealthWindow = prev.HealthWindow
 		}
 		if env.event.Cursor != "" {
 			snapshot.DedupCursor = env.event.Cursor
@@ -821,6 +836,7 @@ func (e *Engine) handleEvent(env eventEnvelope, last bool) {
 				slog.String("watcher", watcherName),
 				slog.String("error", err.Error()))
 		}
+		e.stateMu.Unlock()
 
 		// Set thread session ID for downstream routing (D-07).
 		if threadSessionID != "" {
@@ -969,6 +985,8 @@ func (e *Engine) keepReplayPosition(env eventEnvelope) error {
 	}
 	from := ts.Add(-time.Second).UTC()
 	name := env.tracker.Check().WatcherName
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
 	st, err := LoadState(name)
 	if err != nil {
 		// A state that cannot be read now may hold an earlier replay
@@ -1177,6 +1195,8 @@ func (e *Engine) resumeSince(cfg AdapterConfig) string {
 // the rest of the persisted snapshot.
 func (e *Engine) advanceResumeCursor(env eventEnvelope) {
 	name := env.tracker.Check().WatcherName
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
 	st, err := LoadState(name)
 	if err != nil || st == nil {
 		st = &WatcherState{}
@@ -1329,6 +1349,7 @@ func (e *Engine) healthLoop() {
 					state.UndeliveredError = pendingErr.Error()
 				}
 				applyRefusals(&state, refused[entry.watcherID], time.Now())
+				e.recordProbe(entry.config.Name, entry.tracker, time.Now().UTC())
 
 				// Slice 4 (CORE-PLAN): additive tap onto the event bus —
 				// this is the "health journal" producer named in the plan.
@@ -1347,6 +1368,33 @@ func (e *Engine) healthLoop() {
 		case <-e.ctx.Done():
 			return
 		}
+	}
+}
+
+// recordProbe persists one health check, so a watcher with no events still
+// reports when it was last checked and whether the adapter answered. An
+// unreadable state.json is left alone: it may hold a replay position.
+func (e *Engine) recordProbe(name string, tracker *HealthTracker, now time.Time) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	hs := tracker.Check()
+	st, err := LoadState(name)
+	if err != nil {
+		return
+	}
+	if st == nil {
+		st = &WatcherState{}
+	}
+	st.AdapterHealthy = hs.Status != HealthStatusError
+	st.ErrorCount = hs.ConsecutiveErrors
+	st.HealthWindow = append(st.HealthWindow, HealthSample{TS: now, OK: st.AdapterHealthy})
+	if n := len(st.HealthWindow); n > healthWindowCap {
+		st.HealthWindow = st.HealthWindow[n-healthWindowCap:]
+	}
+	if err := SaveState(name, st); err != nil {
+		e.log.Warn("state_save_failed",
+			slog.String("watcher", name),
+			slog.String("error", err.Error()))
 	}
 }
 

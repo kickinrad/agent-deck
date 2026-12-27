@@ -42,6 +42,7 @@ type watcherListEntry struct {
 	LastEventTS  *time.Time `json:"last_event_ts"`
 	ErrorCount   int        `json:"error_count"`
 	HealthStatus string     `json:"health_status"` // "healthy"|"warning"|"error"|"unknown"
+	LastProbeTS  *time.Time `json:"last_probe_ts"` // last health check; null if never
 }
 
 // populateStateFields reads <name>/state.json and fills Phase 21 fields on e.
@@ -53,8 +54,12 @@ func populateStateFields(e *watcherListEntry) {
 		e.HealthStatus = "unknown"
 		return
 	}
-	ts := state.LastEventTS
-	e.LastEventTS = &ts
+	if ts := state.LastEventTS; !ts.IsZero() {
+		e.LastEventTS = &ts
+	}
+	if ts := state.LastProbe(); !ts.IsZero() {
+		e.LastProbeTS = &ts
+	}
 	e.ErrorCount = state.ErrorCount
 	e.HealthStatus = string(state.Health())
 }
@@ -1023,6 +1028,9 @@ func handleWatcherStatus(profile string, args []string) {
 			CreatedAt  string     `json:"created_at"`
 			UpdatedAt  string     `json:"updated_at"`
 			Events     []eventOut `json:"recent_events"`
+			// Health as of the engine's last probe.
+			HealthStatus string     `json:"health_status"`
+			LastProbeTS  *time.Time `json:"last_probe_ts"`
 			// Undelivered: routed events still waiting in the send queue for
 			// their conductor, per conductor (#2537). It is null when the
 			// queue could not be read, with UndeliveredError saying why, so
@@ -1048,6 +1056,10 @@ func handleWatcherStatus(profile string, args []string) {
 			Undelivered: []undeliveredOut{},
 			Refused:     []refusedOut{},
 		}
+		var health watcherListEntry
+		health.Name = w.Name
+		populateStateFields(&health)
+		out.HealthStatus, out.LastProbeTS = health.HealthStatus, health.LastProbeTS
 		if refusedErr != nil {
 			out.Refused, out.RefusedError = nil, refusedErr.Error()
 		}
@@ -1086,6 +1098,9 @@ func handleWatcherStatus(profile string, args []string) {
 	fmt.Printf("Watcher: %s\n", w.Name)
 	fmt.Printf("  Type:    %s\n", w.Type)
 	fmt.Printf("  Status:  %s\n", w.Status)
+	health := watcherListEntry{Name: w.Name}
+	populateStateFields(&health)
+	fmt.Printf("  Health:  %s\n", health.HealthStatus)
 	fmt.Printf("  ID:      %s\n", w.ID)
 	if meta != nil {
 		fmt.Printf("  Created: %s\n", meta.CreatedAt)
@@ -1231,6 +1246,7 @@ func handleWatcherRoutes(profile string, args []string) {
 		exitCLI(1)
 	}
 
+	clients = maskRouteTopics(clients)
 	if *jsonOutput {
 		out, _ := json.MarshalIndent(clients, "", "  ")
 		fmt.Println(string(out))
@@ -1256,6 +1272,23 @@ func handleWatcherRoutes(profile string, args []string) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k, e.Conductor, e.Group, e.Name)
 	}
 	tw.Flush()
+}
+
+// maskRouteTopics hides the topic in "ntfy:<topic>@host" rule keys. A key whose
+// middle is a watcher alias (lowercase words and hyphens) holds no secret.
+func maskRouteTopics(clients map[string]watcher.ClientEntry) map[string]watcher.ClientEntry {
+	out := make(map[string]watcher.ClientEntry, len(clients))
+	for key, entry := range clients {
+		if rest, ok := strings.CutPrefix(key, "ntfy:"); ok {
+			if local, host, found := strings.Cut(rest, "@"); found {
+				if _, err := session.LoadWatcherMeta(local); err != nil {
+					key = fmt.Sprintf("ntfy:[topic %d]@%s", len(out)+1, host)
+				}
+			}
+		}
+		out[key] = entry
+	}
+	return out
 }
 
 // handleWatcherImport reads a bash issue-watcher channels.json and generates
