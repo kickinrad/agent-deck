@@ -5,6 +5,7 @@ Multiple conductors can exist per profile.
 
 Commands:
   setup <name>     Set up a named conductor
+  adopt <name>     Make the existing session <name> the conductor <name>
   teardown <name>  Stop and optionally remove a conductor (or --all)
   status [name]    Show conductor health (all or specific)
   list             List all configured conductors

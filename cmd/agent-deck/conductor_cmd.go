@@ -86,6 +86,8 @@ func handleConductor(profile string, args []string) {
 	switch args[0] {
 	case "setup":
 		handleConductorSetup(profile, args[1:])
+	case "adopt":
+		handleConductorAdopt(profile, args[1:])
 	case "teardown":
 		handleConductorTeardown(profile, args[1:])
 	case "status":
@@ -1752,6 +1754,7 @@ func printConductorHelp() {
 	fmt.Println()
 	fmt.Println("Commands:")
 	fmt.Println("  setup <name>     Set up a named conductor")
+	fmt.Println("  adopt <name>     Make the existing session <name> the conductor <name>")
 	fmt.Println("  teardown <name>  Stop and optionally remove a conductor (or --all)")
 	fmt.Println("  status [name]    Show conductor health (all or specific)")
 	fmt.Println("  list             List all configured conductors")

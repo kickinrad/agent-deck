@@ -1239,6 +1239,7 @@ agent-deck profile default [name]
 
 ```bash
 agent-deck conductor setup <name> [--description "..."] [--heartbeat|--no-heartbeat]
+agent-deck conductor adopt <name>   # existing session <name>/conductor-<name> becomes conductor <name>
 agent-deck conductor teardown <name> [--remove]
 agent-deck conductor teardown --all [--remove]
 agent-deck conductor status [name]
