@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -193,8 +194,9 @@ func (a *NtfyAdapter) streamOnce(ctx context.Context, events chan<- Event) (time
 		msg.Topic = ""
 		msg.Title = a.sanitize(msg.Title, ntfyMaxTitleRunes)
 		msg.Message = a.sanitize(msg.Message, ntfyMaxBodyRunes)
-		for i := range msg.Tags {
-			msg.Tags[i] = a.sanitize(msg.Tags[i], ntfyMaxTitleRunes)
+		msg.Tags = nil // unused, and as many of them as the publisher likes
+		if !ntfyMessageID.MatchString(msg.ID) || strings.Contains(msg.ID, a.topic) {
+			msg.ID = ""
 		}
 		subject := msg.Title
 		if subject == "" {
@@ -216,6 +218,12 @@ func (a *NtfyAdapter) streamOnce(ctx context.Context, events chan<- Event) (time
 			Timestamp:  time.Unix(msg.Time, 0),
 			RawPayload: raw,
 			Cursor:     msg.ID,
+
+			LegacySender: fmt.Sprintf("ntfy:%s@%s", a.topic, host),
+		}
+		if msg.ID != "" {
+			// The message's own id: capped titles can make two alerts look alike.
+			evt.CustomDedupKey = "ntfy:" + a.alias + ":" + msg.ID
 		}
 
 		// Blocking send: the stream applies backpressure instead of dropping
@@ -226,9 +234,11 @@ func (a *NtfyAdapter) streamOnce(ctx context.Context, events chan<- Event) (time
 		case <-streamCtx.Done():
 			return time.Since(connected), streamCtx.Err()
 		}
-		a.mu.Lock()
-		a.lastID = msg.ID
-		a.mu.Unlock()
+		if msg.ID != "" {
+			a.mu.Lock()
+			a.lastID = msg.ID
+			a.mu.Unlock()
+		}
 	}
 
 	return time.Since(connected), scanner.Err()
@@ -259,6 +269,10 @@ func (a *NtfyAdapter) HealthCheck() error {
 	return nil
 }
 
+// ntfyMessageID is what a server's message id may look like; it goes into
+// state.json and the reconnect URL.
+var ntfyMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 // Caps on the text of one ntfy message, in runes.
 const (
 	ntfyMaxTitleRunes = 200
@@ -268,13 +282,13 @@ const (
 // sanitize hides the topic, drops control characters other than newline and
 // tab, and cuts s to maxRunes.
 func (a *NtfyAdapter) sanitize(s string, maxRunes int) string {
-	s = strings.ReplaceAll(s, a.topic, "[topic]")
 	s = strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
 			return -1
 		}
 		return r
 	}, s)
+	s = strings.ReplaceAll(s, a.topic, "[topic]")
 	if runes := []rune(s); len(runes) > maxRunes {
 		s = string(runes[:maxRunes])
 	}

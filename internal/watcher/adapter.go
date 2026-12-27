@@ -88,6 +88,11 @@ type Event struct {
 	// resumes after the last event the engine actually handled (#2538). It is
 	// process-internal and never serialized.
 	Cursor string `json:"-"`
+
+	// LegacySender is the sender an ntfy event had before the topic was masked,
+	// so clients.json rules written for it keep routing. It holds the topic:
+	// never serialize, store or log it.
+	LegacySender string `json:"-"`
 }
 
 // DedupKey returns a deterministic hex-encoded SHA-256 hash of the event's

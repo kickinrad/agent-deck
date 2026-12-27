@@ -13,8 +13,12 @@ func TestRecordProbe_PersistsIdleHealthAndKeepsCursor(t *testing.T) {
 	}
 	e := &Engine{}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	failing := NewHealthTracker(name, 60)
+	failing.SetAdapterHealth(false)
+	failing.RecordError()
+	failing.RecordError()
 	for i := range healthWindowCap + 1 {
-		e.recordProbe(name, HealthState{Status: HealthStatusError, ConsecutiveErrors: 2}, at.Add(time.Duration(i)*time.Second))
+		e.recordProbe(name, failing, at.Add(time.Duration(i)*time.Second))
 	}
 	st, err := LoadState(name)
 	if err != nil {

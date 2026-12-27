@@ -1246,6 +1246,7 @@ func handleWatcherRoutes(profile string, args []string) {
 		exitCLI(1)
 	}
 
+	clients = maskRouteTopics(clients)
 	if *jsonOutput {
 		out, _ := json.MarshalIndent(clients, "", "  ")
 		fmt.Println(string(out))
@@ -1271,6 +1272,23 @@ func handleWatcherRoutes(profile string, args []string) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k, e.Conductor, e.Group, e.Name)
 	}
 	tw.Flush()
+}
+
+// maskRouteTopics hides the topic in "ntfy:<topic>@host" rule keys. A key whose
+// middle is a watcher alias (lowercase words and hyphens) holds no secret.
+func maskRouteTopics(clients map[string]watcher.ClientEntry) map[string]watcher.ClientEntry {
+	out := make(map[string]watcher.ClientEntry, len(clients))
+	for key, entry := range clients {
+		if rest, ok := strings.CutPrefix(key, "ntfy:"); ok {
+			if local, host, found := strings.Cut(rest, "@"); found {
+				if _, err := session.LoadWatcherMeta(local); err != nil {
+					key = fmt.Sprintf("ntfy:[topic %d]@%s", len(out)+1, host)
+				}
+			}
+		}
+		out[key] = entry
+	}
+	return out
 }
 
 // handleWatcherImport reads a bash issue-watcher channels.json and generates

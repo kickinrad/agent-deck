@@ -17,10 +17,18 @@ func adoptConductorSession(instances []*session.Instance, name string) (*session
 		if inst == nil || inst.IsArchived() {
 			continue
 		}
-		if inst.IsConductor && inst.ConductorName != "" && inst.ConductorName != name {
+		// A flagged session may be named by its conductor dir alone.
+		own := ""
+		if inst.IsConductor {
+			own = inst.ResolveConductorName()
+		}
+		if own != "" && own != name {
+			if inst.Title == name {
+				return nil, fmt.Errorf("session %s already holds the title %q as conductor %q: rename it first", inst.ID, name, own)
+			}
 			continue
 		}
-		if (inst.IsConductor && inst.ConductorName == name) ||
+		if own == name ||
 			inst.Title == name || inst.Title == session.ConductorSessionTitle(name) {
 			found = append(found, inst)
 		}

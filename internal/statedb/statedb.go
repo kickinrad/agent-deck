@@ -2786,6 +2786,12 @@ func (s *StateDB) LoadWatcherByName(name string) (*WatcherRow, error) {
 
 // LoadWatcherEvents returns up to limit events for the given watcher, ordered most recent first.
 func (s *StateDB) LoadWatcherEvents(watcherID string, limit int) ([]WatcherEventRow, error) {
+	// An ntfy watcher's name stands in for its topic. A missing row leaves
+	// name empty, and nothing is rewritten.
+	var name, kind string
+	if err := s.db.QueryRow("SELECT name, type FROM watchers WHERE id = ?", watcherID).Scan(&name, &kind); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("statedb: read watcher %q: %w", watcherID, err)
+	}
 	rows, err := s.db.Query(`
 		SELECT id, watcher_id, dedup_key, sender, subject, routed_to, session_id, body, created_at
 		FROM watcher_events WHERE watcher_id = ?
@@ -2803,9 +2809,24 @@ func (s *StateDB) LoadWatcherEvents(watcherID string, limit int) ([]WatcherEvent
 			return nil, err
 		}
 		e.CreatedAt = time.Unix(createdAt, 0)
+		if kind == "ntfy" {
+			maskNtfyTopic(&e, name)
+		}
 		result = append(result, e)
 	}
 	return result, rows.Err()
+}
+
+// maskNtfyTopic replaces the topic in an event stored as "ntfy:<topic>@host".
+func maskNtfyTopic(e *WatcherEventRow, name string) {
+	rest, ok := strings.CutPrefix(e.Sender, "ntfy:")
+	topic, host, found := strings.Cut(rest, "@")
+	if !ok || !found || topic == "" || topic == name {
+		return
+	}
+	e.Sender = "ntfy:" + name + "@" + host
+	e.Subject = strings.ReplaceAll(e.Subject, topic, "[topic]")
+	e.Body = strings.ReplaceAll(e.Body, topic, "[topic]")
 }
 
 // LookupWatcherIDByDedupKey returns the watcher_id for the first watcher_events

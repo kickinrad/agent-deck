@@ -22,7 +22,8 @@ func TestAdoptConductorSession(t *testing.T) {
 		{name: "archived is ignored", instances: []*session.Instance{{ID: "a", Title: "piper", ArchivedAt: time.Now()}}, wantErr: "no session"},
 		{name: "no session", instances: []*session.Instance{bare("b", "worker")}, wantErr: "no session"},
 		{name: "two candidates", instances: []*session.Instance{bare("a", "piper"), bare("b", "conductor-piper")}, wantErr: "a, b"},
-		{name: "other conductor keeps its identity", instances: []*session.Instance{{ID: "a", Title: "piper", IsConductor: true, ConductorName: "ops"}}, wantErr: "no session"},
+		{name: "other conductor keeps its identity", instances: []*session.Instance{{ID: "a", Title: "piper", IsConductor: true, ConductorName: "ops"}}, wantErr: "already holds the title"},
+		{name: "another conductor under a prefixed title is left alone", instances: []*session.Instance{{ID: "a", Title: "conductor-piper", IsConductor: true, ConductorName: "ops"}}, wantErr: "no session"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

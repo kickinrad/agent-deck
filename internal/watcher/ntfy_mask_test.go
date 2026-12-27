@@ -13,9 +13,10 @@ import (
 
 func TestNtfyAdapter_MasksTopicAndBoundsPayload(t *testing.T) {
 	const topic = "SecretTopic0123456789abcdefghij"
-	hostile := "see " + topic + "\x1b[31m\r\x00 " + strings.Repeat("é", 5000)
+	split := topic[:8] + "\u200b" + topic[8:]
+	hostile := "see " + split + "\x1b[31m\r\x00 " + strings.Repeat("é", 5000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		line, _ := json.Marshal(ntfyMessage{ID: "m1", Time: 1, Event: "message", Topic: topic, Title: "t " + topic, Message: hostile})
+		line, _ := json.Marshal(ntfyMessage{ID: "m1", Time: 1, Event: "message", Topic: topic, Title: "t " + split, Message: hostile, Tags: []string{topic}})
 		fmt.Fprintf(w, "%s\n", line)
 	}))
 	defer srv.Close()
@@ -29,7 +30,12 @@ func TestNtfyAdapter_MasksTopicAndBoundsPayload(t *testing.T) {
 	events := make(chan Event, 1)
 	done := make(chan error, 1)
 	go func() { done <- a.Listen(ctx, events) }()
-	evt := <-events
+	var evt Event
+	select {
+	case evt = <-events:
+	case <-ctx.Done():
+		t.Fatal("the adapter emitted nothing")
+	}
 	cancel()
 	<-done
 
@@ -39,6 +45,15 @@ func TestNtfyAdapter_MasksTopicAndBoundsPayload(t *testing.T) {
 	}
 	if want := "ntfy:argus-in@" + hostFromURL(srv.URL); evt.Sender != want {
 		t.Errorf("Sender = %q, want %q", evt.Sender, want)
+	}
+	if evt.CustomDedupKey != "ntfy:argus-in:m1" {
+		t.Errorf("dedup key = %q", evt.CustomDedupKey)
+	}
+	if evt.LegacySender != "ntfy:"+topic+"@"+hostFromURL(srv.URL) {
+		t.Errorf("legacy routing sender missing")
+	}
+	if stored, _ := json.Marshal(evt); strings.Contains(string(stored), topic) {
+		t.Error("the serialized event holds the topic")
 	}
 	if strings.ContainsAny(evt.Subject+evt.Body, "\x1b\r\x00") {
 		t.Errorf("control characters kept: %q", evt.Body)

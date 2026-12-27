@@ -681,6 +681,9 @@ func (e *Engine) handleEvent(env eventEnvelope, last bool) {
 	var routedTo string
 	if e.cfg.Router != nil {
 		result := e.cfg.Router.Match(env.event.Sender)
+		if result == nil && env.event.LegacySender != "" {
+			result = e.cfg.Router.Match(env.event.LegacySender)
+		}
 		if result != nil {
 			routedTo = result.Conductor
 		}
@@ -805,6 +808,10 @@ func (e *Engine) handleEvent(env eventEnvelope, last bool) {
 			AdapterHealthy: hs.Status != HealthStatusError,
 		}
 		e.stateMu.Lock()
+		// Read again under the lock: a probe may have failed since hs was taken.
+		now := env.tracker.Check()
+		snapshot.ErrorCount = now.ConsecutiveErrors
+		snapshot.AdapterHealthy = now.Status != HealthStatusError
 		prev, err := LoadState(watcherName)
 		if err != nil {
 			prev = nil
@@ -1342,7 +1349,7 @@ func (e *Engine) healthLoop() {
 					state.UndeliveredError = pendingErr.Error()
 				}
 				applyRefusals(&state, refused[entry.watcherID], time.Now())
-				e.recordProbe(entry.config.Name, state, time.Now().UTC())
+				e.recordProbe(entry.config.Name, entry.tracker, time.Now().UTC())
 
 				// Slice 4 (CORE-PLAN): additive tap onto the event bus —
 				// this is the "health journal" producer named in the plan.
@@ -1367,9 +1374,10 @@ func (e *Engine) healthLoop() {
 // recordProbe persists one health check, so a watcher with no events still
 // reports when it was last checked and whether the adapter answered. An
 // unreadable state.json is left alone: it may hold a replay position.
-func (e *Engine) recordProbe(name string, hs HealthState, now time.Time) {
+func (e *Engine) recordProbe(name string, tracker *HealthTracker, now time.Time) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+	hs := tracker.Check()
 	st, err := LoadState(name)
 	if err != nil {
 		return
