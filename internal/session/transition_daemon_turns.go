@@ -65,9 +65,26 @@ func (d *TransitionDaemon) emitTurnWith(profile string, inst *Instance, byID map
 
 // turnCachedSubstate is the substate the last status pass cached for the
 // child's pane (a seam for tests; it never captures the pane).
-var turnCachedSubstate = func(inst *Instance) Substate { return inst.CachedSubstate() }
+var turnCachedSubstate = func(inst *Instance) Substate {
+	sub, _ := inst.TryCachedSubstate()
+	return sub
+}
+
+// instanceBusy reports that something holds the session's lock: most often a
+// status probe that ran past its budget (refreshInstanceStatusBounded). The
+// daemon's one loop leaves such a session for its next pass.
+func instanceBusy(inst *Instance) bool {
+	if !inst.mu.TryRLock() {
+		return true
+	}
+	inst.mu.RUnlock()
+	return false
+}
 
 func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict, captured *HookStatus) (TransitionNotificationEvent, bool) {
+	if instanceBusy(inst) {
+		return TransitionNotificationEvent{ChildSessionID: inst.ID, Profile: profile, FromStatus: from, ToStatus: to, Timestamp: ts}, false
+	}
 	event := TransitionNotificationEvent{
 		ChildSessionID: inst.ID,
 		ChildTitle:     inst.Title,
@@ -439,10 +456,10 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 // identity: a finished record when its last words are a done line, so the
 // hook-file path (emitDoneSignals) does not send a second one.
 func (d *TransitionDaemon) notifyUnclassified(profile string, inst *Instance, event TransitionNotificationEvent, stop Stop) TransitionNotificationEvent {
-	done, ok := ScanDoneSentinel(stop.Text)
-	if !ok {
+	if stop.done == nil {
 		return d.notifier.NotifyTransition(event)
 	}
+	done := *stop.done
 	if d.notifier.isDuplicate(event) {
 		event.DeliveryResult = transitionDeliveryDropped
 		return event

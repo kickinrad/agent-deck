@@ -262,3 +262,22 @@ func TestStops_LongDoneReplyIsOneFinishedRecord(t *testing.T) {
 		})
 	}
 }
+
+// A status probe that hangs holds its session's lock. The pass goes on
+// without that session, and reads it when it is free.
+func TestStops_HeldLockDoesNotStallThePass(t *testing.T) {
+	r := newStopRun(t, "claude")
+	r.rec.write(t, recordedStop(t, "claude-silent.jsonl"))
+	r.child.mu.Lock()
+	done := make(chan struct{})
+	go func() { r.pass(t, "waiting"); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		r.child.mu.Unlock()
+		t.Fatal("the pass waited for the session's lock")
+	}
+	r.child.mu.Unlock()
+	r.pass(t, "waiting")
+	r.want(t, "when it is free", 1, StopSilent, "One coat is on.")
+}

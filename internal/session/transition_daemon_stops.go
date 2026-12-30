@@ -38,6 +38,9 @@ type seenStop struct {
 // updateStops reads the stop of every session of the pass.
 func (d *TransitionDaemon) updateStops(profile string, instances []*Instance, statuses map[string]string, hooks map[string]*HookStatus, now time.Time) {
 	for _, inst := range instances {
+		if instanceBusy(inst) {
+			continue
+		}
 		d.readStopOnce(profile, inst, instances, stopEvidence{status: statuses[inst.ID], hook: hooks[inst.ID], now: now})
 	}
 	for id := range d.stops[profile] {

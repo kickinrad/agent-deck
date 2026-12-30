@@ -212,10 +212,9 @@ func codexTurnOpen(path string) bool {
 // would stall the daemon's one loop.
 var (
 	stopPane = func(inst *Instance) (string, bool) {
-		if !inst.mu.TryRLock() {
+		if instanceBusy(inst) {
 			return "", false
 		}
-		inst.mu.RUnlock()
 		ts := inst.GetTmuxSession()
 		if ts == nil {
 			return "", false
