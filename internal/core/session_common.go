@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -47,11 +46,7 @@ func loadSessionData(profile string) (*sessionData, error) {
 }
 
 func loadSessionDataReadOnly(profile string) (*sessionData, error) {
-	d, err := loadSessionDataWith(profile, session.NewLiveReadOnlyStorageWithProfile)
-	if errors.Is(err, os.ErrNotExist) {
-		return &sessionData{}, nil
-	}
-	return d, err
+	return loadSessionDataWith(profile, session.OpenStorageForRead)
 }
 
 func loadSessionDataWith(profile string, open func(string) (*session.Storage, error)) (*sessionData, error) {

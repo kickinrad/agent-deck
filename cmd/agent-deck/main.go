@@ -3550,21 +3550,8 @@ func handleList(profile string, args []string) {
 	}
 	ensureTmuxInPathOrExit()
 
-	storage, err := session.NewLiveReadOnlyStorageWithProfile(profile)
+	storage, err := session.OpenStorageForRead(profile)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			resolved, resolveErr := session.ResolveProfileForStorage(profile)
-			if resolveErr != nil {
-				fmt.Printf("Error: failed to initialize storage: %v\n", resolveErr)
-				exitCLI(1)
-			}
-			if *jsonOutput {
-				fmt.Println("[]")
-			} else {
-				fmt.Printf("No sessions found in profile '%s'.\n", resolved)
-			}
-			return
-		}
 		fmt.Printf("Error: failed to initialize storage: %v\n", err)
 		exitCLI(1)
 	}
@@ -3934,7 +3921,7 @@ func handleListAllProfiles(jsonOutput, includeSuperseded, noArchived bool) {
 		var loaded []loadedProfile
 		voiceMatches := 0
 		for _, profileName := range profiles {
-			storage, err := session.NewLiveReadOnlyStorageWithProfile(profileName)
+			storage, err := session.OpenStorageForRead(profileName)
 			if err != nil {
 				continue
 			}
@@ -3986,7 +3973,7 @@ func handleListAllProfiles(jsonOutput, includeSuperseded, noArchived bool) {
 	// Table output grouped by profile
 	totalSessions := 0
 	for _, profileName := range profiles {
-		storage, err := session.NewLiveReadOnlyStorageWithProfile(profileName)
+		storage, err := session.OpenStorageForRead(profileName)
 		if err != nil {
 			continue
 		}

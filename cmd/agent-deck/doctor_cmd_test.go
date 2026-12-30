@@ -375,7 +375,7 @@ func TestDoctorGroupDeclarations(t *testing.T) {
 		profile      bool
 		want         []string
 	}{
-		{"empty profile", "[groups.my-sessions.claude]", true, nil},
+		{"empty profile", "[groups.sessions.claude]", true, nil},
 		{"empty declaration without a profile", `[groups."///"]
 create = true
 [groups.my-sessions.claude]`, false, []string{`config: [groups."///"] names no group`, "config: [groups.my-sessions] names no group"}},

@@ -798,12 +798,9 @@ func loadSessionData(profile string) (*session.Storage, []*session.Instance, []*
 	return loadSessionDataWith(profile, session.NewStorageWithProfile)
 }
 
+// loadSessionDataReadOnly is loadSessionData for a command that only reads.
 func loadSessionDataReadOnly(profile string) (*session.Storage, []*session.Instance, []*session.GroupData, error) {
-	storage, instances, groups, err := loadSessionDataWith(profile, session.NewLiveReadOnlyStorageWithProfile)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil, nil
-	}
-	return storage, instances, groups, err
+	return loadSessionDataWith(profile, session.OpenStorageForRead)
 }
 
 func loadSessionDataWith(profile string, open func(string) (*session.Storage, error)) (*session.Storage, []*session.Instance, []*session.GroupData, error) {
@@ -853,13 +850,12 @@ func openSessionInstances(profile string) (instances []*session.Instance, releas
 	return instances, func() { _ = storage.Close() }, nil
 }
 
-// openSessionInstancesReadOnly is openSessionInstances on a live read-only
-// store (loadSessionDataReadOnly): a profile with no state yields no
-// sessions and a no-op release.
+// openSessionInstancesReadOnly is openSessionInstances on a store opened for
+// reading (session.OpenStorageForRead).
 func openSessionInstancesReadOnly(profile string) (instances []*session.Instance, release func(), err error) {
 	storage, instances, _, err := loadSessionDataReadOnly(profile)
-	if err != nil || storage == nil {
-		return instances, func() {}, err
+	if err != nil {
+		return nil, func() {}, err
 	}
 	return instances, func() { _ = storage.Close() }, nil
 }

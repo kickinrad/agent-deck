@@ -70,6 +70,8 @@ SCRIPT='set -euo pipefail
 apt-get update -qq >/dev/null
 apt-get install -y -qq tmux zoxide >/dev/null
 useradd --create-home --non-unique --uid "$HOST_UID" verify
+# Debian resets PATH in login shells, which hides the stub agents that tests put first on it.
+sed -i "s/PATH=.*/:/" /etc/profile
 mkdir /work
 tar -C /src --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . | tar -C /work -xf -
 chown -R verify:verify /work
