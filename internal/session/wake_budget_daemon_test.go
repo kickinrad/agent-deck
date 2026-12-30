@@ -147,7 +147,7 @@ func TestBudgetGate_DaemonWakeRefusesAndPublishes(t *testing.T) {
 	}
 
 	err = sendWakeNudgeNoWait(profile, created.ID, wakeNudgeMessage)
-	if code := exitCode(err); code != 1 ||
+	if code := exitCode(err); code != WakeRefusedExitCode ||
 		!strings.Contains(output, "budget exceeded: daily global limit exceeded ($5.00 used of $1.00)") ||
 		!strings.Contains(output, "nothing was sent to 'budget-target'") {
 		t.Fatalf("wake over budget: exit %d output %q", code, output)
@@ -169,7 +169,7 @@ func TestBudgetGate_DaemonWakeRefusesAndPublishes(t *testing.T) {
 	// gate (and fails at the stopped target) and publishes nothing.
 	writeConfig("[costs.budgets]\nenforce = true\ndaily_limit = 100.0\n")
 	err = sendWakeNudgeNoWait(profile, created.ID, wakeNudgeMessage)
-	if code := exitCode(err); code != 1 || !strings.Contains(output, "not running") || strings.Contains(output, "budget exceeded") {
+	if code := exitCode(err); code != WakeRefusedExitCode || !strings.Contains(output, "not running") || strings.Contains(output, "budget exceeded") {
 		t.Fatalf("control wake: exit %d output %q, want the not-running failure", code, output)
 	}
 	if n := len(budgetFramesUnder(t, home)); n != 1 {

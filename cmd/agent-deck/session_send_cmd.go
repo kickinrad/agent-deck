@@ -454,7 +454,7 @@ func handleSessionSend(profile string, args []string) {
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
 		out.Error("could not determine tmux session", ErrCodeInvalidOperation)
-		exitCLI(1)
+		exitCLI(untypedExitCode())
 	}
 
 	// #1578: --defer-if-busy holds delivery until the target is turn-finished.
@@ -813,12 +813,12 @@ func handleSessionSend(profile string, args []string) {
 		if err := validateCodexAcceptanceFence(inst, acceptanceFence); err != nil {
 			acceptanceGuard.Release()
 			out.Error(fmt.Sprintf("cannot submit against changed Codex turn fence: %v", err), ErrCodeInvalidOperation)
-			exitCLI(1)
+			exitCLI(untypedExitCode())
 		}
 		if err := acceptanceGuard.Prepare(inst.ID, time.Now()); err != nil {
 			acceptanceGuard.Release()
 			out.Error(fmt.Sprintf("cannot durably reserve Codex turn acceptance: %v", err), ErrCodeInvalidOperation)
-			exitCLI(1)
+			exitCLI(untypedExitCode())
 		}
 	}
 	// #2089: pick tmux keystrokes or Claude Code's own messaging socket for
