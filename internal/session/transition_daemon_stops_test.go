@@ -242,3 +242,23 @@ func TestStops_ReadOnce(t *testing.T) {
 		t.Fatalf("%d reads, want 2", reads)
 	}
 }
+
+// The stored words are cut; the done line at their end is not lost with them.
+func TestStops_LongDoneReplyIsOneFinishedRecord(t *testing.T) {
+	for _, tool := range []string{"codex", "antigravity"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			long := strings.Repeat("One more coat of paint. ", maxStoredStopText/10)
+			r.rec.write(t, strings.Replace(recordedStop(t, tool+"-done.jsonl"), "The shed is painted.", long, 1))
+			r.pass(t, "waiting")
+			hook := &HookStatus{Status: "waiting", Event: "Stop", UpdatedAt: time.Now(), DoneStatus: "ok", DoneSummary: "shed painted"}
+			r.d.emitDoneSignals("default", r.byID, map[string]*HookStatus{r.child.ID: hook})
+			r.restart()
+			r.pass(t, "waiting")
+			got := r.inboxRecords(t)
+			if len(got) != 1 || got[0].Kind != transitionKindFinished || got[0].DoneSummary != "shed painted" || got[0].Reason != StopDone {
+				t.Fatalf("want one finished record, got %+v", got)
+			}
+		})
+	}
+}

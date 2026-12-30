@@ -32,6 +32,9 @@ type Stop struct {
 	Asks   []Ask      `json:"asks"`
 	Text   string     `json:"text"`
 	At     time.Time  `json:"at"`
+
+	// done is the done line, read before the words were cut to be stored.
+	done *DoneSignal
 }
 
 // NeedsAnswer reports a session that somebody has to answer.
@@ -54,6 +57,8 @@ type storedStop struct {
 	// ToldText the hash of the message it got with them.
 	Told     []string `json:"told,omitempty"`
 	ToldText string   `json:"told_text,omitempty"`
+	// Done is Stop.done.
+	Done *DoneSignal `json:"done,omitempty"`
 }
 
 func stopPath(id string) string {
@@ -94,6 +99,7 @@ func loadStoredStop(id string) (storedStop, bool) {
 		commsLog.Warn("stop_file_unreadable", slog.String("instance", id), slog.String("error", err.Error()))
 		return storedStop{}, false
 	}
+	entry.stored.Stop.done = entry.stored.Done
 	stopCacheMu.Lock()
 	stopCache[path] = entry
 	stopCacheMu.Unlock()
@@ -121,6 +127,7 @@ func writeStoredStop(id string, stored storedStop) error {
 	if stored.Stop.Asks == nil {
 		stored.Stop.Asks = []Ask{}
 	}
+	stored.Done = stored.Stop.done
 	data, err := json.Marshal(stored)
 	if err != nil {
 		return err

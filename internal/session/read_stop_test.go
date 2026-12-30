@@ -112,7 +112,7 @@ func TestReadStop(t *testing.T) {
 				if (got.Reason != StopNone) == got.At.IsZero() {
 					t.Fatalf("at = %v for %q", got.At, got.Reason)
 				}
-				got.At = time.Time{}
+				got.At, got.done = time.Time{}, nil
 				if !reflect.DeepEqual(got, c.want) {
 					t.Fatalf("got  %+v\nwant %+v", got, c.want)
 				}

@@ -79,6 +79,9 @@ func readStop(inst *Instance, peers []*Instance, ev stopEvidence) (stop Stop, se
 		asks = append(asks, a.Ask)
 	}
 	stop = Stop{Asks: asks, Text: text, At: words.at}
+	if atRest && words.hasDone {
+		stop.done = &words.done
+	}
 	switch {
 	case len(open) > 0:
 		stop.Reason, stop.At = StopAsking, open[0].At
