@@ -3,9 +3,10 @@ name: Fix PR regression gate
 # A fix PR (title starts with fix/bugfix/hotfix, or it closes an issue labelled
 # bug) must ship a regression test that FAILS on the base and PASSES on the head:
 #   1. it changes a test file, and when it changes Go code, a Go test function;
-#   2. at least one changed Go test fails by assertion on the merge base with the
-#      PR's test files copied onto it, and every changed Go test passes on the
-#      head. A build or setup error on the base is not red evidence.
+#   2. at least one changed Go test fails by assertion or data race on the merge
+#      base with the PR's test files copied onto it. The checker retries passing
+#      base tests with -race. Every changed Go test must pass on the head.
+#      A build or setup error on the base is not red evidence.
 #   3. Advisory: the PR body has a "## Siblings" section whose `grep: <regexp>`
 #      lines match the fixed code and name every other file they match
 #      (AGENTS.md review rule 1). Promote with --siblings-required.
@@ -50,19 +51,19 @@ jobs:
       # stale on synchronize events (seen: it stayed on the branch's old tip after
       # the branch moved), which would build an older checker.
       - name: Check out the base (the checker comes from here)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           path: trusted
           persist-credentials: false
       - name: Check out the PR (only its tests run)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: head/go.mod
           cache: false
@@ -111,13 +112,19 @@ jobs:
           { echo "### Fix PR regression gate: classify"; echo '```'; cat "$RUNNER_TEMP/classify.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - name: Install tmux
+        # Older PR heads may lack the helper. Only the introducing PR needs
+        # the head copy, before the helper exists on the base.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y tmux
+          installer=trusted/.github/scripts/apt-install.sh
+          if [ ! -f "$installer" ]; then
+            installer=head/.github/scripts/apt-install.sh
+          fi
+          bash "$installer" tmux
       - name: Red on base, green on head (runs the PR's tests; no token)
         working-directory: head
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CGO_ENABLED: "1" # Required for the checker's -race retry on Linux.
         run: |
           set -euo pipefail
           if [ "$(cat "$RUNNER_TEMP/fix.txt")" != yes ]; then

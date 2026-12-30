@@ -33,7 +33,7 @@ func TestGetToolCommand_NoConfig(t *testing.T) {
 	ClearUserConfigCache()
 	defer ClearUserConfigCache()
 
-	tools := []string{"claude", "gemini", "opencode", "codex", "copilot", "hermes", "omp"}
+	tools := []string{"claude", "gemini", "opencode", "codex", "copilot", "hermes", "omp", "devin"}
 	for _, tool := range tools {
 		got := GetToolCommand(tool)
 		if got != tool {
@@ -92,7 +92,7 @@ func TestAntigravityLaunchAndRestartEnvironment(t *testing.T) {
 	}})
 	defer restore()
 	stub := `#!/bin/sh
-printf 'agy env: %s/%s/%s deck: %s/%s argv: %s\n' "$AGY_TEST_FILE" "$AGY_TEST_INIT" "$AGY_TEST_RESTART" "$AGENTDECK_INSTANCE_ID" "$AGENTDECK_PROFILE" "$*"
+printf 'agy env: %s/%s/%s argv: %s\n' "$AGY_TEST_FILE" "$AGY_TEST_INIT" "$AGY_TEST_RESTART" "$*"
 exec sleep 30
 `
 	if err := os.WriteFile(filepath.Join(home, "agy"), []byte(stub), 0o700); err != nil {
@@ -104,10 +104,7 @@ exec sleep 30
 	if err := inst.StartWithMessage("hello"); err != nil {
 		t.Fatal(err)
 	}
-	// agy inherits the session's AGENTDECK identity, so hooks and a nested
-	// agent-deck resolve this session and profile.
-	deck := func(i *Instance) string { return " deck: " + i.ID + "/" + sessionProfileEnvValue() + " " }
-	waitForPaneFull(t, inst, "agy env: sourced/initialized/"+deck(inst)+"argv: --prompt-interactive hello", 5*time.Second)
+	waitForPaneFull(t, inst, "agy env: sourced/initialized/ argv: --prompt-interactive=hello", 5*time.Second)
 	if !inst.CanRestart() {
 		t.Error("live Antigravity session should be restartable")
 	}
@@ -115,7 +112,7 @@ exec sleep 30
 	if err := inst.RestartWithEnv(map[string]string{"AGY_TEST_RESTART": "overridden"}); err != nil {
 		t.Fatal(err)
 	}
-	waitForPaneFull(t, inst, "agy env: sourced/initialized/overridden"+deck(inst)+"argv: --conversation test-conversation", 5*time.Second)
+	waitForPaneFull(t, inst, "agy env: sourced/initialized/overridden argv: --conversation test-conversation", 5*time.Second)
 
 	fresh := NewInstanceWithGroupAndTool("agy-env-fresh", home, "", "antigravity")
 	fresh.Command = "agy"
@@ -123,7 +120,7 @@ exec sleep 30
 	if err := fresh.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitForPaneFull(t, fresh, "agy env: sourced/initialized/"+deck(fresh)+"argv:", 5*time.Second)
+	waitForPaneFull(t, fresh, "agy env: sourced/initialized/ argv:", 5*time.Second)
 }
 
 func TestAntigravityCommand(t *testing.T) {
@@ -136,16 +133,16 @@ func TestAntigravityCommand(t *testing.T) {
 		want             string
 		embedded         bool
 	}{
-		{"antigravity", "", "agy --prompt-interactive " + shellescape.Quote(prompt), true},
-		{"antigravity --mode plan", "", "agy --mode plan --prompt-interactive " + shellescape.Quote(prompt), true},
+		{"antigravity", "", "agy --prompt-interactive=" + shellescape.Quote(prompt), true},
+		{"antigravity --mode plan", "", "agy --mode plan --prompt-interactive=" + shellescape.Quote(prompt), true},
 		{"agy", "{command} --conversation abc", "agy", false},
-		{"/opt/bin/agy --conversation abc", "", "/opt/bin/agy --conversation abc --prompt-interactive " + shellescape.Quote(prompt), true},
+		{"/opt/bin/agy --conversation abc", "", "/opt/bin/agy --conversation abc --prompt-interactive=" + shellescape.Quote(prompt), true},
 		{"my-agy-wrapper", "", "my-agy-wrapper", false},
 		{"agy # my note", "", "agy # my note", false},
 		{"agy 2>&1 | tee ~/agy.log", "", "agy 2>&1 | tee ~/agy.log", false},
 		{"agy &", "", "agy &", false},
 		{"sh -c 'agy'", "", "sh -c 'agy'", false},
-		{"FOO=1 agy", "", "FOO=1 agy --prompt-interactive " + shellescape.Quote(prompt), true},
+		{"FOO=1 agy", "", "FOO=1 agy --prompt-interactive=" + shellescape.Quote(prompt), true},
 	} {
 		inst := &Instance{Tool: "antigravity", Command: tt.command, Wrapper: tt.wrapper}
 		if got, embedded := inst.buildAntigravityCommandWithPrompt(prompt); got != tt.want || embedded != tt.embedded {

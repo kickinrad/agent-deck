@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/feedback"
 	"github.com/asheshgoplani/agent-deck/internal/intervalhook"
@@ -26,7 +28,7 @@ import (
 )
 
 func newNotesEditor() textarea.Model {
-	editor := textarea.New()
+	editor := newTextarea()
 	editor.ShowLineNumbers = false
 	editor.Placeholder = "Write notes for this session..."
 	editor.Prompt = ""
@@ -80,15 +82,18 @@ var launchLogMaintenance = func(name string) {
 // out of this same function in #1673.
 func shouldAutoInstallCursorHooks(userConfig *session.UserConfig, cursorCmd string) bool {
 	cursorHooksEnabled := userConfig == nil || userConfig.Cursor.GetHooksEnabled()
-	return homeBackgroundWorkersEnabled && cursorHooksEnabled && cursorCmd != ""
+	_, separate := agentpaths.HomeOverride()
+	return !separate && homeBackgroundWorkersEnabled && cursorHooksEnabled && cursorCmd != ""
 }
 
 func shouldPromptHermesHooks(installed bool, decision string) bool {
-	return !installed && decision == ""
+	_, separate := agentpaths.HomeOverride()
+	return !separate && !installed && decision == ""
 }
 
 func shouldPromptKimiHooks(installed bool, decision string) bool {
-	return !installed && decision == ""
+	_, separate := agentpaths.HomeOverride()
+	return !separate && !installed && decision == ""
 }
 
 // claudeHooksStartup is what the TUI does about Claude hooks at startup.
@@ -110,6 +115,10 @@ type claudeHooksStartup struct {
 // installed. Presence is consent: a present-but-drifted install is repaired
 // silently and never prompted; only an ABSENT install with no answer asks.
 func claudeHooksStartupDecision(present, installed bool, prompted string) claudeHooksStartup {
+	// A watch decision also repairs usage feeds in shared provider settings.
+	if _, separate := agentpaths.HomeOverride(); separate {
+		return claudeHooksStartup{}
+	}
 	switch {
 	case installed:
 		return claudeHooksStartup{watch: true}
@@ -246,6 +255,7 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 		resumingSessions:          make(map[string]time.Time),
 		remoteRestarting:          make(map[string]struct{}),
 		remoteForking:             make(map[string]struct{}),
+		movingSessions:            make(map[string]struct{}),
 		mcpLoadingSessions:        make(map[string]time.Time),
 		forkingSessions:           make(map[string]time.Time),
 		setupRunningSessions:      make(map[string]time.Time),
@@ -277,6 +287,10 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 	}
 	h.sessionRenderSnapshot.Store(make(map[string]sessionRenderState))
 	h.newDialog.titleTaken = h.newSessionTitleTaken
+	// The `/` search and the send-output picker draw titles from the render
+	// snapshot, never from an Instance a web rename is writing.
+	h.search.labels.snapshot = h.getSessionRenderSnapshot
+	h.sessionPickerDialog.labels.snapshot = h.getSessionRenderSnapshot
 
 	h.reloadHotkeysFromConfig()
 
@@ -311,6 +325,7 @@ func NewHomeWithProfileAndMode(profile string, headless bool) *Home {
 		h.footerMode = cfg.UI.GetFooter()
 		h.attachOnCreate = cfg.UI.GetAttachOnCreate()
 		h.viewModeOpts.ActiveIncludesIdle = cfg.UI.GetActiveIncludesIdle()
+		h.searchRemoteSessions = cfg.UI.GetSearchRemoteSessions()
 	} else {
 		h.fullRepaint = (session.DisplaySettings{}).GetFullRepaint()
 		h.activeFilterExcludes = (session.DisplaySettings{}).GetActiveFilterExcludes()
@@ -647,6 +662,7 @@ func (h *Home) SetCostStore(store *costs.Store) {
 // SetCostStore: it starts recording the turns of sessions without a cost
 // hook (Codex, Antigravity) into that store.
 func (h *Home) SetCostPricer(pricer *costs.Pricer) {
+	h.costPricer = pricer
 	if h.costStore != nil {
 		h.costUsageSync = costs.NewLiveUsageSync(h.costStore, pricer)
 	}
@@ -680,6 +696,26 @@ func (h *Home) SetGroupScope(path string) {
 	h.groupScopeMu.Lock()
 	h.groupScope = strings.ToLower(strings.ReplaceAll(path, " ", "-"))
 	h.groupScopeMu.Unlock()
+}
+
+// AddStartupNotice queues a warning for the footer, shown when sessions
+// first load (the TUI takes the screen before then, hiding anything printed
+// to stderr at startup). Several notices share one footer line. It uses the
+// footer's usual error line and timeout.
+func (h *Home) AddStartupNotice(text string) {
+	if text = strings.TrimSpace(text); text != "" {
+		h.startupNotices = append(h.startupNotices, text)
+	}
+}
+
+// applyStartupNotice shows the queued startup notices once, unless another
+// footer message is already showing.
+func (h *Home) applyStartupNotice() {
+	if len(h.startupNotices) == 0 || h.err != nil {
+		return
+	}
+	h.setError(errors.New(strings.Join(h.startupNotices, " | ")))
+	h.startupNotices = nil
 }
 
 // SetInitialSelection queues a session to preselect on first render (#709).
@@ -720,8 +756,9 @@ func (h *Home) applyInitialSelection() bool {
 		if fi.Type != session.ItemTypeSession || fi.Session == nil {
 			continue
 		}
-		if strings.EqualFold(fi.Session.Title, h.initialSelect) ||
-			strings.ToLower(fi.Session.Title) == wanted {
+		title := h.sessionTitle(fi.Session) // #3639: never the live field
+		if strings.EqualFold(title, h.initialSelect) ||
+			strings.ToLower(title) == wanted {
 			h.cursor = i
 			h.initialSelectDone = true
 			h.syncViewport()

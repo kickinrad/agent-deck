@@ -84,11 +84,6 @@ func sanitizeContainerName(name string) string {
 	return result
 }
 
-// Name returns the container name.
-func (c *Container) Name() string {
-	return c.name
-}
-
 // Exists returns true if the container exists (running or stopped).
 // A non-zero exit code from docker inspect indicates the container does not exist.
 // Other errors (e.g. Docker daemon unreachable) are propagated.
@@ -136,6 +131,10 @@ func (c *Container) Create(ctx context.Context, cfg *ContainerConfig) (string, e
 	}
 	if c.image == "" {
 		return "", fmt.Errorf("cannot create container %s: no image specified", c.name)
+	}
+
+	if err := cfg.validateMounts(); err != nil {
+		return "", fmt.Errorf("cannot create container %s: %w", c.name, err)
 	}
 
 	args := []string{
@@ -352,6 +351,12 @@ func NewContainerConfig(projectPath string, opts ...ContainerConfigOption) *Cont
 	// Apply caller-supplied options.
 	for _, opt := range opts {
 		opt(cfg)
+	}
+
+	// Only remove the default project mount added above. Keep user mounts
+	// targeting /workspace so validation can report the conflict in either order.
+	if cfg.multiRepo && projectPath != "" {
+		cfg.volumes = cfg.volumes[1:]
 	}
 
 	// IS_SANDBOX=1 allows Claude Code to use --dangerously-skip-permissions in container.

@@ -664,7 +664,7 @@ func handleConductorSetup(profile string, args []string) {
 
 	// Step 5: Register session in the profile's storage
 	sessionTitle := session.ConductorSessionTitle(name)
-	storage, err := session.NewStorageWithProfile(resolvedProfile)
+	storage, err := session.OpenStorage(resolvedProfile, session.MayCreateProfile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading storage for %s: %v\n", resolvedProfile, err)
 		exitCLI(1)
@@ -984,15 +984,16 @@ func handleConductorTeardown(_ string, args []string) {
 			fmt.Printf("Stopping conductor: %s (profile: %s)\n", meta.Name, meta.Profile)
 		}
 
-		// Stop the session
-		storage, err := session.NewStorageWithProfile(meta.Profile)
+		// Stop the session. A conductor whose profile no longer exists has
+		// no session to stop; never recreate the profile to look.
+		storage, err := session.OpenStorage(meta.Profile, session.ExistingProfileOnly)
 		if err == nil {
 			instances, _, err := storage.LoadWithGroups()
 			if err == nil {
 				if inst := session.FindConductorInstance(instances, meta.Name); inst != nil {
 					sessionTitle = inst.Title
 					if inst.Exists() {
-						if err := inst.KillAndWait(); err != nil {
+						if err := killWithCLINotice(inst, true); err != nil {
 							NewCLIOutput(*jsonOutput, false).Error(
 								fmt.Sprintf("failed to stop conductor %s: %v", meta.Name, err), ErrCodeInvalidOperation)
 							exitCLI(1)
@@ -1218,6 +1219,8 @@ func handleConductorStatus(_ string, args []string) {
 		// DuplicateSessionIDs lists every session resolving as this
 		// conductor when there is more than one (two bot owners).
 		DuplicateSessionIDs []string `json:"duplicate_session_ids,omitempty"`
+		// ProfileMissing reports a conductor whose profile has no store.
+		ProfileMissing bool `json:"profile_missing,omitempty"`
 	}
 	var statuses []conductorStatus
 
@@ -1238,8 +1241,10 @@ func handleConductorStatus(_ string, args []string) {
 			cs.LastActivityAt = lastActivity.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 
-		// Check session
-		storage, err := session.NewStorageWithProfile(meta.Profile)
+		// Check session. The metadata may name a profile that was deleted:
+		// report it, never recreate it.
+		storage, err := session.OpenStorage(meta.Profile, session.ExistingProfileOnly)
+		cs.ProfileMissing = errors.Is(err, session.ErrUnknownProfile)
 		if err == nil {
 			instances, _, err := storage.LoadWithGroups()
 			if err == nil {
@@ -1251,7 +1256,7 @@ func handleConductorStatus(_ string, args []string) {
 					cs.SessionDone = true
 					cs.SessionTitle = inst.Title
 					_, cs.TitleMismatch = inst.ConductorTitleDrift()
-					cs.ChannelWarnings = inst.ChannelStateWarnings()
+					cs.ChannelWarnings = append(inst.ChannelStateWarnings(), inst.InheritedChannelWarnings()...)
 					if ids := session.ConductorSessionIDs(instances, meta.Name); len(ids) > 1 {
 						cs.DuplicateSessionIDs = ids
 					}
@@ -1305,6 +1310,9 @@ func handleConductorStatus(_ string, args []string) {
 		var statusIcon, statusText string
 
 		switch {
+		case cs.ProfileMissing:
+			statusIcon = "!"
+			statusText = "profile missing"
 		case !cs.DirExists:
 			statusIcon = "!"
 			statusText = "not setup"
@@ -1420,7 +1428,10 @@ func handleConductorList(profile string, args []string) {
 	for _, meta := range conductors {
 		// Check session status
 		var statusText string
-		storage, err := session.NewStorageWithProfile(meta.Profile)
+		storage, err := session.OpenStorage(meta.Profile, session.ExistingProfileOnly)
+		if errors.Is(err, session.ErrUnknownProfile) {
+			statusText = "profile missing"
+		}
 		if err == nil {
 			instances, _, err := storage.LoadWithGroups()
 			if err == nil {

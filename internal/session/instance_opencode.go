@@ -136,15 +136,6 @@ func (i *Instance) watchForOpenCodeSession() {
 	sessionLog.Debug("opencode_watcher_timeout", slog.Duration("max_duration", maxDuration))
 }
 
-// setOpenCodeSession sets the session ID and stores it in tmux environment.
-func (i *Instance) setOpenCodeSession(sessionID string) {
-	i.mu.Lock()
-	i.setOpenCodeSessionLocked(sessionID)
-	tmuxSession := i.tmuxSession
-	i.mu.Unlock()
-	i.syncOpenCodeSessionEnvironment(tmuxSession, sessionID)
-}
-
 func (i *Instance) boundOpenCodeSessionID() string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -691,8 +682,12 @@ func normalizePath(p string) string {
 
 // CanForkOpenCode returns true if this OpenCode session can be forked
 func (i *Instance) CanForkOpenCode() bool {
-	sessionID, err := normalizeToolSessionID(FieldOpenCodeSessionID, i.OpenCodeSessionID)
-	return i.Tool == "opencode" && err == nil && sessionID != "" && sessionID == strings.TrimSpace(i.OpenCodeSessionID) && time.Since(i.OpenCodeDetectedAt) < 5*time.Minute
+	return i.canForkOpenCode(i.DisplayFieldsThreadSafe())
+}
+
+func (i *Instance) canForkOpenCode(f DisplayFields) bool {
+	sessionID, err := normalizeToolSessionID(FieldOpenCodeSessionID, f.OpenCodeSessionID)
+	return f.Tool == "opencode" && err == nil && sessionID != "" && sessionID == strings.TrimSpace(f.OpenCodeSessionID) && time.Since(i.OpenCodeDetectedAt) < 5*time.Minute
 }
 
 // ForkOpenCode returns the command to create a forked OpenCode session.

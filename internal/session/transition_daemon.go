@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/asheshgoplani/agent-deck/internal/comms"
 	"github.com/asheshgoplani/agent-deck/internal/desknotify"
@@ -33,11 +36,30 @@ const (
 	// children never transition again. One pass per hour keeps the
 	// disk churn negligible while bounding inbox size to TTL+1h.
 	inboxTTLSweepInterval = time.Hour
+
+	// notifyHeartbeatWriteInterval throttles notify-daemon.heartbeat rewrites
+	// inside the 1-3s poll loop (#3414). NotifyHeartbeatStaleAfter is 90s, so
+	// stamping every 15s keeps 6x headroom while cutting file create+rename
+	// churn by an order of magnitude. The first pass always stamps immediately.
+	notifyHeartbeatWriteInterval = 15 * time.Second
+
+	// daemonTmuxCacheRefreshWindow bounds how long a single SyncOnce pass
+	// reuses its warmed global tmux session/pane cache across profiles. Kept
+	// at half of tmux's 2s sessionCacheTTL so a slow multi-profile pass
+	// re-warms before the cache can expire.
+	daemonTmuxCacheRefreshWindow = 1 * time.Second
+
+	// window_activity has one-second resolution. As in the web quiet cache,
+	// let the activity second pass before trusting a sample, and bound reuse.
+	daemonQuietPaneAge = 2 * time.Second
+	daemonQuietMaxAge  = 60 * time.Second
 )
 
 type hookTransitionCandidate struct {
-	ToStatus  string
-	Timestamp time.Time
+	// ReceivedAt is the hook record's exact time (zero when it has none).
+	ReceivedAt time.Time
+	ToStatus   string
+	Timestamp  time.Time
 	// Event is the hook event behind the candidate (Stop, PermissionRequest,
 	// Notification, ...). Empty for candidates built without one.
 	Event string
@@ -50,6 +72,14 @@ type TransitionDaemon struct {
 	// needs input. Distinct from notifier above, which is parent-keyed and so
 	// cannot reach a top-level session. Opt-in via [notifications] desktop.
 	deskNotifier *desknotify.Notifier
+	// Only the long-running daemon can wait for a Read action.
+	readContext context.Context
+	// deskClientAttached, deskPlaySound and deskRunCommand are the
+	// [notifications] skip_attached query, sound player and command hook
+	// (#3628). nil means the real implementation; tests inject fakes.
+	deskClientAttached func(*Instance) (bool, error)
+	deskPlaySound      func(argv []string, sound string) error
+	deskRunCommand     func(argv []string, payload []byte) (desknotify.CommandResult, error)
 
 	hookWatcher *StatusFileWatcher
 
@@ -96,6 +126,10 @@ type TransitionDaemon struct {
 	// same turn, not a stale-signal turn, so it must not be forced urgent and
 	// journaled again. nil-safe; see forgetJournaledTurnsOfRunning.
 	journaledRun map[string]map[string]string
+	// bootPanes is the last pane substate bootAttention captured per child
+	// (fresh_start.go), so a quiet boot costs one capture per bootPaneRecheck.
+	bootPanes map[string]bootPaneSample
+
 	// lastSelfTurn is the last turn emitTurn skipped per top-level conductor
 	// (issue #2481). Those turns are not journaled, so this is what tells a
 	// re-observation of the same turn from a new one.
@@ -212,7 +246,7 @@ type TransitionDaemon struct {
 
 	// desktopWG tracks in-flight desktop notifications, which are dispatched
 	// off the poll loop so a wedged notifier binary cannot stall session
-	// monitoring. Only tests wait on it.
+	// monitoring. Flush (and so shutdown) joins it, bounded; tests wait on it.
 	desktopWG sync.WaitGroup
 
 	// recallBackfillMu guards recallBackfillStarted: the daemon/timer path's
@@ -237,6 +271,40 @@ type TransitionDaemon struct {
 	dormant        map[string]dormantProfile
 	lastSyncEmpty  bool
 	lastPassSynced int
+
+	// confirmedClaudeLinks carries Instance.linkedClaudeSessionID across
+	// per-pass LoadWithGroups reloads (issue #3414). Without it, every 1-2s
+	// pass allocated fresh Instances with linkedClaudeSessionID == "" and
+	// called confirmClaudeSessionLink -> UpsertSessionLink on every live
+	// Claude session, driving ~4.5 SQLite commits/sec with fsync.
+	// Accessed only from the single-threaded Run loop.
+	confirmedClaudeLinks map[string]map[string]string
+
+	// lastHeartbeatAt and lastHeartbeatPath rate-limit notify-daemon.heartbeat
+	// rewrites to notifyHeartbeatWriteInterval while still stamping immediately
+	// on first pass or if the target path changes/disappears (#3414).
+	lastHeartbeatAt   time.Time
+	lastHeartbeatPath string
+
+	// prevProbes carries the last no-TUI pass's quiet (waiting/idle) probed
+	// instances per (profile, id) along with their hook and pane snapshots
+	// so carryOverDaemonProbeState can preserve quiet tmux
+	// activity/background-work trackers across LoadWithGroups reloads without
+	// carrying stale pane substates into new turns or hiding error/idle pane
+	// changes. Timed-out and CAS-rejected probes are excluded; cleared on TUI
+	// takeover or dormant profile release. Run loop only.
+	prevProbes map[string]map[string]daemonPrevProbe
+
+	// passTmuxRefreshedAt deduplicates the global tmux session/pane cache
+	// refreshes across multiple active profiles within a single SyncOnce pass,
+	// re-warming if elapsed time reaches daemonTmuxCacheRefreshWindow. Reset at
+	// SyncOnce entry/exit; always zero on direct syncProfile calls.
+	passTmuxRefreshedAt time.Time
+
+	// passStatusUpdate shares one StatusUpdatePass (socket session listings,
+	// UserConfig, process table) across profiles within a single SyncOnce pass.
+	// Nil outside SyncOnce (direct syncProfile calls allocate a local pass).
+	passStatusUpdate *StatusUpdatePass
 }
 
 func NewTransitionDaemon() *TransitionDaemon {
@@ -265,6 +333,7 @@ func NewTransitionDaemon() *TransitionDaemon {
 }
 
 func (d *TransitionDaemon) Run(ctx context.Context) error {
+	d.readContext = ctx
 	d.ensureHookWatcher()
 	defer d.shutdown()
 
@@ -312,14 +381,20 @@ func (d *TransitionDaemon) SyncOnce(_ context.Context) time.Duration {
 	// Stamp liveness BEFORE the work: the question a drain asks is "is a writer
 	// alive", and a daemon wedged inside a probe should still look alive for one
 	// staleness window rather than flipping to "absent" the moment it stalls.
-	WriteNotifyHeartbeat()
+	now := time.Now()
+	d.maybeWriteNotifyHeartbeat(now)
 
 	d.passStatus = map[string]*HookStatus{}
-	defer func() { d.passStatus = nil }()
+	d.passTmuxRefreshedAt = time.Time{}
+	d.passStatusUpdate = &StatusUpdatePass{}
+	defer func() {
+		d.passStatus = nil
+		d.passTmuxRefreshedAt = time.Time{}
+		d.passStatusUpdate = nil
+	}()
 	// Issue #1214 replay reads the completions directory once per pass, not
 	// once per profile (ASK-229: thousands of profiles).
 	completions, _ := loadCompletionRecordsByProfile()
-	now := time.Now()
 	rechecks := dormantRechecksPerPass
 	synced := 0
 	nextInterval := notifyPollSlow
@@ -351,21 +426,6 @@ func (d *TransitionDaemon) SyncOnce(_ context.Context) time.Duration {
 	d.maybeSweepInboxTTL()
 
 	return nextInterval
-}
-
-// ReplayUnackedCompletions re-delivers durable task-worker completion records
-// (issue #1214) that have not yet been acknowledged — the wrapper wrote the
-// record but no live parent was reachable to wake (conductor down/busy at exit).
-// On a successful wake the record is acked so it never fires again. This is the
-// restart-durability half of the kernel-exit mechanism: a completion that
-// happened while the conductor was offline is delivered exactly once when it
-// returns, with no double-wake.
-func (d *TransitionDaemon) ReplayUnackedCompletions(profile string) {
-	recs, err := LoadCompletionRecords(profile)
-	if err != nil {
-		return
-	}
-	d.replayUnackedCompletions(recs)
 }
 
 // replayUnackedCompletions is ReplayUnackedCompletions over records already
@@ -428,6 +488,29 @@ func (d *TransitionDaemon) maybeSweepInboxTTL() {
 	_, _ = SweepInboxByTTL(InboxTTL())
 }
 
+// maybeWriteNotifyHeartbeat stamps notify-daemon.heartbeat on the first pass,
+// whenever the resolved path changes or disappears, or at most once per
+// notifyHeartbeatWriteInterval (15s vs 90s staleness window, #3414).
+func (d *TransitionDaemon) maybeWriteNotifyHeartbeat(now time.Time) {
+	path, err := notifyHeartbeatPath()
+	if err != nil {
+		return
+	}
+	if path == d.lastHeartbeatPath && !d.lastHeartbeatAt.IsZero() {
+		monoElapsed := now.Sub(d.lastHeartbeatAt)
+		wallElapsed := now.Round(0).Sub(d.lastHeartbeatAt.Round(0))
+		if monoElapsed >= 0 && monoElapsed < notifyHeartbeatWriteInterval &&
+			wallElapsed >= 0 && wallElapsed < notifyHeartbeatWriteInterval {
+			if _, statErr := os.Stat(path); statErr == nil {
+				return
+			}
+		}
+	}
+	WriteNotifyHeartbeat()
+	d.lastHeartbeatPath = path
+	d.lastHeartbeatAt = now
+}
+
 // statusProbeBudget bounds a single instance's status refresh in the
 // no-live-TUI sync path. The notify-daemon recurring-freeze bug: Run is a
 // single-threaded poll loop, so a status probe that never returns — a wedged
@@ -461,16 +544,17 @@ type liveStatusPrior struct {
 // statusProbeFunc is the signature of the swappable status-probe seam.
 type statusProbeFunc = func(inst *Instance) error
 
-// updateInstanceStatus is the swappable status-probe seam used by the
-// no-live-TUI sync path, held in an atomic.Value so the production read at
-// probe-spawn time stays race-free against tests that swap it (a detached probe
-// goroutine may still be parked when a test restores the seam). Production
-// points it at (*Instance).UpdateStatus, set once in init; tests Store a
-// controllable blocking probe to prove a hung tmux call can't freeze the loop.
+// updateInstanceStatus is the swappable status-probe seam used by tests to
+// inject a blocking or fake probe on the no-live-TUI sync path. A nil
+// statusProbeFunc (the production default) routes through the active
+// StatusUpdatePass.UpdateStatusOnly (sharing per-pass socket listings and
+// config, and skipping metadata/transcript-prompt discovery that the daemon
+// never persists). Held in an atomic.Value so reads remain race-free against
+// tests that swap and restore it.
 var updateInstanceStatus atomic.Value
 
 func init() {
-	updateInstanceStatus.Store(statusProbeFunc(func(inst *Instance) error { return inst.UpdateStatus() }))
+	updateInstanceStatus.Store(statusProbeFunc(nil))
 }
 
 // refreshInstanceStatusBounded runs the status probe for inst under
@@ -488,8 +572,8 @@ func init() {
 // times out again next pass instead of wedging the daemon, and the leak is
 // bounded in practice because the subprocess context timeouts let the detached
 // probe return within a few seconds.
-func (d *TransitionDaemon) refreshInstanceStatusBounded(profile string, inst *Instance) (timedOut bool) {
-	if refreshStatusBounded(inst, statusProbeBudget) {
+func (d *TransitionDaemon) refreshInstanceStatusBounded(profile string, pass *StatusUpdatePass, inst *Instance) (timedOut bool) {
+	if refreshStatusBoundedWithPass(pass, inst, statusProbeBudget) {
 		d.logProbeStall(profile, inst.ID, "probe_budget")
 		return true
 	}
@@ -497,17 +581,27 @@ func (d *TransitionDaemon) refreshInstanceStatusBounded(profile string, inst *In
 }
 
 // refreshStatusBounded runs the status probe seam (hook-driven state first,
-// pane fallback: (*Instance).UpdateStatus) for inst under budget. It reports
-// timedOut=true when the probe did not finish in time; see
-// refreshInstanceStatusBounded for why the caller must then not touch
-// lock-guarded instance state. Shared by the daemon's sync pass and the
-// wake-nudge idle gate (review round 2, P2-D).
+// pane fallback) for inst under budget. It reports timedOut=true when the probe
+// did not finish in time; see refreshInstanceStatusBounded for why the caller
+// must then not touch lock-guarded instance state. Shared by the daemon's sync
+// pass and the wake-nudge idle gate (review round 2, P2-D).
 func refreshStatusBounded(inst *Instance, budget time.Duration) (timedOut bool) {
-	probe := updateInstanceStatus.Load().(statusProbeFunc)
+	return refreshStatusBoundedWithPass(nil, inst, budget)
+}
+
+func refreshStatusBoundedWithPass(pass *StatusUpdatePass, inst *Instance, budget time.Duration) (timedOut bool) {
+	run := updateInstanceStatus.Load().(statusProbeFunc)
+	if run == nil {
+		if pass != nil {
+			run = pass.UpdateStatusOnly
+		} else {
+			run = func(inst *Instance) error { return inst.updateStatus(nil, false) }
+		}
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = probe(inst)
+		_ = run(inst)
 	}()
 	select {
 	case <-done:
@@ -515,6 +609,54 @@ func refreshStatusBounded(inst *Instance, budget time.Duration) (timedOut bool) 
 	case <-time.After(budget):
 		return true
 	}
+}
+
+type daemonProbeKey struct {
+	activity    int64
+	paneTitle   string
+	paneCommand string
+	hasHook     bool
+	hook        HookStatus
+}
+
+type daemonPrevProbe struct {
+	daemonProbeKey
+	inst      *Instance
+	status    Status
+	checkedAt time.Time
+}
+
+// carryOverDaemonProbeState snapshots the inputs before probing. A pane that
+// was active in the capture second cannot become safe just by aging between
+// ticks. Only a quiet result from a completed, accepted probe is saved below.
+func carryOverDaemonProbeState(prev daemonPrevProbe, inst *Instance, hs *HookStatus, now time.Time) (daemonPrevProbe, bool) {
+	ts := inst.GetTmuxSession()
+	if ts == nil || ts.SocketName != tmux.DefaultSocketName() {
+		return daemonPrevProbe{}, false
+	}
+	act := ts.GetCachedWindowActivity()
+	if act <= 0 || now.Sub(time.Unix(act, 0)) < daemonQuietPaneAge {
+		return daemonPrevProbe{}, false
+	}
+	info, ok := tmux.GetCachedPaneInfo(ts.TmuxName())
+	if !ok || info.Dead {
+		return daemonPrevProbe{}, false
+	}
+	key := daemonProbeKey{activity: act, paneTitle: info.Title, paneCommand: info.CurrentCommand}
+	if hs != nil {
+		// Same-second hooks can differ only in receipt time or turn identity.
+		key.hasHook, key.hook = true, *hs
+	}
+	probe := daemonPrevProbe{daemonProbeKey: key, inst: inst, checkedAt: now}
+	if prev.inst != nil && (prev.status == StatusWaiting || prev.status == StatusIdle) &&
+		prev.status == inst.GetStatusThreadSafe() && prev.daemonProbeKey == key &&
+		now.Sub(prev.checkedAt) < daemonQuietMaxAge && sameReloadIdentity(prev.inst, inst) {
+		// Keep checking liveness every tick. Never carry idle/error throttles
+		// or let a cache hit extend the deadline for a fresh probe.
+		ts.InheritQuietProbeState(prev.inst.GetTmuxSession())
+		probe.checkedAt = prev.checkedAt
+	}
+	return probe, true
 }
 
 // logProbeStall appends a breadcrumb to notifier-probe-stalls.log when a status
@@ -589,7 +731,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		return notifyPollSlow
 	}
 	d.lastSyncEmpty = len(instances) == 0
-	if len(instances) > 0 {
+	if len(instances) > 0 && (d.passTmuxRefreshedAt.IsZero() || time.Since(d.passTmuxRefreshedAt) >= daemonTmuxCacheRefreshWindow) {
 		// Issue #2770: warm the shared tmux caches once per pass, as the TUI
 		// (backgroundStatusUpdate), web and CLI status paths do once per tick.
 		// Without it every Exists() (hook rebind gate, turn liveness) and
@@ -597,13 +739,22 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// own has-session / list-panes: ~5 tmux processes per session per
 		// pass. Exists() still trusts only a positive hit and confirms a miss
 		// (or a session on another socket) with a direct probe.
-		tmux.RefreshExistingSessions()
-		tmux.RefreshPaneInfoCache()
+		//
+		// Issue #3657: one batched tmux client fills the session, window and
+		// pane caches together (the TUI's #3419 path), not a list-windows -a
+		// and a list-panes -a client of their own on every pass. Max age 0:
+		// every pass lists tmux afresh, as before, so a session killed since
+		// the previous pass is never answered from its listing.
+		tmux.RefreshPollCaches(0)
+		if d.passStatus != nil {
+			d.passTmuxRefreshedAt = time.Now()
+		}
 	}
 
 	byID := make(map[string]*Instance, len(instances))
 	hookCandidates := make(map[string]hookTransitionCandidate, len(instances))
 	hookStatuses := make(map[string]*HookStatus, len(instances))
+	confirmedLinks := d.confirmedClaudeLinks[profile]
 	for _, inst := range instances {
 		byID[inst.ID] = inst
 		if HookStatusTool(inst.Tool) {
@@ -621,22 +772,42 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 				// Done-signal / transition-candidate handling stays unguarded so
 				// terminal completions are still observed.
 				if isLiveSessionStatus(inst.Status) && inst.Exists() {
+					// Carry forward confirmed Claude session_links across
+					// LoadWithGroups reloads so steady-state polls do not
+					// re-upsert unchanged links on every tick (#3414).
+					if prev := confirmedLinks[inst.ID]; prev != "" && inst.ClaudeSessionID == prev {
+						inst.linkedClaudeSessionID = prev
+					}
 					inst.UpdateHookStatus(hs)
-				}
-				// A nested `claude -p` run in the pane writes this hook file
-				// too: its SessionStart or Stop is not this child's turn edge,
-				// and using it sent the parent a waiting record for a running
-				// child (kickinrad/agent-deck#32). UpdateHookStatus above
-				// rejects and logs it; checked after, so a session it just
-				// rebound to counts as the instance's own.
-				if IsClaudeCompatible(inst.Tool) && inst.claudeHookIsForeign(hs) {
-					continue
+					if inst.linkedClaudeSessionID != "" {
+						if d.confirmedClaudeLinks == nil {
+							d.confirmedClaudeLinks = map[string]map[string]string{}
+						}
+						if d.confirmedClaudeLinks[profile] == nil {
+							d.confirmedClaudeLinks[profile] = map[string]string{}
+							confirmedLinks = d.confirmedClaudeLinks[profile]
+						}
+						confirmedLinks[inst.ID] = inst.linkedClaudeSessionID
+					} else if confirmedLinks != nil {
+						delete(confirmedLinks, inst.ID)
+					}
+				} else if hs.Status == HookStatusExited {
+					// A dead row's clean exit that landed after its error
+					// verdict (issue #3603): judged again on this pass, not
+					// after the confirmed-ghost interval. No session-id
+					// rebind (#1349).
+					inst.ReopenErrorForLateCleanExit()
 				}
 				hookStatuses[inst.ID] = hs
 				if candidate, ok := terminalHookTransitionCandidate(inst.Tool, hs); ok {
 					hookCandidates[inst.ID] = candidate
 				}
 			}
+		}
+	}
+	for id := range confirmedLinks {
+		if _, ok := byID[id]; !ok {
+			delete(confirmedLinks, id)
 		}
 	}
 
@@ -656,6 +827,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// The TUI owns the verdicts while it is alive; a prior carried from an
 		// earlier no-TUI pass would be hours old by the time the TUI exits.
 		delete(d.livePrior, profile)
+		delete(d.prevProbes, profile)
 		// The TUI enforces idle timeouts too (#1143). Drop this daemon's pane
 		// baselines so a TUI that closes later never leaves a stale one.
 		delete(d.idleTimeouts, profile)
@@ -683,19 +855,19 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// reasoning.
 		passStart := time.Now()
 		passBudgetSpent := false
+		statusPass := d.passStatusUpdate
+		if statusPass == nil {
+			statusPass = &StatusUpdatePass{}
+		}
+		prevProbes := d.prevProbes[profile]
 		priors := d.livePrior[profile]
 		nextPriors := make(map[string]liveStatusPrior, len(instances))
+		nextProbes := make(map[string]daemonPrevProbe, len(instances))
 		// probed holds the instances this pass sampled itself. A timed-out
 		// probe may still hold its instance's lock, so it is left out.
 		var probed []*Instance
 		for _, inst := range instances {
 			previousStatus := normalizeStatusString(string(inst.Status))
-			// Persisted stop and queue decisions supersede older live samples.
-			// Keep them intact so UpdateStatus can distinguish an intentional
-			// stop or capacity wait from a vanished pane, while detecting starts.
-			if prior, ok := priors[inst.ID]; ok && inst.Status != StatusStopped && inst.Status != StatusQueued {
-				inst.SeedLiveStatusPrior(prior.status, prior.flipPending)
-			}
 			if passBudgetSpent || time.Since(passStart) > syncPassBudget {
 				if !passBudgetSpent {
 					passBudgetSpent = true
@@ -707,7 +879,14 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 				statuses[inst.ID] = previousStatus
 				continue
 			}
-			if d.refreshInstanceStatusBounded(profile, inst) {
+			probe, cacheable := carryOverDaemonProbeState(prevProbes[inst.ID], inst, hookStatuses[inst.ID], time.Now())
+			// Persisted stop and queue decisions supersede older live samples.
+			// Keep them intact so UpdateStatus can distinguish an intentional
+			// stop or capacity wait from a vanished pane, while detecting starts.
+			if prior, ok := priors[inst.ID]; ok && inst.Status != StatusStopped && inst.Status != StatusQueued {
+				inst.SeedLiveStatusPrior(prior.status, prior.flipPending)
+			}
+			if d.refreshInstanceStatusBounded(profile, statusPass, inst) {
 				// Probe exceeded its per-instance budget. A detached goroutine is
 				// still inside UpdateStatus and may hold inst.mu, so reading
 				// GetStatusThreadSafe would block on that same lock — fall back to
@@ -742,8 +921,18 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 			if st, pending, sampled := inst.LiveStatusPrior(); sampled {
 				nextPriors[inst.ID] = liveStatusPrior{status: st, flipPending: pending}
 			}
+			if cacheable {
+				probe.status = inst.GetStatusThreadSafe()
+				if probe.status == StatusWaiting || probe.status == StatusIdle {
+					nextProbes[inst.ID] = probe
+				}
+			}
 		}
 		d.livePrior[profile] = nextPriors
+		if d.prevProbes == nil {
+			d.prevProbes = map[string]map[string]daemonPrevProbe{}
+		}
+		d.prevProbes[profile] = nextProbes
 		// Issue #3271: with no TUI, nothing else enforces idle timeouts.
 		d.enforceIdleTimeouts(profile, storage, probed, statuses)
 	}
@@ -788,7 +977,6 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// Cover fast transitions that completed before we observed a running snapshot.
 		d.emitHookTransitionCandidates(profile, byID, nil, statuses, hookCandidates)
 		d.emitDoneSignals(profile, byID, hookStatuses)
-		d.reconcilePendingInboxWakes(profile, byID, statuses)
 		d.lastStatus[profile] = copyStatusMap(statuses)
 		d.initialized[profile] = true
 		return choosePollInterval(statuses)
@@ -810,7 +998,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// ParentSessionID, which is exactly the top-level session whose
 		// operator has no other out-of-TUI signal. Gating the two together
 		// would reproduce the hole this exists to close.
-		d.notifyDesktop(profile, inst, to)
+		d.notifyDesktopTransition(profile, inst, from, to)
 
 		if !notifyEnabled || !instanceAcceptsTransitionEvents(inst) {
 			continue
@@ -819,7 +1007,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		// classifies the turn from the transcript and journals it once. A
 		// pending (unflushed) turn is picked up by recordTerminalTurns on the
 		// next poll, so skipping the edge here loses nothing.
-		_, _ = d.emitTurn(profile, inst, byID, from, to, time.Now(), true)
+		_, _ = d.emitTurnWith(profile, inst, byID, from, to, time.Now(), true, nil, hookStatuses[id])
 	}
 	// Issue #2806: an idle child whose process died; no turn, so not emitTurn.
 	d.confirmIdleExits(profile, byID, prev, statuses, notifyEnabled, time.Now())
@@ -829,7 +1017,6 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	d.emitCodexTurnFallbacks(profile, byID, statuses, notifyEnabled, time.Now())
 	d.emitDoneSignals(profile, byID, hookStatuses)
 	d.wakeForInfoDigests(profile, byID, statuses)
-	d.reconcilePendingInboxWakes(profile, byID, statuses)
 
 	// Last, after this pass's own sends and wakes: idle sessions on an
 	// outdated Claude/Codex build restart onto the new one ([sessions]
@@ -989,79 +1176,6 @@ func (d *TransitionDaemon) journalWriter(profile string) *health.AsyncWriter {
 	return writer
 }
 
-// reconcilePendingInboxWakes retries the wake for a pending record that wakes
-// an explicit non-conductor parent ([inbox] wake_on) once a later pass
-// observes the parent idle. Such a record committed while its parent was busy
-// otherwise waits for the parent's next turn: a Codex parent has no Stop-hook
-// drain, and a Claude parent can go idle between its Stop drain and the
-// commit. A conductor with its heartbeat on keeps upstream's heartbeat and
-// outbox path; one with the heartbeat off has no other retry, so it is
-// reconciled like any other parent. One reserved
-// wake per parent per pass; the reservation covers every pending record it
-// marks, survives a daemon restart, and is never resubmitted.
-func (d *TransitionDaemon) reconcilePendingInboxWakes(profile string, byID map[string]*Instance, statuses map[string]string) {
-	if d == nil || d.notifier == nil {
-		return
-	}
-	parents := map[string]bool{}
-	for _, inst := range byID {
-		if inst != nil && inst.ParentSessionID != "" {
-			parents[inst.ParentSessionID] = true
-		}
-	}
-	for parentID := range parents {
-		parent := byID[parentID]
-		if parent == nil {
-			continue
-		}
-		// Screen on the status this pass already observed. The wake itself
-		// re-checks idleness with a fresh bounded probe, so only parents with a
-		// pending record that still needs a wake ever pay for one.
-		switch Status(normalizeStatusString(statuses[parentID])) {
-		case StatusIdle, StatusWaiting:
-		default:
-			continue
-		}
-		if !InboxHasPending(parentID) || conductorHeartbeatOn(parent) {
-			continue
-		}
-		events, err := ReadInboxEvents(parentID)
-		if err != nil {
-			commsLog.Warn("wake_nudge_reconcile_read_failed",
-				slog.String("parent", parentID), slog.String("error", err.Error()))
-			continue
-		}
-		cfg := ResolveInboxConfigForInstance(parent)
-		wakes := func(ev TransitionNotificationEvent) bool {
-			return ev.Profile == profile && cfg.WakesFor(ev.Tier)
-		}
-		for _, event := range events {
-			// A record that already holds a submission must not reach the wake
-			// gate: its bounded status probe runs before the reservation.
-			if event.WakeSubmission != "" || !wakes(event) || turnAlreadyConsumed(parentID, event.TurnFingerprint) {
-				continue
-			}
-			d.notifier.fireReservedWakeNudge(parent, event, wakes)
-			break
-		}
-	}
-}
-
-// conductorHeartbeatOn reports whether inst is a conductor whose heartbeat
-// retries its pending wakes. Unreadable metadata counts as on, so the retry
-// never doubles a heartbeat it cannot see.
-func conductorHeartbeatOn(inst *Instance) bool {
-	if !isConductorSession(inst) {
-		return false
-	}
-	name := inst.ResolveConductorName()
-	if name == "" {
-		name, _ = legacyConductorNameFold(inst.Title)
-	}
-	meta, err := LoadConductorMeta(name)
-	return err != nil || meta.HeartbeatEnabled
-}
-
 // turnBaseline returns the per-instance completed-turn map for profile,
 // creating it on first use. Shared by seedTurnBaseline and recordTerminalTurns.
 func (d *TransitionDaemon) turnBaseline(profile string) map[string]string {
@@ -1122,14 +1236,32 @@ func (d *TransitionDaemon) seedTurnBaseline(profile string, byID map[string]*Ins
 			continue
 		}
 		signal := d.turnSignal(inst)
-		if lastTo, lastHash, ok := d.notifier.lastNotifiedTurn(id); ok && (lastTo != to || lastHash != signal) &&
-			!(lastTo == to && d.codexRunRecordCovers(inst, to)) {
+		lastTo, lastHash, notified := d.notifier.lastNotifiedTurn(id)
+		told := ""
+		if signal == "" && strings.HasPrefix(lastHash, bootAttentionPrefix) {
+			// The last wake told a quiet boot's attention; its turn signal
+			// is still the empty one.
+			told, lastHash = d.restoreAttentionClear(inst, lastHash), ""
+		}
+		if notified && (lastTo != to || lastHash != signal) &&
+			!(attentionClass(lastTo) == attentionClass(to) && d.codexRunRecordCovers(inst, to)) {
 			// Changed while down: recordTerminalTurns notifies it once. A
 			// Codex record under a run signal never equals the hook signal
 			// (issue #2900): it is seeded when the hook holds nothing newer.
 			continue
 		}
-		seen[id] = to + "|" + signal
+		key := to + "|" + signal
+		if signal == "" {
+			key += untokenedSpawnKeyPart(inst)
+			// A quiet boot's menu or permission prompt (bootAttention) is
+			// seeded as told only when the last wake carried it.
+			attention := d.bootAttention(inst, to, nil, time.Now())
+			if notified && told != "" && ((attention != "" && d.adoptToldAttention(id, attention, told)) ||
+				(attention == "" && d.keepUnreadAttention(inst, told))) {
+				key += "|" + told
+			}
+		}
+		seen[id] = key
 	}
 }
 
@@ -1223,8 +1355,28 @@ func (d *TransitionDaemon) recordTerminalTurns(
 			signal = transitionEventOutputHash(inst)
 		}
 		key := to + "|" + signal
+		if signal == "" && pi == nil {
+			// A replacement spawn keeps the status and the empty signal of the
+			// boot before it: the spawn is part of the key, so the key that
+			// boot committed does not hide the replacement's first edge.
+			key += untokenedSpawnKeyPart(inst)
+			// A quiet boot keeps its status and its empty signal when a menu
+			// opens or a permission hook fires; what asks for an answer is
+			// part of the key, so the key the dropped boot committed does not
+			// hide it.
+			if attention := d.bootAttention(inst, to, hookStatuses[id], time.Now()); attention != "" {
+				key += "|" + attention
+			} else if s := d.bootPanes[id]; !s.clearAt.IsZero() {
+				d.notifier.markAttentionClear(id, s.since, s.clearAt)
+			}
+		}
 		previous, known := seen[id]
 		if known && previous == key {
+			continue
+		}
+		if known && strings.HasPrefix(previous, key+"|") {
+			// The menu or prompt the parent was told about is gone: no news.
+			seen[id] = key
 			continue
 		}
 		// NOTE ON A SUPPRESSION THAT WAS TRIED AND REMOVED. A first observation
@@ -1265,9 +1417,9 @@ func (d *TransitionDaemon) recordTerminalTurns(
 		// under the size signal and then again under the turn signal.
 		var ok bool
 		if pi != nil {
-			_, ok = d.emitTurnWith(profile, inst, byID, string(StatusRunning), to, time.Now(), false, pi)
+			_, ok = d.emitTurnWith(profile, inst, byID, string(StatusRunning), to, time.Now(), false, pi, hookStatuses[id])
 		} else {
-			_, ok = d.emitTurn(profile, inst, byID, string(StatusRunning), to, time.Now(), false)
+			_, ok = d.emitTurnWith(profile, inst, byID, string(StatusRunning), to, time.Now(), false, nil, hookStatuses[id])
 		}
 		if !ok {
 			continue
@@ -1284,6 +1436,7 @@ func (d *TransitionDaemon) recordTerminalTurns(
 	for id := range seen {
 		if _, ok := statuses[id]; !ok {
 			delete(seen, id)
+			delete(d.bootPanes, id)
 		}
 	}
 }
@@ -1321,7 +1474,7 @@ func (d *TransitionDaemon) recordOrphanedPiRuns(profile string, inst *Instance, 
 			at = time.Unix(0, o.TurnEndNS)
 		}
 		v := &piTurnVerdict{Signal: signal}
-		if _, ok := d.emitTurnWith(profile, inst, byID, string(StatusRunning), string(StatusWaiting), at, false, v); ok {
+		if _, ok := d.emitTurnWith(profile, inst, byID, string(StatusRunning), string(StatusWaiting), at, false, v, nil); ok {
 			next[signal] = true
 		}
 	}
@@ -1351,6 +1504,9 @@ func (d *TransitionDaemon) emitDoneSignals(profile string, byID map[string]*Inst
 			continue
 		}
 		sig, ok := d.doneSignalFor(profile, id, hs)
+		if !ok && hs.DoneStatus == "" {
+			sig, ok = byID[id].antigravityStopDone(profile, hs)
+		}
 		if !ok {
 			continue
 		}
@@ -1605,6 +1761,8 @@ func (d *TransitionDaemon) shutdown() {
 	// Flush any in-flight async dispatches before closing storage so their
 	// logEvent/logMissed writes aren't lost when the process exits.
 	d.Flush()
+	// Stop and join the wake retry loops (they run past the counted legs).
+	stopWakeRetries(wakeLegBound)
 	d.closeCommsLedgers()
 	for _, s := range d.storages {
 		if s != nil {
@@ -1627,6 +1785,9 @@ func (d *TransitionDaemon) Flush() {
 	if d.notifier != nil {
 		d.notifier.Flush()
 	}
+	// Join the desktop alert goroutines (banner, sound, command hook), so
+	// `notify-daemon --once` does not exit before its alerts are delivered.
+	d.waitDesktopForShutdown()
 	for _, w := range d.journalWriters {
 		w.Stop(journalFlushTimeout)
 	}
@@ -1729,7 +1890,7 @@ func hookStatusFilePath(instanceID string) string {
 
 // HookTurnSeqSuffix names the file next to the hook file that holds the
 // instance's turn_seq as a decimal (#3012). The hook handler writes it on each
-// turn edge, under the status lock. It outlives <id>.json, which the TUI
+// turn edge, and a 0 at the first SessionStart, under the status lock. It outlives <id>.json, which the TUI
 // removes on every attach-return (ClearHookStatus); only the prune of a
 // deleted session's artifacts removes it.
 const HookTurnSeqSuffix = ".turnseq"
@@ -1768,6 +1929,50 @@ func readHookTurnSeq(instanceID string) uint64 {
 	return seq
 }
 
+// ReadHookStatusFile is the canonical reader of an instance's hook file:
+// no-follow and size-bounded, with the launch-generation checks applied, so a
+// record from another generation reads as none. For readers outside this
+// package (the web overlay, issue #3603).
+func ReadHookStatusFile(instanceID string) *HookStatus {
+	return readHookStatusFile(instanceID)
+}
+
+// hookTurnSeqZero tells a turn_seq recorded as zero from the zero
+// readHookTurnSeq also returns for a count that is missing or unreadable.
+// readable is false when a file that holds the count cannot be read or parsed,
+// or holds a count above zero. zero needs the 0 the handler writes to
+// <id>.turnseq at SessionStart.
+func hookTurnSeqZero(instanceID string) (zero, readable bool) {
+	if data, err := readStatusFileNoFollow(hookStatusFilePath(instanceID)); err == nil {
+		var raw struct {
+			TurnSeq uint64 `json:"turn_seq"`
+		}
+		if json.Unmarshal(data, &raw) != nil || raw.TurnSeq != 0 {
+			return false, false
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, false
+	}
+	hooksDir := GetHooksDir()
+	for _, path := range []string{
+		filepath.Join(hooksDir, instanceID+HookTurnSeqSuffix),
+		filepath.Join(hooksDir, "sandbox", instanceID, instanceID+HookTurnSeqSuffix),
+	} {
+		data, err := readStatusFileNoFollow(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, false
+		}
+		if n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64); err != nil || n != 0 {
+			return false, false
+		}
+		zero = true
+	}
+	return zero, true
+}
+
 func readHookStatusFile(instanceID string) *HookStatus {
 	if strings.TrimSpace(instanceID) == "" {
 		return nil
@@ -1795,6 +2000,8 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		ClaudePID                int           `json:"claude_pid"`
 		CodexStartedGeneration   string        `json:"codex_started_generation"`
 		CodexCompletedGeneration string        `json:"codex_completed_generation"`
+		CodexReplyFrom           string        `json:"codex_reply_from"`
+		CodexReplyText           string        `json:"codex_reply_text"`
 		CodexStartedSessionID    string        `json:"codex_started_session_id"`
 		CodexCompletedSessionID  string        `json:"codex_completed_session_id"`
 		CodexStartedSequence     uint64        `json:"codex_started_sequence"`
@@ -1809,6 +2016,9 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		PiOrphanRuns             []PiOrphanRun `json:"pi_orphan_runs"`
 		ReceivedAtNS             int64         `json:"received_at_ns"`
 		TurnSeq                  uint64        `json:"turn_seq"`
+		PriorWaitingNS           int64         `json:"prior_waiting_ns"`
+		ExitDisposition          string        `json:"exit_disposition"`
+		LaunchToken              string        `json:"launch_token"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil
@@ -1824,7 +2034,7 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		updatedAt = time.Unix(raw.Timestamp, 0)
 	}
 	hookStatus := &HookStatus{
-		Status:                   raw.Status,
+		Status:                   HookRecordStatus(raw.Status, raw.ExitDisposition),
 		SessionID:                raw.SessionID,
 		Event:                    raw.Event,
 		Source:                   raw.Source,
@@ -1844,14 +2054,21 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		CodexCompletedSequence:   raw.CodexCompletedSequence,
 		HookGeneration:           raw.HookGeneration,
 		Sequence:                 raw.Sequence,
+		LaunchToken:              raw.LaunchToken,
 		PiSettleTurnID:           raw.PiSettleTurnID,
 		PiSettleSessionID:        raw.PiSettleSessionID,
 		PiSettledAt:              raw.PiSettledAt,
 		Settles:                  raw.Settles,
 		PiRunID:                  raw.PiRunID,
 		PiOrphanRuns:             orphanArray(raw.PiOrphanRuns), PiOrphanCount: min(len(raw.PiOrphanRuns), PiOrphanRunsMax),
-		ReceivedAt: receivedAtFromNS(raw.ReceivedAtNS),
-		TurnSeq:    raw.TurnSeq,
+		ReceivedAt:     receivedAtFromNS(raw.ReceivedAtNS),
+		PriorWaitingAt: receivedAtFromNS(raw.PriorWaitingNS),
+		TurnSeq:        raw.TurnSeq,
+	}
+	// Only the host writer can vouch for a send. A sandbox controls its
+	// own scoped hook file and must not choose another session to wake.
+	if statusPath == filepath.Join(GetHooksDir(), instanceID+".json") {
+		hookStatus.CodexReplyFrom, hookStatus.CodexReplyText = raw.CodexReplyFrom, raw.CodexReplyText
 	}
 	maskConsumedCodexCompletion(instanceID, hookStatus)
 	return hookStatus
@@ -1952,9 +2169,13 @@ func (d *TransitionDaemon) emitHookTransitionCandidates(
 		// transition fast enough that no `running` snapshot was ever observed
 		// (a short prompt answered between polls), which is the common case
 		// for an interactive agent, so omitting it would miss most alerts.
-		d.notifyDesktop(profile, inst, to)
+		d.notifyDesktopTransition(profile, inst, string(StatusRunning), to)
 
-		_, _ = d.emitTurn(profile, inst, byID, string(StatusRunning), to, candidate.Timestamp, false)
+		// The candidate's event goes along: the hook file it came from can
+		// hold a later event by now (an async SessionStart over a
+		// PermissionRequest), and the boot judges must still see it.
+		captured := &HookStatus{Status: candidate.ToStatus, Event: candidate.Event, UpdatedAt: candidate.Timestamp, ReceivedAt: candidate.ReceivedAt}
+		_, _ = d.emitTurnWith(profile, inst, byID, string(StatusRunning), to, candidate.Timestamp, false, nil, captured)
 	}
 }
 
@@ -1993,12 +2214,14 @@ func terminalHookTransitionCandidate(tool string, hs *HookStatus) (hookTransitio
 		// hook file; keyed on the literal "codex" its turn ends never
 		// produced a candidate.
 		toolKey = "codex"
+	} else if IsAntigravityCompatible(tool) {
+		toolKey = "antigravity"
 	}
 	switch toolKey {
-	case "claude":
+	case "claude", "antigravity":
 		// SessionStart is intentionally excluded (initial prompt isn't task completion).
 		if event == "stop" || event == "permissionrequest" || event == "notification" {
-			return hookTransitionCandidate{ToStatus: to, Timestamp: hs.UpdatedAt, Event: hs.Event}, true
+			return hookTransitionCandidate{ToStatus: to, Timestamp: hs.UpdatedAt, ReceivedAt: hs.ReceivedAt, Event: hs.Event}, true
 		}
 	case "codex":
 		if isCodexTerminalHookEvent(event) {
@@ -2118,10 +2341,17 @@ func releasesDesktopEdge(status string) bool {
 // operator. No-op unless [notifications] desktop is enabled, and best-effort
 // after that: a status poll must never fail or stall because a notifier did.
 func (d *TransitionDaemon) notifyDesktop(profile string, inst *Instance, toStatus string) {
+	d.notifyDesktopTransition(profile, inst, "", toStatus)
+}
+
+// notifyDesktopTransition is notifyDesktop with the status the session left,
+// which the [notifications] command hook receives as "from".
+func (d *TransitionDaemon) notifyDesktopTransition(profile string, inst *Instance, fromStatus, toStatus string) {
 	if d == nil || d.deskNotifier == nil || inst == nil {
 		return
 	}
-	if !GetNotificationsSettings().GetDesktopEnabled() {
+	cfg := GetNotificationsSettings()
+	if !cfg.GetDesktopEnabled() || (cfg.DesktopChildren != nil && !*cfg.DesktopChildren && inst.ParentSessionID != "") {
 		return
 	}
 	// Narrower than the parent-routing status set: see desknotify.ShouldNotify.
@@ -2162,30 +2392,202 @@ func (d *TransitionDaemon) notifyDesktop(profile string, inst *Instance, toStatu
 	// result is already advisory: Notify never returns an error, and no caller
 	// branches on whether a banner appeared. The edge record above is written
 	// BEFORE the goroutine starts, so suppression does not depend on it.
+	//
+	// Everything below that can block (the skip_attached tmux query, the
+	// sound player, the command hook, the transcript read for the hook's
+	// message) runs inside that goroutine. The tmux query, notifier, player
+	// and hook each have their own timeout; the message read is a plain file
+	// read (or a bounded capture-pane for terminal tools).
+	sound := cfg.SoundFor(toStatus)
+	soundCommand := append([]string(nil), cfg.SoundCommand...)
+	hookArgv := append([]string(nil), cfg.Command...)
+	skipArgv := append([]string(nil), cfg.SkipCommand...)
+	check := len(skipArgv) > 0 && skipArgv[0] != ""
+	banner := cfg.Banner == nil || *cfg.Banner
+	hints := desknotify.Hints{
+		AppName:  strings.TrimSpace(cfg.AppName),
+		Category: strings.TrimSpace(cfg.Category),
+	}
+	if banner && d.readContext != nil && len(cfg.ReadTerminal) > 0 && cfg.ReadTerminal[0] != "" {
+		hints.Read = &desknotify.ReadAction{
+			Terminal: append([]string(nil), cfg.ReadTerminal...), Profile: profile, ID: inst.ID,
+			TerminalFailed: func() {
+				sessionLog.Warn("desktop_read_terminal_start_failed", slog.String("setting", "notifications.read_terminal"))
+			},
+		}
+	}
+	if len(soundCommand) == 0 {
+		// No player configured: the notifier carries the sound as a hint.
+		// With a player, the hint is left out so it never plays twice.
+		hints.Sound = sound
+	}
 	notif := desknotify.Notification{
 		SessionTitle: inst.Title,
 		Profile:      profile,
 		ToStatus:     toStatus,
+		Hints:        hints,
+	}
+	var event desknotify.Event
+	if check || len(hookArgv) > 0 {
+		event = desknotify.Event{
+			ID:              inst.ID,
+			Title:           inst.Title,
+			Profile:         profile,
+			From:            fromStatus,
+			To:              toStatus,
+			ParentSessionID: inst.ParentSessionID,
+			Tool:            inst.Tool,
+			Timestamp:       time.Now().UTC().Format(time.RFC3339),
+		}
+	}
+	// Read the tmux handle here, on the poll loop, for the skip_attached
+	// query and the event. (lastMessageForHook still reads the Instance in
+	// the goroutine: see its comment.)
+	tmuxSess := inst.GetTmuxSession()
+	if tmuxSess != nil {
+		event.TmuxSession = tmuxSess.Name
+	}
+	skipAttached := cfg.SkipAttached
+	clientAttached := d.deskClientAttached
+	if clientAttached == nil {
+		clientAttached = func(*Instance) (bool, error) { return humanClientAttached(tmuxSess) }
+	}
+	playSound := d.deskPlaySound
+	if playSound == nil {
+		playSound = desknotify.PlaySound
+	}
+	runCommand := d.deskRunCommand
+	if runCommand == nil {
+		runCommand = desknotify.RunCommand
 	}
 	instanceID := inst.ID
 	d.desktopWG.Add(1)
 	go func() {
 		defer d.desktopWG.Done()
-		if backend := d.deskNotifier.Notify(notif); backend != "" {
-			sessionLog.Debug("desktop_notification_sent",
+		if skipAttached {
+			attached, err := clientAttached(inst)
+			if err != nil {
+				// Fail open: a missed alert is the failure this feature
+				// exists to remove, a duplicate one only an annoyance.
+				sessionLog.Debug("desktop_notification_attached_check_failed",
+					slog.String("instance_id", instanceID),
+					slog.String("error", err.Error()))
+			} else if attached {
+				sessionLog.Debug("desktop_notification_skipped_attached",
+					slog.String("instance_id", instanceID),
+					slog.String("to_status", toStatus))
+				return
+			}
+		}
+		// Read once so both programs see exactly the same event. A failed
+		// or timed-out check must not suppress a genuine request for input.
+		var payload []byte
+		if check || len(hookArgv) > 0 {
+			event.Message = lastMessageForHook(inst)
+			var err error
+			payload, err = event.JSON()
+			if err != nil {
+				sessionLog.Warn("desktop_notification_command_payload_failed", slog.String("error", err.Error()))
+			} else if check {
+				if _, err := runCommand(skipArgv, payload); err == nil {
+					return
+				}
+			}
+		}
+		if banner {
+			notify := func(ctx context.Context) {
+				if backend := d.deskNotifier.NotifyContext(ctx, notif); backend != "" {
+					sessionLog.Debug("desktop_notification_sent", slog.String("instance_id", instanceID), slog.String("to_status", toStatus), slog.String("backend", backend))
+				}
+			}
+			if hints.Read != nil {
+				// Waiting for a click must not hold up the sound or command.
+				d.desktopWG.Add(1)
+				go func() { defer d.desktopWG.Done(); notify(d.readContext) }()
+			} else {
+				notify(context.Background())
+			}
+		}
+		if len(soundCommand) > 0 && sound != "" {
+			if err := playSound(soundCommand, sound); err != nil {
+				sessionLog.Debug("desktop_notification_sound_failed",
+					slog.String("instance_id", instanceID),
+					slog.String("error", err.Error()))
+			}
+		}
+		if len(hookArgv) > 0 && payload != nil {
+			res, err := runCommand(hookArgv, payload)
+			if err != nil {
+				sessionLog.Warn("desktop_notification_command_failed",
+					slog.String("instance_id", instanceID),
+					slog.String("command", hookArgv[0]),
+					slog.String("error", err.Error()),
+					slog.String("stderr", res.Stderr))
+				return
+			}
+			sessionLog.Debug("desktop_notification_command_ran",
 				slog.String("instance_id", instanceID),
-				slog.String("to_status", toStatus),
-				slog.String("backend", backend))
+				slog.String("command", hookArgv[0]),
+				slog.String("stdout", res.Stdout),
+				slog.String("stderr", res.Stderr))
 		}
 	}()
 }
 
-// waitDesktopNotifications blocks until every in-flight desktop notification
-// has finished. Exists so tests can assert on delivery without racing the
-// fire-and-forget dispatch; production never needs to wait.
-func (d *TransitionDaemon) waitDesktopNotifications() {
-	if d == nil {
-		return
+// hookMessageMaxRunes caps the last-reply text sent to a command hook.
+const hookMessageMaxRunes = 4000
+
+// lastMessageForHook reads the session's last assistant reply for the command
+// hook's "message" field, or "" when none can be read. Uses the read-only
+// GetLastResponse (never the BestEffort variant, which rebinds session ids)
+// and runs off the poll loop. That is safe because the daemon builds fresh
+// Instances on every pass and nothing after notifyDesktopTransition writes the
+// fields these readers use (the Claude reader also takes the session id under
+// mu). Cut on a rune boundary.
+func lastMessageForHook(inst *Instance) string {
+	if inst == nil {
+		return ""
 	}
-	d.desktopWG.Wait()
+	resp, err := inst.GetLastResponse()
+	if err != nil || resp == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(resp.Content)
+	if utf8.RuneCountInString(msg) > hookMessageMaxRunes {
+		msg = string([]rune(msg)[:hookMessageMaxRunes])
+	}
+	return msg
+}
+
+// humanClientAttached is the real skip_attached query: list-clients on the
+// session's own tmux socket, counting only non-control-mode clients (a
+// person's terminal). Never inferred from process names.
+func humanClientAttached(ts *tmux.Session) (bool, error) {
+	if ts == nil {
+		return false, fmt.Errorf("session has no tmux session")
+	}
+	return ts.HumanClientAttached()
+}
+
+// desktopShutdownWait bounds how long a flush waits for in-flight desktop
+// alerts. Each step of one alert is bounded (3s attached query, 3s notifier,
+// 10s+2s sound player, 10s+2s hook), so this covers the worst case of all of
+// them plus slack for the message read.
+const desktopShutdownWait = 35 * time.Second
+
+// waitDesktopForShutdown joins in-flight desktop alerts, up to
+// desktopShutdownWait. Every child they run has its own timeout, so the
+// goroutines end on their own soon after even if this gives up.
+func (d *TransitionDaemon) waitDesktopForShutdown() {
+	done := make(chan struct{})
+	go func() {
+		d.desktopWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(desktopShutdownWait):
+		sessionLog.Warn("desktop_notification_shutdown_wait_timeout",
+			slog.Duration("waited", desktopShutdownWait))
+	}
 }

@@ -45,6 +45,7 @@ type ClaudeOptionsPanel struct {
 	// accountTouched is set once the user moves the account row in this
 	// opening, so a parent change no longer re-applies the default (#2895).
 	accountTouched bool
+	autoNote       string
 	// Whether this panel is for fork dialog (fewer options)
 	isForkMode bool
 	// Total number of focusable elements
@@ -63,17 +64,17 @@ type ClaudeOptionsPanel struct {
 
 // NewClaudeOptionsPanel creates a new panel for NewDialog
 func NewClaudeOptionsPanel() *ClaudeOptionsPanel {
-	resumeInput := textinput.New()
+	resumeInput := newTextInput()
 	resumeInput.Placeholder = "session_id..."
 	resumeInput.CharLimit = 64
 	resumeInput.Width = 30
 
-	extraArgsInput := textinput.New()
+	extraArgsInput := newTextInput()
 	extraArgsInput.Placeholder = "e.g. --agent reviewer"
 	extraArgsInput.CharLimit = 512
 	extraArgsInput.Width = 44
 
-	startQueryInput := textinput.New()
+	startQueryInput := newTextInput()
 	startQueryInput.Placeholder = "initial prompt (not split on spaces)"
 	startQueryInput.CharLimit = 1024
 	startQueryInput.Width = 44
@@ -92,9 +93,9 @@ func NewClaudeOptionsPanel() *ClaudeOptionsPanel {
 func NewClaudeOptionsPanelForFork() *ClaudeOptionsPanel {
 	return &ClaudeOptionsPanel{
 		sessionMode:     0,
-		resumeIDInput:   textinput.New(), // Not used in fork mode
-		extraArgsInput:  textinput.New(), // Not used in fork mode
-		startQueryInput: textinput.New(), // Not used in fork mode
+		resumeIDInput:   newTextInput(), // Not used in fork mode
+		extraArgsInput:  newTextInput(), // Not used in fork mode
+		startQueryInput: newTextInput(), // Not used in fork mode
 		isForkMode:      true,
 		focusCount:      3, // skip, chrome, teammate
 	}
@@ -119,6 +120,7 @@ func (p *ClaudeOptionsPanel) SetDefaults(config *session.UserConfig) {
 // nothing. It only labels; the caller preselects with SetAccount.
 func (p *ClaudeOptionsPanel) SetDefaultAccount(account string) {
 	p.defaultAccount = strings.TrimSpace(account)
+	p.autoNote = ""
 }
 
 // SetAccounts populates the account row. Callers pass the configured Claude
@@ -137,6 +139,7 @@ func (p *ClaudeOptionsPanel) SetAccounts(accounts []string) {
 func (p *ClaudeOptionsPanel) SetAccount(account string) {
 	p.accountCursor = 0
 	p.accountTouched = false
+	p.autoNote = ""
 	for i, name := range p.accounts {
 		if name == account {
 			p.accountCursor = i + 1
@@ -674,7 +677,13 @@ func (p *ClaudeOptionsPanel) viewNewMode(labelStyle, activeStyle, dimStyle, head
 		if p.focusIndex == focusIdx {
 			label = activeStyle.Render("  ▶ Account:")
 		}
-		content += label + "\n    " + renderLabelPills(accountPillLabels(p.accounts, p.defaultAccount), p.accountCursor) + "\n"
+		labels := accountPillLabels(p.accounts, p.defaultAccount)
+		if p.autoNote != "" && !p.accountTouched {
+			labels[p.accountCursor] += " (" + p.autoNote + ")"
+		}
+		content += label + "\n    " + renderLabelPills(labels, p.accountCursor) + "\n"
+	} else if !p.isForkMode && p.autoNote != "" {
+		content += "    " + p.autoNote + "\n"
 	}
 
 	return content
@@ -736,4 +745,15 @@ func (p *ClaudeOptionsPanel) renderRadio(label string, selected, focused bool) s
 		return style.Render("(•) " + label)
 	}
 	return style.Render("( ) " + label)
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this ClaudeOptionsPanel keeps, after a live theme switch.
+func (p *ClaudeOptionsPanel) restylePlaceholders() {
+	if p == nil {
+		return
+	}
+	restyleTextInput(&p.resumeIDInput)
+	restyleTextInput(&p.extraArgsInput)
+	restyleTextInput(&p.startQueryInput)
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -156,13 +158,16 @@ func ledgerQueuedSend(r *sendqueue.Record, inboxOwned bool) {
 
 // queueSend records the send and hands it to the target's worker. It never
 // types anything itself; it returns at once.
-func queueSend(profile string, storage *session.Storage, inst *session.Instance, message string, images []string, tagged bool, ledgerSender string, requireInputPrompt, ignoreBudget bool, out *CLIOutput) {
+// queueSend reports replayed=true when an --idempotency-key matched a send
+// queued earlier: nothing new was queued, and the caller counts no send.
+func queueSend(profile string, storage *session.Storage, inst *session.Instance, message string, images []string, tagged bool, ledgerSender string, requireInputPrompt, ignoreBudget bool, idempotencyKey, held string, out *CLIOutput) (replayed bool) {
 	now := time.Now()
 	status := "unknown"
 	s := sendqueue.Send{
 		SessionID: inst.ID, SessionTitle: inst.Title, Tool: inst.Tool, Running: inst.Exists(),
 		Message: message, Images: images, RequireInputPrompt: requireInputPrompt,
-		Sender: ledgerSender, Deadline: now.Add(sendqueue.DefaultRetryBudget), Ledger: ledgerSendAllowed(),
+		CodexTagged: tagged && session.IsCodexCompatible(inst.Tool),
+		Sender:      ledgerSender, Deadline: now.Add(sendqueue.DefaultRetryBudget), Ledger: ledgerSendAllowed(),
 		IgnoreBudget: ignoreBudget,
 	}
 	if s.Sender == "" {
@@ -171,10 +176,29 @@ func queueSend(profile string, storage *session.Storage, inst *session.Instance,
 	if session.IsClaudeCompatible(inst.Tool) {
 		s.ClaudeSessionID = inst.ClaudeSessionID
 	}
-	rec, err := sendqueue.Enqueue(profile, sendQueueDir(storage), s, now)
+	var rec *sendqueue.Record
+	var err error
+	replay := false
+	if idempotencyKey != "" {
+		s.Key = sendIdempotencyKeyPrefix + idempotencyKey
+		var created bool
+		rec, created, err = sendqueue.EnqueueOnce(profile, sendQueueDir(storage), s, now)
+		if err == nil && !created {
+			// Another call queued under this key after the caller's
+			// LookupKey found none.
+			refuseKeyMismatch(rec, s, out)
+			replay = true
+		}
+	} else {
+		rec, err = sendqueue.Enqueue(profile, sendQueueDir(storage), s, now)
+	}
 	if err != nil {
 		out.Error(fmt.Sprintf("cannot queue send: %v", err), ErrCodeInvalidOperation)
 		exitCLI(1)
+	}
+	if replay {
+		replayQueuedSend(profile, rec, tagged, out)
+		return true
 	}
 	if rec.State == sendqueue.StateFailed {
 		out.ErrorWithData(fmt.Sprintf("send %s failed: %s", rec.SendID, rec.Reason), ErrCodeDeliveryFailed, queuedSendFields(rec))
@@ -190,8 +214,106 @@ func queueSend(profile string, storage *session.Storage, inst *session.Instance,
 	fields := queuedSendFields(rec)
 	fields["tagged"] = tagged
 	summary := fmt.Sprintf("Queued %s for '%s' (%s)", rec.SendID, inst.Title, status)
+	if held != "" {
+		fields["held"] = held
+		summary = fmt.Sprintf("Queued %s for '%s': goes out when %s is done (%s)", rec.SendID, inst.Title, send.ToolLabel(inst.Tool), held)
+	}
 	out.Success(summary, fields)
 	out.QuietNotice(summary + "; not delivered yet, see session send-status")
+	return false
+}
+
+// sendIdempotencyKeyPrefix keeps the keys callers pass to
+// `session send --idempotency-key` apart from the keys agent-deck queues
+// under itself (watcher deliveries), which share the queue's key index.
+const sendIdempotencyKeyPrefix = "send:"
+
+// maxIdempotencyKeyLen bounds a caller's key; a UUID or ULID fits easily.
+const maxIdempotencyKeyLen = 128
+
+// idempotencyKeyPattern is the key alphabet: no whitespace, no path
+// separators, and no leading '-', so a key can never read as an option on a
+// remote command line.
+var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+
+const idempotencyKeyFlagHelp = "Queued sends only: make the send idempotent. A repeat with the same key, target and text returns the first send_id (idempotent_replay=true) and queues nothing, for 7 days after that send ends; the same key with another target, text, --require-input-prompt or --ignore-budget is refused. 1-128 chars of A-Z a-z 0-9 . _ : -"
+
+// idempotencyKeyError reports why --idempotency-key cannot be used, or "".
+// queued says the send goes through the durable queue (--queue, or --json
+// on its own); the key means nothing to a synchronous send. An image is
+// copied anew on every call, so a repeat would never carry the same text.
+func idempotencyKeyError(key string, queued, images bool) string {
+	switch {
+	case len(key) > maxIdempotencyKeyLen || !idempotencyKeyPattern.MatchString(key):
+		return fmt.Sprintf("invalid --idempotency-key: use 1-%d characters of A-Z a-z 0-9 . _ : - (not starting with a symbol)", maxIdempotencyKeyLen)
+	case !queued:
+		return "--idempotency-key needs a queued send: add --queue (or use --json without --wait, --stream, --draft, --no-wait, --defer-if-busy)"
+	case images:
+		return "--idempotency-key cannot be combined with --image"
+	}
+	return ""
+}
+
+// keyedSend is what a keyed send must match to replay an earlier one.
+func keyedSend(inst *session.Instance, message string, requireInputPrompt, ignoreBudget bool) sendqueue.Send {
+	return sendqueue.Send{SessionID: inst.ID, Message: message, RequireInputPrompt: requireInputPrompt, IgnoreBudget: ignoreBudget}
+}
+
+// refuseKeyMismatch exits 1 when rec, found under the caller's key, is not
+// the send the caller describes. It never hands back that record (or its
+// text): the caller reused a key for a different intent.
+func refuseKeyMismatch(rec *sendqueue.Record, s sendqueue.Send, out *CLIOutput) {
+	if rec.SessionID != s.SessionID || rec.Message != s.Message || rec.RequireInputPrompt != s.RequireInputPrompt || rec.IgnoreBudget != s.IgnoreBudget {
+		out.Error("idempotency key already used for a different send (another target, text or delivery option); use a new key", ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+}
+
+// replayKeyedSend answers a keyed send whose key already names a kept
+// record, before any check that a first send has to pass (budget, prompt
+// delivery): a retry must get its send_id back even when the first send's
+// delivery spent the budget. It reports false when the key is new.
+// onReplay runs before the answer, which may exit.
+func replayKeyedSend(profile string, storage *session.Storage, s sendqueue.Send, key string, tagged bool, onReplay func(), out *CLIOutput) bool {
+	rec, err := sendqueue.LookupKey(sendQueueDir(storage), sendIdempotencyKeyPrefix+key)
+	if err != nil {
+		out.Error(fmt.Sprintf("cannot read the send queued under this idempotency key: %v", err), ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+	if rec == nil {
+		return false
+	}
+	refuseKeyMismatch(rec, s, out)
+	onReplay()
+	replayQueuedSend(profile, rec, tagged, out)
+	return true
+}
+
+// replayQueuedSend answers a repeat of an idempotent send with the record
+// the first call queued. Nothing is queued or typed; a worker is kicked
+// for a record still pending (a no-op when one is running), so a retry
+// after a lost reply also restarts delivery that a reboot interrupted.
+func replayQueuedSend(profile string, rec *sendqueue.Record, tagged bool, out *CLIOutput) {
+	fields := queuedSendFields(rec)
+	fields["tagged"] = tagged
+	fields["idempotent_replay"] = true
+	switch rec.State {
+	case sendqueue.StateFailed:
+		out.ErrorWithData(fmt.Sprintf("send %s failed: %s", rec.SendID, rec.Reason), ErrCodeDeliveryFailed, fields)
+		exitCLI(1)
+	case sendqueue.StateCancelled:
+		fields["success"], fields["delivery"] = false, sendqueue.StateCancelled
+		out.ErrorWithData(fmt.Sprintf("send %s was cancelled before delivery; queue it again under a new key", rec.SendID), ErrCodeDeliveryFailed, fields)
+		exitCLI(1)
+	}
+	if !rec.Final() {
+		if err := sendqueue.SpawnWorker(profile, rec.SessionID); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not start the delivery worker yet: %v\n", err)
+		}
+	}
+	summary := fmt.Sprintf("Already queued as %s (%s); nothing queued again", rec.SendID, rec.State)
+	out.Success(summary, fields)
+	out.QuietNotice(summary + "; see session send-status")
 }
 
 // queuedSendFields is the immediate --json reply for a queued send: the
@@ -231,7 +353,9 @@ func handleSessionSendStatus(profile string, args []string) {
 		fmt.Println("in the transcript (the row id recall timeline/follow use). Exit 0 when found, 2 for an unknown id.")
 		fmt.Println()
 		fmt.Println("landed is reported only on transcript evidence (a user row, or a queued message absorbed")
-		fmt.Println("into the turn). failed means nothing was typed, so resending is safe. A send whose outcome")
+		fmt.Println("into the turn). failed means not delivered: resending is safe only when nothing was typed. With")
+		fmt.Println("the reason \"typed, not submitted\" the text may still be in the input box: look at the session")
+		fmt.Println("before you send it again. A send whose outcome")
 		fmt.Println("could not be proven settles as typed/submitted (settled: true) and is never typed again.")
 		fmt.Println("uncertain means the attempt left no evidence (the delivering child left no result, as when the")
 		fmt.Println("worker restarted mid-send): it may or may not have been typed, is never typed again, and lands")
@@ -413,7 +537,8 @@ var loadSessions = loadSessionInstances
 // handOff readdresses a queued routed event to the session that replaced
 // its target.
 func handOff(r *sendqueue.Record, next *session.Instance) {
-	r.SessionID, r.SessionTitle, r.Tool, r.TargetStatus = next.ID, next.Title, next.Tool, ""
+	r.SessionID, r.SessionTitle, r.Tool, r.TargetStatus, r.NotReadyRefusals = next.ID, next.Title, next.Tool, "", 0
+	r.FirstNotReadyAt = ""
 }
 
 func nextPending(dir, target string) *sendqueue.Record {
@@ -499,6 +624,7 @@ const (
 	childTyped     childOutcome = iota // exit 0: typed, submission not confirmed
 	childSubmitted                     // exit 0 with confirmed submission
 	childNotSent                       // refused before typing: safe to retry
+	childRefused                       // refused before typing, now and later
 	childUnknown                       // anything else: may have been typed
 )
 
@@ -508,6 +634,7 @@ var notSentDeliveries = map[string]bool{
 	deliveryTargetBusy:        true,
 	deliveryComposerBlocked:   true,
 	deliveryAcceptanceRefused: true,
+	deliveryNotReady:          true,
 }
 
 // codexUnavailableRefusalLimit is how many consecutive "Codex identity
@@ -519,11 +646,32 @@ var notSentDeliveries = map[string]bool{
 // gets about fifteen seconds at the default poll.
 const codexUnavailableRefusalLimit = 5
 
+// Only deadline-free sends need a separate limit. Start it on the first
+// live-target not_ready refusal and keep it across retries and restarts.
+const notReadyRefusalLimit = 10 * time.Minute
+
+var notReadyNow = time.Now
+
+func notReadyExpired(r *sendqueue.Record) bool {
+	deadline, _ := time.Parse(time.RFC3339Nano, r.Deadline)
+	if !deadline.IsZero() {
+		return false
+	}
+	now := notReadyNow()
+	first, _ := time.Parse(time.RFC3339Nano, r.FirstNotReadyAt)
+	// A clock set back must not stretch the limit: start again.
+	if first.IsZero() || now.Before(first) {
+		r.FirstNotReadyAt = now.UTC().Format(time.RFC3339Nano)
+		return false
+	}
+	return now.Sub(first) >= notReadyRefusalLimit
+}
+
 // classifyChild reads a `session send --json` result. Only a refusal that
 // guarantees nothing was typed may be retried. Every other failure — an open
-// menu, a readiness timeout, no_evidence, a crash — may have typed the text,
-// so it is never reported failed (a client that resends on failed would
-// double the message): it settles as typed and the transcript decides.
+// menu, no_evidence, a crash — may have typed the text, so it settles as typed
+// and the transcript decides. The exception is in applyChildResult: typed, not
+// submitted, in a program without a transcript.
 func classifyChild(result map[string]interface{}, code int) (childOutcome, string) {
 	delivery, _ := result["delivery"].(string)
 	success, _ := result["success"].(bool)
@@ -532,6 +680,10 @@ func classifyChild(result map[string]interface{}, code int) (childOutcome, strin
 			return childSubmitted, ""
 		}
 		return childTyped, ""
+	}
+	if final, _ := result["final"].(bool); final {
+		reason, _ := result["error"].(string)
+		return childRefused, reason
 	}
 	if notSentDeliveries[delivery] {
 		return childNotSent, delivery
@@ -551,8 +703,8 @@ func classifyChild(result map[string]interface{}, code int) (childOutcome, strin
 	return childUnknown, reason
 }
 
-// sendChild starts the child that types one queued message; tests replace it.
-var sendChild = startChildSend
+// Tests can substitute the normal and guarded children without starting a process.
+var sendChild, sendChildGuarded func(profile, id, message, resultPath string) (int, func() int, error)
 
 // sendChildRelease types an entry released by `session queue release`: the
 // guarded child (--require-input-prompt) without the readiness wait
@@ -560,12 +712,6 @@ var sendChild = startChildSend
 // visible and is refused untyped otherwise. Tests replace it.
 var sendChildRelease = func(profile, id, message, resultPath string) (int, func() int, error) {
 	return startChildSendWithOptions(profile, id, message, resultPath, releaseChildOptions)
-}
-
-// deliverQueued drives one record to landed, failed (only when nothing was
-// typed), or settled typed/submitted.
-func deliverQueued(profile, dir string, rec *sendqueue.Record) {
-	deliverQueuedMode(profile, dir, rec, true)
 }
 
 func deliverQueuedAsync(profile, dir string, rec *sendqueue.Record) {
@@ -650,8 +796,13 @@ func deliverQueuedMode(profile, dir string, rec *sendqueue.Record, watch bool) {
 				return
 			}
 			stoppedPolls++
-			if rec.TargetStatus != targetStatusStopped {
-				_ = set(func(r *sendqueue.Record) { r.TargetStatus = targetStatusStopped })
+			if rec.TargetStatus != targetStatusStopped || rec.FirstNotReadyAt != "" {
+				// Time spent stopped is not a refusal by a live target: the
+				// restarted one gets the whole not_ready limit again.
+				_ = set(func(r *sendqueue.Record) {
+					r.TargetStatus = targetStatusStopped
+					r.FirstNotReadyAt, r.NotReadyRefusals = "", 0
+				})
 			}
 			wait := sendqueue.RetryDelay(poll, sendRetryBackoffMax(), stoppedPolls)
 			if left := time.Until(deadline); !deadline.IsZero() && left < wait {
@@ -660,6 +811,10 @@ func deliverQueuedMode(profile, dir string, rec *sendqueue.Record, watch bool) {
 			sleepUnlessQueueControl(dir, rec.SessionID, wait)
 			continue
 		}
+		if why := kickoffRefusal(rec, inst); why != "" {
+			fail(why)
+			return
+		}
 		stoppedPolls = 0
 		status, _ := fetchHookDrivenStatus(profile, inst.ID)
 		if shouldWaitForIdle(inst.Tool, status) {
@@ -667,12 +822,35 @@ func deliverQueuedMode(profile, dir string, rec *sendqueue.Record, watch bool) {
 				fail("target stayed busy past the retry budget")
 				return
 			}
-			_ = set(func(r *sendqueue.Record) { r.TargetStatus = status })
+			reason := rec.Reason
+			if session.HoldsWhileWorking(inst.Tool) {
+				reason = waitsReason(cmp.Or(holdReason(inst), "a turn is running"))
+			}
+			_ = set(func(r *sendqueue.Record) { r.TargetStatus, r.Reason = status, reason })
 			sleepUnlessQueueControl(dir, rec.SessionID, poll)
 			continue
 		}
+		if why := holdReason(inst); why != "" {
+			if pastDeadline() {
+				fail("not delivered before the retry budget ran out: " + why + " in this session")
+				return
+			}
+			if reason := waitsReason(why); rec.Reason != reason || rec.TargetStatus != status {
+				_ = set(func(r *sendqueue.Record) { r.TargetStatus, r.Reason = status, reason })
+			}
+			sleepUnlessQueueControl(dir, rec.SessionID, poll)
+			continue
+		}
+		if strings.HasPrefix(rec.Reason, waitsPrefix) {
+			_ = set(func(r *sendqueue.Record) { r.Reason = "" })
+		}
 		if processQueueControl(profile, dir, rec) {
 			continue
+		}
+		if session.HoldsWhileWorking(inst.Tool) && pastDeadline() {
+			// Left behind by a worker that died: nobody expects it any more.
+			fail("not delivered before the retry budget ran out")
+			return
 		}
 		path := session.LiveTranscriptPath(inst, instances)
 		var from int64
@@ -719,7 +897,7 @@ var startSendWorker = sendqueue.SpawnWorker
 // missing or archived session or loops.
 func handoffSuccessor(instances []*session.Instance, inst *session.Instance) *session.Instance {
 	seen := map[string]bool{inst.ID: true}
-	for next := inst.SupersededBy; next != "" && !seen[next]; {
+	for next := inst.SupersededByThreadSafe(); next != "" && !seen[next]; {
 		s := instanceByID(instances, next)
 		if s == nil {
 			return nil
@@ -728,13 +906,87 @@ func handoffSuccessor(instances []*session.Instance, inst *session.Instance) *se
 			return s
 		}
 		seen[next] = true
-		next = s.SupersededBy
+		next = s.SupersededByThreadSafe()
 	}
 	return nil
 }
 
+const waitsPrefix = "waits: "
+
+// waitsReason is a held record's Reason while its tool takes no message.
+func waitsReason(why string) string { return waitsPrefix + why + " in this session" }
+
+// holdReason is why inst's tool takes no message now by its own rule
+// (session.HoldsWhileWorking), "" when it does or has no rule. Tests replace
+// it.
+var holdReason = func(inst *session.Instance) string {
+	if !session.HoldsWhileWorking(inst.Tool) {
+		return ""
+	}
+	pane := inst.GetTmuxSession()
+	if pane == nil {
+		return "its screen cannot be read"
+	}
+	return session.GatedPane(pane, inst.Tool).HoldReason()
+}
+
+// holdForQueue is why a send that would be typed at once has to wait in the
+// queue: the tool's own rule, or older messages that still wait there. "" for
+// every tool without a rule.
+func holdForQueue(storage *session.Storage, inst *session.Instance) string {
+	if !session.HoldsWhileWorking(inst.Tool) {
+		return ""
+	}
+	if why := holdReason(inst); why != "" {
+		return why
+	}
+	return olderMessages(storage, inst)
+}
+
+// olderMessages is why a direct send has to let the queue go first.
+func olderMessages(storage *session.Storage, inst *session.Instance) string {
+	recs, err := sendqueue.List(sendQueueDir(storage), inst.ID)
+	if err != nil {
+		return "the queue cannot be read"
+	}
+	for _, r := range recs {
+		if r.State == sendqueue.StateQueued || r.State == sendqueue.StateTyping {
+			return "older messages are waiting"
+		}
+	}
+	return ""
+}
+
 func shouldWaitForIdle(tool, status string) bool {
 	return status == "" || status == "unknown" || status == "starting" || (status == "running" && !session.AcceptsInputWhileBusy(tool))
+}
+
+const queueReadyBudgetEnv = "AGENTDECK_QUEUE_READY_BUDGET"
+
+// Leave even the last attempt enough time to observe a stable idle prompt.
+func queueReadyBudget(r *sendqueue.Record, now time.Time) time.Duration {
+	end, _ := time.Parse(time.RFC3339Nano, r.Deadline)
+	if end.IsZero() {
+		first, _ := time.Parse(time.RFC3339Nano, r.FirstNotReadyAt)
+		if first.IsZero() {
+			return time.Minute
+		}
+		end = first.Add(notReadyRefusalLimit)
+	}
+	return max(5*time.Second, min(time.Minute, end.Sub(now)))
+}
+
+// A release can skip the worker loop. Check the same launch and deadline
+// in both paths before the worker records a typing attempt.
+func kickoffRefusal(rec *sendqueue.Record, inst *session.Instance) string {
+	if rec.KickoffRun == "" {
+		return ""
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, rec.Deadline)
+	if err != nil || !time.Now().Before(deadline) {
+		return "Antigravity first message expired"
+	}
+	return inst.KickoffHold(rec.KickoffRun)
 }
 
 // typeQueued hands one queued record to a `session send` child. The record
@@ -743,6 +995,9 @@ func shouldWaitForIdle(tool, status string) bool {
 // record no later worker types again. It returns false only when that
 // write failed, in which case nothing was typed.
 func typeQueued(profile, dir string, rec *sendqueue.Record, inst *session.Instance, instances []*session.Instance, status, path string, from int64, set func(func(*sendqueue.Record)) error) bool {
+	if why := kickoffRefusal(rec, inst); why != "" {
+		return set(func(r *sendqueue.Record) { r.State, r.Reason, r.Verdict = sendqueue.StateFailed, why, "unknown" }) == nil
+	}
 	// Budget gate at the typing boundary: a queued send or a released entry
 	// whose target went over an enforced cost budget while it waited fails
 	// untyped. It reuses the sessions the caller loaded for this attempt.
@@ -779,6 +1034,15 @@ func typeQueued(profile, dir string, rec *sendqueue.Record, inst *session.Instan
 		child = sendChildRelease
 	} else if rec.RequireInputPrompt {
 		child = sendChildGuarded
+	}
+	if rec.KickoffRun != "" {
+		// Even an explicit queue release must never send to another launch.
+		child = kickoffChildOptions(rec, status).start
+	} else if child == nil {
+		child = childSendOptions{
+			requireInputPrompt: rec.RequireInputPrompt,
+			readyBudget:        queueReadyBudget(rec, time.Now()),
+		}.start
 	}
 	pid, wait, err := child(profile, rec.SessionID, rec.Message, result)
 	if err != nil {
@@ -880,6 +1144,8 @@ func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code
 			} else {
 				r.Verdict = "unknown"
 			}
+		case childRefused:
+			r.State, r.Reason, r.Verdict = sendqueue.StateFailed, reason, "unknown"
 		case childNotSent:
 			r.State, r.Reason, r.Verdict = sendqueue.StateQueued, "retrying: "+reason, "queued"
 			streak := r.UnavailableRefusals + 1
@@ -892,8 +1158,24 @@ func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code
 					r.Reason = fmt.Sprintf("not delivered: the Codex session identity stayed unavailable for %d attempts (%s); "+
 						"nothing was typed. Restart the session, or resend with --codex-composer-fallback", r.UnavailableRefusals, detail)
 				}
+			} else if reason == deliveryNotReady {
+				r.NotReadyRefusals++
+				if notReadyExpired(r) {
+					detail, _ := result["error"].(string)
+					r.State, r.Verdict = sendqueue.StateFailed, "unknown"
+					if detail != "" {
+						r.Reason = fmt.Sprintf("not delivered: target stayed not_ready for %d attempts (%s); nothing was typed", r.NotReadyRefusals, detail)
+					} else {
+						r.Reason = fmt.Sprintf("not delivered: target stayed not_ready for %d attempts; nothing was typed", r.NotReadyRefusals)
+					}
+				}
 			}
 		default:
+			if result["delivery"] == deliveryTypedNotSubmitted && !query.SupportsDirectRows(session.RowsHarness(r.Tool)) {
+				// No Enter went out, and no transcript will tell whether a person pressed it.
+				r.State, r.Reason, r.Verdict = sendqueue.StateFailed, "typed, not submitted: "+strings.TrimPrefix(reason, deliveryTypedNotSubmitted+": "), "unknown"
+				return
+			}
 			r.State, r.Reason, r.Verdict = sendqueue.StateTyped, "outcome unknown ("+reason+"); not retyped, watching the transcript", "unknown"
 		}
 	})
@@ -960,7 +1242,7 @@ func watchLanded(profile string, rec *sendqueue.Record, set func(func(*sendqueue
 			}
 		}
 		if rec.TranscriptPath != "" {
-			if id, ts, ok := query.FindLanded(context.Background(), harness, rec.TranscriptPath, rec.TranscriptFrom, rec.Message, sentAt); ok {
+			if id, ts, ok := findLandedRecord(harness, rec, sentAt); ok {
 				_ = set(func(r *sendqueue.Record) {
 					r.State, r.Reason, r.Verdict, r.LandedRowID, r.LandedAt = sendqueue.StateLanded, "", "delivered", id, ts
 					if sid := claudeSessionIDFromTranscript(harness, r.TranscriptPath); sid != "" {
@@ -979,6 +1261,16 @@ func watchLanded(profile string, rec *sendqueue.Record, set func(func(*sendqueue
 		}
 		r.Settled = true
 	})
+}
+
+// findLandedRecord looks for rec's text in its transcript. A send that went
+// over Claude's socket carries the msg_id the receiver stores with the message.
+func findLandedRecord(harness string, rec *sendqueue.Record, sentAt time.Time) (id, ts string, ok bool) {
+	msgID, _ := rec.DeliveryEvidence["msg_id"].(string)
+	if harness == "claude" && msgID != "" {
+		return query.FindLandedSocket(context.Background(), rec.TranscriptPath, rec.TranscriptFrom, rec.Message, msgID, sentAt)
+	}
+	return query.FindLanded(context.Background(), harness, rec.TranscriptPath, rec.TranscriptFrom, rec.Message, sentAt)
 }
 
 // claudeSessionIDFromTranscript is the Claude conversation a transcript
@@ -1050,23 +1342,38 @@ func waitTurnStarted(profile, id string, max time.Duration) {
 	}
 }
 
-// startChildSend delivers through the normal `session send` path (readiness
+// start delivers through the normal `session send` path (readiness
 // wait, composer guard, submit verification) in a child process. Its input
 // and JSON result are files, not pipes: the child outlives a worker that
 // dies, reads the whole message regardless, and the next worker reads the
 // outcome from resultPath.
-var sendChildGuarded = func(profile, id, message, resultPath string) (int, func() int, error) {
-	return startChildSendWithOptions(profile, id, message, resultPath, childSendOptions{requireInputPrompt: true})
+func (opts childSendOptions) start(profile, id, message, resultPath string) (int, func() int, error) {
+	return startChildSendWithOptions(profile, id, message, resultPath, opts)
 }
 
-func startChildSend(profile, id, message, resultPath string) (int, func() int, error) {
-	return startChildSendWithOptions(profile, id, message, resultPath, childSendOptions{})
+func kickoffChildOptions(rec *sendqueue.Record, status string) childSendOptions {
+	if status == queueReleaseStatus {
+		opts := releaseChildOptions
+		opts.kickoffRun = rec.KickoffRun
+		return opts
+	}
+	return childSendOptions{kickoffRun: rec.KickoffRun, requireInputPrompt: true, readyBudget: queueReadyBudget(rec, time.Now())}
 }
 
-// childSendOptions are the extra `session send` flags a queue child carries.
+// childSendOptions configures a queue child.
 type childSendOptions struct {
-	requireInputPrompt bool // --require-input-prompt: refuse untyped without an input prompt
-	noWait             bool // --no-wait: skip the readiness wait
+	kickoffRun         string
+	requireInputPrompt bool          // --require-input-prompt: refuse untyped without an input prompt
+	noWait             bool          // --no-wait: skip the readiness wait
+	readyBudget        time.Duration // zero keeps the normal readiness wait
+}
+
+func (opts childSendOptions) readyEnv() string {
+	value := ""
+	if !opts.noWait && opts.readyBudget > 0 {
+		value = opts.readyBudget.String()
+	}
+	return queueReadyBudgetEnv + "=" + value
 }
 
 // releaseChildOptions: `session queue release` forces the guarded send and
@@ -1076,6 +1383,9 @@ var releaseChildOptions = childSendOptions{requireInputPrompt: true, noWait: tru
 // childSendArgs is the argv (after the executable) of a queue child.
 func childSendArgs(profile, id, msgPath string, opts childSendOptions) []string {
 	args := profileArgs(profile, "session", "send", id, "--message-file", msgPath, "--json", "--queue-worker")
+	if opts.kickoffRun != "" {
+		args = append(args, "--queue-kickoff-run="+opts.kickoffRun)
+	}
 	if opts.requireInputPrompt {
 		args = append(args, "--require-input-prompt")
 	}
@@ -1109,6 +1419,7 @@ func startChildSendWithOptions(profile, id, message, resultPath string, opts chi
 	// send, not a harness, and it resolves the target's transcript through
 	// the same CLAUDE_CONFIG_DIR its parent sees.
 	cmd.Env = append(os.Environ(), queueSendIDEnv+"="+strings.TrimSuffix(filepath.Base(resultPath), ".result")) //nolint:forbidigo // verbatim pass-through, see above
+	cmd.Env = append(cmd.Env, opts.readyEnv())
 	cmd.Stdout = out
 	if err := cmd.Start(); err != nil {
 		return 0, nil, errors.Join(err, out.Close())

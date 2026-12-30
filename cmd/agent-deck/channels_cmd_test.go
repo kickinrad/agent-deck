@@ -171,6 +171,12 @@ func runAgentDeckEnv(
 // start failure instead of calling t.Fatalf, so a test may run it from a
 // goroutine of its own. A non-zero exit is an exitCode, not an error.
 func execAgentDeckEnv(bin, home, stdin string, extraEnv []string, args ...string) (stdout, stderr string, exitCode int, err error) {
+	var out strings.Builder
+	stderr, exitCode, err = execAgentDeckEnvTo(&out, bin, home, stdin, extraEnv, args...)
+	return out.String(), stderr, exitCode, err
+}
+
+func execAgentDeckEnvTo(stdout io.Writer, bin, home, stdin string, extraEnv []string, args ...string) (stderr string, exitCode int, err error) {
 	// A CLI call that never exits fails here instead of hanging until the
 	// package's 10 minute alarm (#2937). WaitDelay bounds the wait on a
 	// grandchild (a tmux server, a daemon) still holding the output pipes.
@@ -180,9 +186,9 @@ func execAgentDeckEnv(bin, home, stdin string, extraEnv []string, args ...string
 	cmd.WaitDelay = 10 * time.Second
 	cmd.Env = agentDeckTestEnv(home, extraEnv)
 
-	var outBuf, errBuf strings.Builder
+	var errBuf strings.Builder
 	cmd.Stdin = strings.NewReader(stdin)
-	cmd.Stdout = &outBuf
+	cmd.Stdout = stdout
 	cmd.Stderr = &errBuf
 
 	if runErr := cmd.Run(); runErr != nil {
@@ -194,12 +200,16 @@ func execAgentDeckEnv(bin, home, stdin string, extraEnv []string, args ...string
 			err = runErr
 		}
 	}
-	return outBuf.String(), errBuf.String(), exitCode, err
+	return errBuf.String(), exitCode, err
 }
 
 // agentDeckExecTimeout bounds one execAgentDeckEnv call. No CLI call a test
 // makes waits this long by design; a call that does is hung.
 const agentDeckExecTimeout = 3 * time.Minute
+
+// A fresh HOME can read the built-in profile without bootstrapping a
+// database. Fixtures that inspect the subprocess store share this name.
+const cliTestProfile = "default"
 
 // agentDeckTestEnv is the environment runAgentDeckEnv gives the binary: the
 // parent's environment with HOME, XDG and agent-deck variables pointed at
@@ -256,7 +266,7 @@ func agentDeckTestEnv(home string, extraEnv []string) []string {
 	}
 	env = append(env,
 		"HOME="+home,
-		"AGENTDECK_PROFILE=ch_support_test",
+		"AGENTDECK_PROFILE="+cliTestProfile,
 		"TERM=dumb",
 		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
 		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
@@ -265,7 +275,7 @@ func agentDeckTestEnv(home string, extraEnv []string) []string {
 }
 
 // readSessionsJSON reads the persisted sessions for the test profile.
-// The CLI writes to ~/.agent-deck/profiles/ch_support_test/state.db AND
+// The CLI writes to ~/.agent-deck/profiles/default/state.db AND
 // (when present) sessions.json; we look at sessions.json which is the
 // human-readable mirror. Falls back to scanning state.db via `agent-deck list`
 // if needed.

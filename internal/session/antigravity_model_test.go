@@ -253,7 +253,7 @@ func TestAntigravityBareLauncherAcceptsConfiguredWrapper(t *testing.T) {
 		t.Fatalf("Command = %q, want %q", inst.Command, flags)
 	}
 	command, embedded := inst.buildAntigravityCommandWithPrompt("do the work")
-	if !embedded || !strings.HasSuffix(command, flags+" --prompt-interactive 'do the work'") {
+	if !embedded || !strings.HasSuffix(command, flags+" --prompt-interactive='do the work'") {
 		t.Fatalf("command = %q, embedded = %v", command, embedded)
 	}
 	inst.AntigravitySessionID = "conv-a"

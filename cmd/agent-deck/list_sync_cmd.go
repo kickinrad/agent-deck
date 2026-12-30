@@ -42,6 +42,9 @@ type listSyncOptions struct {
 	req   session.RemoteSyncRequest
 	focus bool
 	stats bool
+	// lookup is a focus request with --include-superseded: a fork-origin
+	// lookup (#3639), answered without touching the journal.
+	lookup bool
 }
 
 // options validates the sync flags after parsing. ok is false without
@@ -122,6 +125,7 @@ func handleListSync(profile string, includeSuperseded bool, opts listSyncOptions
 	if !includeSuperseded {
 		instances = defaultListInstances(instances)
 	}
+	opts.lookup = includeSuperseded && opts.focus
 	output, err := runListSync(storage, instances, opts)
 	if err != nil {
 		fmt.Printf("Error: list sync: %v\n", err)
@@ -167,6 +171,7 @@ func runListSync(storage *session.Storage, instances []*session.Instance, opts l
 	tmuxBefore := tmux.SubprocessStarts()
 	skipsBefore := tmux.CaptureBatchSkips()
 	live := session.FilterInstancesByArchive(rowsFor, false)
+	session.PrefetchListInventory(live)
 	refresh, cached := session.CLIStatusCandidates(live)
 	session.RefreshInstancesForCLIStatus(refresh)
 	for _, inst := range rowsFor {
@@ -203,16 +208,22 @@ func runListSync(storage *session.Storage, instances []*session.Instance, opts l
 	if len(infos) != len(rowsFor) {
 		return nil, fmt.Errorf("decoding list rows: got %d rows, want %d", len(infos), len(rowsFor))
 	}
+	// Ranked over the whole listing, so a focus row carries the rank a full
+	// pass gives it.
+	ranks := session.RemoteSyncRanks(instances)
 	rows := make([]session.RemoteSyncRow, len(infos))
 	for i := range infos {
-		rows[i] = session.RemoteSyncRow{RemoteSessionInfo: infos[i], Order: rowsFor[i].Order}
+		rows[i] = session.RemoteSyncRow{RemoteSessionInfo: infos[i], Order: rowsFor[i].Order, Rank: ranks[rowsFor[i].ID]}
 	}
 
 	journal := session.RemoteSyncJournalPath(storage.Path())
 	var env session.RemoteSyncEnvelope
-	if opts.focus {
+	switch {
+	case opts.lookup:
+		env, err = session.RemoteSyncLookupAnswer(rows, opts.req)
+	case opts.focus:
 		env, err = session.RemoteSyncFocusAnswer(journal, rows, opts.req)
-	} else {
+	default:
 		env, err = session.RemoteSyncAnswer(journal, rows, opts.req)
 	}
 	if err != nil {

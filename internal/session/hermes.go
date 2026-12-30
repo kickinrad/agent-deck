@@ -29,9 +29,11 @@ type hermesHookSeed struct {
 	Status                string `json:"status"`
 	Event                 string `json:"event"`
 	Timestamp             int64  `json:"ts"`
+	ReceivedAtNS          int64  `json:"received_at_ns,omitempty"`
 	HookGeneration        string `json:"hook_generation"`
 	Sequence              uint64 `json:"sequence"`
 	InitialMessagePending bool   `json:"initial_message_pending,omitempty"`
+	PriorWaitingNS        int64  `json:"prior_waiting_ns,omitempty"`
 }
 
 var hermesHookInstanceIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
@@ -62,7 +64,8 @@ func acquireHermesHookLocks(instanceID string) (*hermesHookLocks, error) {
 			locks.release()
 			return nil, err
 		}
-		f, err := os.OpenFile(filepath.Join(dir, instanceID+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+		// A sandbox can write to its own folder: never follow a link it left here.
+		f, err := os.OpenFile(filepath.Join(dir, instanceID+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			locks.release()
 			return nil, err
@@ -131,8 +134,22 @@ func (i *Instance) seedHermesHookGeneration(status string, pending bool) (string
 	defer func() { locks.release(); pruneHermesAbandonedScope(i.ID, opposite) }()
 	clearHermesHookScope(i.ID, opposite, false)
 	now := time.Now()
-	seed := hermesHookSeed{Status: status, Event: "agentdeck_spawn_seed", Timestamp: now.Unix(), HookGeneration: generation, InitialMessagePending: pending}
-	if err := atomicHermesJSON(filepath.Join(scope, i.ID+".json"), seed); err != nil {
+	// received_at_ns orders the seed against a hook in its "ts" second, as
+	// the hook handler's records are ordered (UpdateHookStatus).
+	seed := hermesHookSeed{Status: status, Event: "agentdeck_spawn_seed", Timestamp: now.Unix(), ReceivedAtNS: now.UnixNano(), HookGeneration: generation, InitialMessagePending: pending}
+	statusPath := filepath.Join(scope, i.ID+".json")
+	// The seed replaces the last record: keep an unseen turn it held.
+	var prev struct {
+		Status         string `json:"status"`
+		Event          string `json:"event"`
+		Timestamp      int64  `json:"ts"`
+		ReceivedAtNS   int64  `json:"received_at_ns"`
+		PriorWaitingNS int64  `json:"prior_waiting_ns"`
+	}
+	if data, err := readStatusFileNoFollow(statusPath); err == nil && json.Unmarshal(data, &prev) == nil {
+		seed.PriorWaitingNS = RestartPriorWaitingNS(prev.Status, prev.Event, prev.Timestamp, prev.ReceivedAtNS, prev.PriorWaitingNS)
+	}
+	if err := atomicHermesJSON(statusPath, seed); err != nil {
 		return "", err
 	}
 	// The control rename is the invalidation boundary. The seed is already
@@ -148,7 +165,13 @@ func (i *Instance) seedHermesHookGeneration(status string, pending bool) (string
 	i.HermesHookGeneration = generation
 	i.hookStatus = status
 	i.hookEvent = seed.Event
-	i.hookLastUpdate = now
+	// The same second/receipt pair the watcher reads back from the file.
+	i.hookLastUpdate = time.Unix(seed.Timestamp, 0)
+	i.hookReceivedAt, i.hookPriorWaitingAt = receivedAtFromNS(seed.ReceivedAtNS), receivedAtFromNS(seed.PriorWaitingNS)
+	i.bumpAckRevisionLocked() // a new hook record, as UpdateHookStatus records one
+	// The watcher's feed of this seed is no new event: order the turn it
+	// carries here, as UpdateHookStatus does for a restart record.
+	i.keepCarriedTurnUnseenLocked()
 	i.mu.Unlock()
 	return generation, nil
 }
@@ -207,15 +230,6 @@ func pruneHermesAbandonedScope(instanceID, dir string) {
 	if dir != GetHooksDir() {
 		_ = os.Remove(dir)
 	}
-}
-
-func hermesHookArtifactPaths(instanceID string) []string {
-	root := GetHooksDir()
-	var out []string
-	for _, dir := range []string{root, filepath.Join(root, "sandbox", instanceID)} {
-		out = append(out, filepath.Join(dir, instanceID+".json"), filepath.Join(dir, instanceID+".generation.json"))
-	}
-	return out
 }
 
 func (i *Instance) clearHermesHookArtifacts() {
@@ -296,7 +310,7 @@ func captureHermesSessionID(workspace string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hermesSessionsListTimeout)
 	defer cancel()
-	// #nosec G204 -- bin[0] is the configured/built-in hermes binary (GetToolCommand),
+	// #nosec G204 G702 -- bin[0] is the configured/built-in hermes binary (GetToolCommand),
 	// not runtime user input; args are fixed subcommand literals plus workspace, a
 	// filesystem path passed as an argv element (no shell), so no injection surface.
 	cmd := exec.CommandContext(ctx, bin[0], args...)
@@ -337,16 +351,6 @@ func (o *HermesOptions) ToArgs() []string {
 	return args
 }
 
-// NewHermesOptions creates HermesOptions with defaults from config.
-func NewHermesOptions(config *UserConfig) *HermesOptions {
-	opts := &HermesOptions{}
-	if config != nil && config.Hermes.YoloMode {
-		yolo := true
-		opts.YoloMode = &yolo
-	}
-	return opts
-}
-
 // UnmarshalHermesOptions deserializes HermesOptions from JSON wrapper.
 func UnmarshalHermesOptions(data json.RawMessage) (*HermesOptions, error) {
 	if len(data) == 0 {
@@ -381,7 +385,7 @@ func (i *Instance) buildHermesCommand(baseCommand string) string {
 
 	envPrefix := i.buildEnvSourceCommand()
 	if i.HermesHookGeneration != "" {
-		envPrefix += "export AGENTDECK_HOOK_GENERATION=" + shellescape.Quote(i.HermesHookGeneration) + "; "
+		envPrefix += "export AGENTDECK_HOOK_GENERATION=" + shellescape.Quote(i.HermesHookGeneration) + " && "
 	}
 
 	// AGENTDECK_* env injection is required for the shell hooks Hermes spawns
@@ -395,8 +399,7 @@ func (i *Instance) buildHermesCommand(baseCommand string) string {
 	// it needs shellescape's single quotes. ID is quoted as well (it is loaded
 	// from stored state without a charset check); Tool is guaranteed "hermes"
 	// by the guard above.
-	agentdeckEnvPrefix := fmt.Sprintf("AGENTDECK_INSTANCE_ID=%s AGENTDECK_TITLE=%s AGENTDECK_TOOL=%s AGENTDECK_PROFILE=%s ",
-		shellescape.Quote(i.ID), shellescape.Quote(i.Title), i.Tool, shellescape.Quote(sessionProfileEnvValue()))
+	agentdeckEnvPrefix := i.agentDeckEnvAssignments(i.Tool)
 	envPrefix += agentdeckEnvPrefix
 
 	// Passthrough: custom command from CLI (not the bare name)
@@ -449,17 +452,6 @@ func IsHermesGatewayReachable(gatewayURL string) bool {
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode < 500
-}
-
-// HermesSharedWorkspaceDir returns the base directory Hermes uses for
-// shared workspace sessions enabling multi-agent handoff visibility.
-// If the user config specifies a WorkspaceDir, that is used; otherwise
-// it falls back to a platform-appropriate temp directory.
-func HermesSharedWorkspaceDir() string {
-	if config, _ := LoadUserConfig(); config != nil && config.Hermes.WorkspaceDir != "" {
-		return config.Hermes.WorkspaceDir
-	}
-	return filepath.Join(os.TempDir(), "hermes-workspaces")
 }
 
 // hermesDefaultGatewayPort is the port hermes gateway always listens on.

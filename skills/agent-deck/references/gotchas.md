@@ -18,12 +18,15 @@ Friction points discovered during real usage. Work around them per the patterns 
 
 ### `session send --no-wait` can leave prompts typed-but-not-submitted
 
-On a freshly-launched Claude session, `agent-deck session send --no-wait <id> "..."` may paste the message into the input buffer before Claude is fully ready, leaving it TYPED but not SUBMITTED. Classic race.
+On a freshly launched session, `agent-deck session send --no-wait <id> "..."` waits up to 30 s for the agent's composer, types through the input gate, and presses Enter only when the composer is still the input surface. When the agent is not ready in time, or a trust, approval or selection dialog is up, the send types nothing, or leaves the text typed and reports `typed_not_submitted`, instead of pressing Enter. The same goes for an agent that has exited while its last screen is still up: when a shell owns the pane, or agent-deck cannot tell what does, the send is refused with `composer_blocked`, because a shell would run the message as a command. A program started by hand in that shell does not change this; only the agent itself does, started by its own name, an alias or a script that runs it. An agent started there under a name agent-deck does not know is refused, too. To use such a name, give it an entry: `[tools.NAME]` with its `command`, and `compatible_with = "claude"` (or `"codex"`) if it wraps one of them. `agent-deck doctor` lists the running sessions that take no messages now, and why. End your startup file or launcher with the agent; start nothing after it. A custom tool is checked only when its `command` or wrapper shows the shell (`agent; exec bash -i`); `agent-deck doctor` lists the tools it cannot judge. Restart the session, then send again.
 
-**Supported response:** omit `--no-wait` and allow the built-in readiness wait.
-If delivery remains uncertain, reobserve the target's output before retrying or
-ask the attached operator to submit the visible prompt. General terminal-key
-injection is outside this workflow.
+**What to do:**
+
+- Look first: `agent-deck -p <profile> session output <id> --pane`.
+- A dialog or menu is up: it is the owner's (or the agent's) to answer. Do not press Enter into it.
+- The agent was still starting: send again with plain `agent-deck -p <profile> session send <id> "..."` (no `--no-wait`); its readiness wait (`--timeout`, default 10m) covers the start, and its composer guard reports text left in the box before it types.
+
+**Never press a raw Enter to finish a send** (`tmux send-keys ... Enter`, or `session send-keys --enter`). It goes in without looking at the pane: if a menu or dialog is open, the Enter picks its highlighted option. Every automated keystroke goes through `agent-deck session send`.
 
 ### Slash commands typed with `session send` are unsafe
 

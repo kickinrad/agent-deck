@@ -59,7 +59,16 @@ func (i *Instance) antigravityFlagValue(flag string) string {
 	if i == nil || i.Tool != "antigravity" {
 		return ""
 	}
-	tokens, ok := shellwords.Split(strings.TrimSpace(i.antigravityCommand()))
+	return antigravityFlagValueFrom(i.antigravityCommand(), flag)
+}
+
+// antigravityLaunchModelFrom is the --model value of command, "" when none.
+func antigravityLaunchModelFrom(command string) string {
+	return antigravityFlagValueFrom(command, "--model")
+}
+
+func antigravityFlagValueFrom(command, flag string) string {
+	tokens, ok := shellwords.Split(strings.TrimSpace(command))
 	if !ok {
 		return ""
 	}

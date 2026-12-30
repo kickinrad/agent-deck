@@ -1,0 +1,35 @@
+# Fake credentials in upstream's public tests, each read before it was listed.
+# One exact file, rule and line per entry: a new or moved match still blocks.
+cmd/agent-deck/web_cmd_secweb_test.go:generic-api-key:26
+cmd/agent-deck/web_default_token_test.go:generic-api-key:261
+internal/obs/links/scan_test.go:generic-api-key:23
+internal/obs/security/security_test.go:generic-api-key:654
+internal/obs/security/security_test.go:generic-api-key:663
+internal/obs/security/security_test.go:private-key:653
+internal/recall/cards/preview_boundary_test.go:jwt:40
+internal/recall/cards/preview_controls_test.go:private-key:63
+internal/recall/cards/preview_failclosed_test.go:aws-access-token:139
+internal/recall/cards/preview_failclosed_test.go:aws-access-token:169
+internal/recall/cards/preview_failclosed_test.go:jwt:140
+internal/remotechat/round3_test.go:generic-api-key:28
+internal/remotechat/ssh_test.go:generic-api-key:86
+internal/session/spawn_prompt_secrets_test.go:generic-api-key:32
+internal/session/spawn_prompt_secrets_test.go:stripe-access-token:31
+internal/session/spawn_prompt_withheld_test.go:generic-api-key:258
+internal/session/spawn_prompt_withheld_test.go:stripe-access-token:257
+internal/session/testdata/codex-recovery/0.169.1-plain-200x50-nothing-below.ansi:generic-api-key:48
+internal/session/testdata/codex-recovery/0.177.1-filled-42x40-live.ansi:generic-api-key:46
+internal/trace/scrub_fuzz_test.go:generic-api-key:197
+internal/trace/scrub_fuzz_test.go:generic-api-key:218
+internal/trace/scrub_fuzz_test.go:private-key:70
+internal/trace/scrub_fuzz_test.go:private-key:72
+internal/trace/scrub_fuzz_test.go:slack-legacy-workspace-token:106
+internal/trace/scrub_fuzz_test.go:slack-legacy-workspace-token:111
+internal/ui/web_access_notice_test.go:generic-api-key:19
+internal/update/ratelimit_test.go:generic-api-key:222
+internal/watcher/webhook_test.go:generic-api-key:629
+internal/web/handlers_remote_sessions_test.go:generic-api-key:183
+internal/web/handlers_remote_sessions_test.go:generic-api-key:195
+internal/web/handlers_remote_sessions_test.go:generic-api-key:663
+internal/web/hosts_bound_ip_test.go:generic-api-key:20
+internal/web/weak_token_notice_test.go:generic-api-key:9

@@ -27,8 +27,9 @@ const (
 	toolDataAntigravitySessionIDKey  = "antigravity_session_id"
 	toolDataAntigravityDetectedAtKey = "antigravity_detected_at"
 
-	antigravityScanMinInterval = 2 * time.Second
-	antigravityStartupTimeSkew = 5 * time.Second
+	antigravityScanMinInterval      = 2 * time.Second
+	antigravityRotationScanInterval = 15 * time.Second
+	antigravityStartupTimeSkew      = 5 * time.Second
 	// antigravityMetadataMaxBytes caps how much of the CLI's metadata cache a
 	// scan reads. A large file must not stall every status pass.
 	antigravityMetadataMaxBytes = 8 << 20
@@ -47,42 +48,34 @@ const (
 
 var antigravitySessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
 
-// WriteAntigravitySessionIDToToolData merges the Antigravity CLI conversation
+// applyAntigravitySessionID merges the Antigravity CLI conversation
 // id and detection timestamp into the tool_data extras zone.
 //
 // An empty sessionID with intentionalClear=false omits the keys so
 // MergeToolDataExtras carries forward any stored binding written by another
 // process. An intentional clear writes explicit empty/zero values so sticky
 // merge clears the stored binding.
-func WriteAntigravitySessionIDToToolData(td json.RawMessage, sessionID string, detectedAt time.Time, intentionalClear bool) json.RawMessage {
+func applyAntigravitySessionID(m toolDataFields, sessionID string, detectedAt time.Time, intentionalClear bool) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" && !intentionalClear {
-		return td
-	}
-	m := map[string]json.RawMessage{}
-	if len(td) > 0 {
-		_ = json.Unmarshal(td, &m)
+		return false
 	}
 	if sessionID == "" {
 		m[toolDataAntigravitySessionIDKey] = json.RawMessage(`""`)
 		m[toolDataAntigravityDetectedAtKey] = json.RawMessage(`0`)
-	} else {
-		rawID, err := json.Marshal(sessionID)
-		if err != nil {
-			return td
-		}
-		m[toolDataAntigravitySessionIDKey] = rawID
-		if !detectedAt.IsZero() {
-			if rawAt, err := json.Marshal(detectedAt.Unix()); err == nil {
-				m[toolDataAntigravityDetectedAtKey] = rawAt
-			}
-		}
+		return true
 	}
-	out, err := json.Marshal(m)
+	rawID, err := json.Marshal(sessionID)
 	if err != nil {
-		return td
+		return false
 	}
-	return out
+	m[toolDataAntigravitySessionIDKey] = rawID
+	if !detectedAt.IsZero() {
+		if rawAt, err := json.Marshal(detectedAt.Unix()); err == nil {
+			m[toolDataAntigravityDetectedAtKey] = rawAt
+		}
+	}
+	return true
 }
 
 func stripAntigravityClearFromToolData(td json.RawMessage) json.RawMessage {
@@ -134,29 +127,21 @@ func ReadAntigravityDetectedAtFromToolData(td json.RawMessage) time.Time {
 	return time.Unix(blob.At, 0).UTC()
 }
 
-// WriteAntigravityForkParentToToolData records the conversation a forked child
+// applyAntigravityForkParent records the conversation a forked child
 // started from until it binds its own, so a reload during the /fork transition
 // still excludes the parent. An empty parent leaves the blob untouched: the
 // value is tiny and is ignored once a binding exists.
-func WriteAntigravityForkParentToToolData(td json.RawMessage, parentID string) json.RawMessage {
+func applyAntigravityForkParent(m toolDataFields, parentID string) bool {
 	parentID = strings.TrimSpace(parentID)
 	if parentID == "" {
-		return td
-	}
-	m := map[string]json.RawMessage{}
-	if len(td) > 0 {
-		_ = json.Unmarshal(td, &m)
+		return false
 	}
 	raw, err := json.Marshal(parentID)
 	if err != nil {
-		return td
+		return false
 	}
 	m[toolDataAntigravityForkParentKey] = raw
-	out, err := json.Marshal(m)
-	if err != nil {
-		return td
-	}
-	return out
+	return true
 }
 
 // antigravityForkParentForLoad applies a stored fork exclusion only while the
@@ -581,16 +566,127 @@ func (i *Instance) buildAntigravityResumeCommand() string {
 	return command
 }
 
-// antigravityLaunchPrefix is what every agy launch (start, restart, fork)
-// runs ahead of the agy command: the env sources, then the AGENTDECK_*
-// identity exported inline so hooks and a nested `agent-deck` inside agy
-// resolve this session and profile.
-func (i *Instance) antigravityLaunchPrefix() string {
-	return i.buildEnvSourceCommand() + fmt.Sprintf("AGENTDECK_INSTANCE_ID=%s AGENTDECK_TITLE=%s AGENTDECK_TOOL=%s AGENTDECK_PROFILE=%s ",
-		shellescape.Quote(i.ID), shellescape.Quote(i.Title), i.Tool, shellescape.Quote(sessionProfileEnvValue()))
+// buildAntigravityLaunchCommand wraps an Antigravity command with the
+// configured env sources plus AGENTDECK_INSTANCE_ID / AGENTDECK_PROFILE exports
+// so agy and any lifecycle hooks it spawns inherit them even when tmux starts
+// the command as the initial pane process before SetEnvironment runs (#3416).
+// When an explicit data_dir is configured (via account slot, ANTIGRAVITY_DATA_DIR,
+// active profile, or [antigravity].data_dir), ANTIGRAVITY_DATA_DIR is exported
+// to the launched agy process and its hooks as well.
+func (i *Instance) buildAntigravityLaunchCommand(cmd string) string {
+	profile := i.antigravityProfile()
+	envPrefix := fmt.Sprintf("export AGENTDECK_INSTANCE_ID=%s; export AGENTDECK_PROFILE=%s; ",
+		shellescape.Quote(i.ID), shellescape.Quote(profile))
+	account := i.antigravityAccount()
+	if dataDir := antigravityExplicitDataDirFor(account, profile, true); dataDir != "" {
+		envPrefix += fmt.Sprintf("export ANTIGRAVITY_DATA_DIR=%s; ", shellescape.Quote(dataDir))
+	}
+	return i.buildUngatedEnvSourceCommand() + envPrefix + cmd
 }
 
-func antigravityDataDir() string {
+func antigravityProfileFromDBPath(dbPath string) string {
+	if strings.TrimSpace(dbPath) == "" {
+		return ""
+	}
+	dir := filepath.Dir(filepath.Clean(dbPath))
+	if filepath.Base(filepath.Dir(dir)) == "profiles" {
+		return filepath.Base(dir)
+	}
+	return ""
+}
+
+func (i *Instance) antigravityProfile() string {
+	if i != nil {
+		if owner := i.restartDB.Load(); owner != nil {
+			if p := antigravityProfileFromDBPath(owner.Path()); p != "" {
+				return p
+			}
+		}
+	}
+	if strings.TrimSpace(os.Getenv("AGENTDECK_PROFILE")) != "" {
+		return resolvedProcessProfile()
+	}
+	if g := statedb.GetGlobal(); g != nil {
+		if p := antigravityProfileFromDBPath(g.Path()); p != "" {
+			return p
+		}
+	}
+	return resolvedProcessProfile()
+}
+
+// antigravityExplicitDataDirFor returns the explicitly configured Antigravity
+// CLI data directory for (account, profile), or "" when falling back to the
+// default ~/.gemini/antigravity-cli (or when a named account slot cannot be
+// resolved).
+//
+// Precedence (most specific first, mirroring Codex's CODEX_HOME chain):
+//  1. [profiles.<account>.antigravity].data_dir (per-session account slot;
+//     fails closed when account is set but has no configured data_dir or config
+//     cannot be loaded, so a named slot never crosses into another account's
+//     cache)
+//  2. ANTIGRAVITY_DATA_DIR environment variable (when useEnv is true)
+//  3. [profiles.<profile>.antigravity].data_dir (agent-deck profile)
+//  4. [antigravity].data_dir (global config override)
+func antigravityExplicitDataDirFor(account, profile string, useEnv bool) string {
+	account = strings.TrimSpace(account)
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		profile = resolvedProcessProfile()
+	}
+	cfg, err := LoadUserConfig()
+	if err != nil {
+		cfg = nil
+	}
+	if account != "" {
+		if cfg == nil {
+			return ""
+		}
+		if dir := cfg.GetProfileAntigravityDataDir(account); dir != "" {
+			return antigravityAbsoluteDataDir(dir)
+		}
+		return ""
+	}
+	if useEnv {
+		if envDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_DATA_DIR")); envDir != "" {
+			return antigravityAbsoluteDataDir(ExpandPath(envDir))
+		}
+	}
+	if cfg != nil {
+		if dir := cfg.GetProfileAntigravityDataDir(profile); dir != "" {
+			return antigravityAbsoluteDataDir(dir)
+		}
+		if dir := strings.TrimSpace(cfg.Antigravity.DataDir); dir != "" {
+			return antigravityAbsoluteDataDir(ExpandPath(dir))
+		}
+	}
+	return ""
+}
+
+// Resolve relative overrides before the pane changes to its project directory.
+// Both the exported path and the disk reader must use the same working directory.
+func antigravityAbsoluteDataDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	return sandboxedToolDir("Antigravity CLI data dir", abs)
+}
+
+// antigravityDataDirFor resolves the Antigravity CLI data directory for
+// (account, profile), falling back to ~/.gemini/antigravity-cli when no named
+// account slot is set. When account is non-empty and cannot be resolved, it
+// returns "" (fail closed) rather than reading the default account's cache.
+func antigravityDataDirFor(account, profile string, useEnv bool) string {
+	account = strings.TrimSpace(account)
+	if dir := antigravityExplicitDataDirFor(account, profile, useEnv); dir != "" {
+		return dir
+	}
+	if account != "" {
+		return ""
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
@@ -598,27 +694,19 @@ func antigravityDataDir() string {
 	return sandboxguard.MustHome("Antigravity CLI data dir (~/.gemini/antigravity-cli)", filepath.Join(home, ".gemini", "antigravity-cli"))
 }
 
-// antigravityTranscriptPath is the step log agy writes for the session's
-// conversation, brain/<id>/.system_generated/logs/transcript.jsonl under the
-// data dir, or "" when the session has no conversation, runs on another
-// machine or in a sandbox, or the file does not exist yet.
-func antigravityTranscriptPath(inst *Instance) string {
-	if inst.IsSSH() || inst.IsSandboxed() {
-		return ""
+func antigravityDataDir() string {
+	return antigravityDataDirFor("", "", true)
+}
+
+// antigravityDataDir resolves the Antigravity CLI data directory for this
+// session using the same precedence as antigravityExplicitDataDirFor, falling
+// back to ~/.gemini/antigravity-cli when no named account slot is set.
+func (i *Instance) antigravityDataDir() string {
+	if i == nil {
+		return antigravityDataDirFor("", "", true)
 	}
-	id, err := normalizeToolSessionID(FieldAntigravitySessionID, inst.effectiveAntigravitySessionID())
-	if err != nil || id == "" {
-		return ""
-	}
-	dir := antigravityDataDir()
-	if dir == "" {
-		return ""
-	}
-	path := filepath.Join(dir, "brain", id, ".system_generated", "logs", "transcript.jsonl")
-	if _, err := os.Stat(path); err != nil {
-		return ""
-	}
-	return path
+	account := i.antigravityAccount()
+	return antigravityDataDirFor(account, i.antigravityProfile(), true)
 }
 
 type antigravityConversationMetadataFile struct {
@@ -740,16 +828,26 @@ type antigravityLastCacheEntry struct {
 	ok   bool
 }
 
+const antigravityCacheMaxPaths = 32
+
+type antigravityMetadataCacheSlot struct {
+	key   antigravityCacheKey
+	entry antigravityMetadataCacheEntry
+}
+
+type antigravityLastCacheSlot struct {
+	key   antigravityCacheKey
+	entry antigravityLastCacheEntry
+}
+
 var (
 	antigravityMetadataCache struct {
 		sync.Mutex
-		key   antigravityCacheKey
-		entry antigravityMetadataCacheEntry
+		entries map[string]antigravityMetadataCacheSlot
 	}
 	antigravityLastCache struct {
 		sync.Mutex
-		key   antigravityCacheKey
-		entry antigravityLastCacheEntry
+		entries map[string]antigravityLastCacheSlot
 	}
 )
 
@@ -762,10 +860,11 @@ func antigravityCacheKeyFor(path string) (antigravityCacheKey, bool) {
 }
 
 // readAntigravityMetadata reads the CLI's conversation metadata, bounded and
-// cached so a large cache can never stall repeated status passes. The returned
-// maps are shared and must be treated as read-only. It also returns the
-// internal IDs the scan must keep out of every discovery path, including the
-// last_conversations fallback.
+// cached per path so multiple accounts do not evict each other and a large
+// cache can never stall repeated status passes. The returned maps are shared
+// and must be treated as read-only. It also returns the internal IDs the scan
+// must keep out of every discovery path, including the last_conversations
+// fallback.
 func readAntigravityMetadata(path string) (antigravityConversationMetadataFile, map[string]bool, bool) {
 	var meta antigravityConversationMetadataFile
 	key, statOK := antigravityCacheKeyFor(path)
@@ -773,8 +872,8 @@ func readAntigravityMetadata(path string) (antigravityConversationMetadataFile, 
 		return meta, nil, false
 	}
 	antigravityMetadataCache.Lock()
-	if antigravityMetadataCache.key == key {
-		entry := antigravityMetadataCache.entry
+	if slot, found := antigravityMetadataCache.entries[path]; found && slot.key == key {
+		entry := slot.entry
 		antigravityMetadataCache.Unlock()
 		return entry.meta, entry.internal, entry.ok
 	}
@@ -793,22 +892,29 @@ func readAntigravityMetadata(path string) (antigravityConversationMetadataFile, 
 		}
 	}
 	antigravityMetadataCache.Lock()
-	antigravityMetadataCache.key = key
-	antigravityMetadataCache.entry = antigravityMetadataCacheEntry{meta: meta, internal: internal, ok: true}
+	if antigravityMetadataCache.entries == nil {
+		antigravityMetadataCache.entries = make(map[string]antigravityMetadataCacheSlot)
+	} else if _, exists := antigravityMetadataCache.entries[path]; !exists && len(antigravityMetadataCache.entries) >= antigravityCacheMaxPaths {
+		clear(antigravityMetadataCache.entries)
+	}
+	antigravityMetadataCache.entries[path] = antigravityMetadataCacheSlot{
+		key:   key,
+		entry: antigravityMetadataCacheEntry{meta: meta, internal: internal, ok: true},
+	}
 	antigravityMetadataCache.Unlock()
 	return meta, internal, true
 }
 
 // readAntigravityLastConversations reads the workspace -> conversation map with
-// the same size cap and parsed cache as the metadata file.
+// the same size cap and per-path parsed cache as the metadata file.
 func readAntigravityLastConversations(path string) (map[string]string, bool) {
 	key, statOK := antigravityCacheKeyFor(path)
 	if !statOK {
 		return nil, false
 	}
 	antigravityLastCache.Lock()
-	if antigravityLastCache.key == key {
-		entry := antigravityLastCache.entry
+	if slot, found := antigravityLastCache.entries[path]; found && slot.key == key {
+		entry := slot.entry
 		antigravityLastCache.Unlock()
 		return entry.last, entry.ok
 	}
@@ -823,8 +929,15 @@ func readAntigravityLastConversations(path string) (map[string]string, bool) {
 		return nil, false
 	}
 	antigravityLastCache.Lock()
-	antigravityLastCache.key = key
-	antigravityLastCache.entry = antigravityLastCacheEntry{last: last, ok: true}
+	if antigravityLastCache.entries == nil {
+		antigravityLastCache.entries = make(map[string]antigravityLastCacheSlot)
+	} else if _, exists := antigravityLastCache.entries[path]; !exists && len(antigravityLastCache.entries) >= antigravityCacheMaxPaths {
+		clear(antigravityLastCache.entries)
+	}
+	antigravityLastCache.entries[path] = antigravityLastCacheSlot{
+		key:   key,
+		entry: antigravityLastCacheEntry{last: last, ok: true},
+	}
 	antigravityLastCache.Unlock()
 	return last, true
 }
@@ -998,9 +1111,9 @@ func (i *Instance) clearAntigravityPending() {
 }
 
 // antigravitySessionIDBoundElsewhere reports whether another agent-deck
-// session, in this profile or another local profile, already stores candidate. A conversation discovered
-// only through shared workspace metadata must never be stolen from the session
-// that bound it first.
+// session, in this profile or another local profile, already stores candidate.
+// A conversation discovered only through shared workspace metadata must never
+// be stolen from the session that bound it first.
 func (i *Instance) antigravitySessionIDBoundElsewhere(candidate string) bool {
 	if candidate == "" {
 		return false
@@ -1009,7 +1122,7 @@ func (i *Instance) antigravitySessionIDBoundElsewhere(candidate string) bool {
 	if i.antigravityBlockedRecently(key) {
 		return true
 	}
-	match := func(row *statedb.InstanceRow) bool {
+	match := func(_ string, row *statedb.InstanceRow) bool {
 		return row.ID != i.ID &&
 			strings.TrimSpace(ReadAntigravitySessionIDFromToolData(row.ToolData)) == candidate
 	}
@@ -1063,12 +1176,12 @@ func (i *Instance) rememberAntigravityBlocked(key string) {
 }
 
 // antigravityAnyProfileRow reports whether match accepts a session row in this
-// profile's state DB or in any other local profile's. The Antigravity cache
-// under ~/.gemini is shared by every profile of the user, so a conversation
-// owned by, or possibly created by, a session in another profile must count
-// too. Other profiles are opened read-only. Any error means some sessions are
-// unknown, and callers must fail closed.
-func (i *Instance) antigravityAnyProfileRow(match func(*statedb.InstanceRow) bool) (bool, error) {
+// profile's state DB or in any other local profile's. When profiles share an
+// Antigravity cache (such as the default ~/.gemini/antigravity-cli), a
+// conversation owned by, or possibly created by, a session in another profile
+// must count too. Other profiles are opened read-only. Any error means some
+// sessions are unknown, and callers must fail closed.
+func (i *Instance) antigravityAnyProfileRow(match func(profile string, row *statedb.InstanceRow) bool) (bool, error) {
 	if antigravityProfileScanHook != nil {
 		antigravityProfileScanHook()
 	}
@@ -1076,12 +1189,16 @@ func (i *Instance) antigravityAnyProfileRow(match func(*statedb.InstanceRow) boo
 	ownPath := ""
 	err := i.withOwningStateDB(func(db *statedb.StateDB) error {
 		ownPath = db.Path()
+		ownProfile := antigravityProfileFromDBPath(ownPath)
+		if ownProfile == "" {
+			ownProfile = i.antigravityProfile()
+		}
 		rows, err := db.LoadInstances()
 		if err != nil {
 			return err
 		}
 		for _, row := range rows {
-			if match(row) {
+			if match(ownProfile, row) {
 				found = true
 				return nil
 			}
@@ -1103,7 +1220,7 @@ var antigravityProfileScanHook func()
 
 // antigravityOtherProfilesRow scans every local profile's state DB except the
 // one at ownPath, read-only.
-func antigravityOtherProfilesRow(ownPath string, match func(*statedb.InstanceRow) bool) (bool, error) {
+func antigravityOtherProfilesRow(ownPath string, match func(profile string, row *statedb.InstanceRow) bool) (bool, error) {
 	profiles, err := ListProfiles()
 	if err != nil {
 		return true, fmt.Errorf("list profiles: %w", err)
@@ -1117,7 +1234,7 @@ func antigravityOtherProfilesRow(ownPath string, match func(*statedb.InstanceRow
 		if own != "" && sameFileKey(dbPath) == own {
 			continue
 		}
-		found, err := antigravityProfileDBRow(dbPath, match)
+		found, err := antigravityProfileDBRow(profile, dbPath, match)
 		if err != nil {
 			return true, fmt.Errorf("profile %q: %w", profile, err)
 		}
@@ -1128,7 +1245,7 @@ func antigravityOtherProfilesRow(ownPath string, match func(*statedb.InstanceRow
 	return false, nil
 }
 
-func antigravityProfileDBRow(dbPath string, match func(*statedb.InstanceRow) bool) (bool, error) {
+func antigravityProfileDBRow(profile, dbPath string, match func(profile string, row *statedb.InstanceRow) bool) (bool, error) {
 	db, err := statedb.OpenReadOnlyLive(dbPath)
 	if errors.Is(err, os.ErrNotExist) {
 		// A legacy profile with only sessions.json has no rows yet.
@@ -1143,7 +1260,7 @@ func antigravityProfileDBRow(dbPath string, match func(*statedb.InstanceRow) boo
 		return true, err
 	}
 	for _, row := range rows {
-		if match(row) {
+		if match(profile, row) {
 			return true, nil
 		}
 	}
@@ -1177,20 +1294,35 @@ func (i *Instance) antigravityWorkspaceDirs() []string {
 }
 
 // antigravityUnboundSiblingSharesWorkspace reports whether another unbound
-// Antigravity session, in this profile or another local profile, works in the
-// same directory. Shared
-// workspace metadata cannot say which unbound pane created a conversation, so
-// a new ID there is ambiguous and neither pane may adopt it.
+// Antigravity session sharing the same Antigravity data dir, in this profile
+// or another local profile, works in the same directory. Shared workspace
+// metadata cannot say which unbound pane created a conversation, so a new ID
+// there is ambiguous and neither pane may adopt it. Sessions pointed at
+// distinct data directories have separate caches and do not collide.
 func (i *Instance) antigravityUnboundSiblingSharesWorkspace() bool {
+	return i.antigravityUnboundSiblingSharesWorkspaceInDir(i.antigravityDataDir())
+}
+
+func (i *Instance) antigravityUnboundSiblingSharesWorkspaceInDir(rawOwnDataDir string) bool {
 	wantDirs := i.antigravityWorkspaceDirs()
 	if len(wantDirs) == 0 {
 		return false
 	}
-	key := "sibling\x00" + strings.Join(wantDirs, "\x00")
+	if rawOwnDataDir == "" {
+		rawOwnDataDir = i.antigravityDataDir()
+	}
+	ownDataDir := normalizePath(rawOwnDataDir)
+	ownProfile := i.antigravityProfile()
+	hasProcessEnv := strings.TrimSpace(os.Getenv("ANTIGRAVITY_DATA_DIR")) != ""
+	cfg, cfgErr := LoadUserConfig()
+	if cfgErr != nil {
+		cfg = nil
+	}
+	key := "sibling\x00" + ownDataDir + "\x00" + strings.Join(wantDirs, "\x00")
 	if i.antigravityBlockedRecently(key) {
 		return true
 	}
-	match := func(row *statedb.InstanceRow) bool {
+	match := func(rowProfile string, row *statedb.InstanceRow) bool {
 		if row.ID == i.ID || row.Tool != "antigravity" || !row.ArchivedAt.IsZero() {
 			return false
 		}
@@ -1202,6 +1334,27 @@ func (i *Instance) antigravityUnboundSiblingSharesWorkspace() bool {
 		}
 		if strings.TrimSpace(ReadAntigravitySessionIDFromToolData(row.ToolData)) != "" {
 			return false
+		}
+		if ownDataDir != "" {
+			sameProfile := rowProfile == ownProfile
+			// When this process has ANTIGRAVITY_DATA_DIR set, we cannot know
+			// whether another profile's daemon also has it set unless the
+			// sibling binds an explicit Antigravity account data_dir (which
+			// outranks env). Fail closed in that case instead of assuming
+			// disjoint caches.
+			rowAccount := strings.TrimSpace(row.Account)
+			hasExplicitAccountDir := rowAccount != "" && cfg != nil && cfg.GetProfileAntigravityDataDir(rowAccount) != ""
+			canCompare := cfg != nil && (sameProfile || !hasProcessEnv || hasExplicitAccountDir)
+			if canCompare {
+				if rowAccount != "" && !hasExplicitAccountDir {
+					// Apply the same legacy account handling as a restart.
+					rowAccount = instanceDataFromRow(row).Account
+				}
+				siblingDataDir := normalizePath(antigravityDataDirFor(rowAccount, rowProfile, sameProfile))
+				if siblingDataDir != "" && siblingDataDir != ownDataDir {
+					return false
+				}
+			}
 		}
 		path := row.WorktreePath
 		if strings.TrimSpace(path) == "" {
@@ -1265,9 +1418,46 @@ func (i *Instance) noteAntigravityOwnedCandidate(candidate string) bool {
 // mistake a sibling for the child.
 func (i *Instance) captureAntigravityForkKnownConversations() {
 	known := i.antigravityKnownConversations()
+	launch := i.pendingLaunchToken
+	if !i.launchTokenPending {
+		launch, _ = currentLaunchToken(i.ID)
+	}
 	i.mu.Lock()
+	i.antigravityForkLaunch = launch
 	i.antigravityForkKnownIDs = known
 	i.mu.Unlock()
+}
+
+// The fork sender has stronger evidence than ordinary workspace recency:
+// a pre-spawn inventory, a send time and exactly one new ID. Keep that
+// fallback for agy installations without hooks, but never across launches.
+func (i *Instance) antigravityForkCurrent(parent, candidate string) bool {
+	i.mu.RLock()
+	launch := i.antigravityForkLaunch
+	valid := !i.antigravitySessionCleared && i.antigravityForkParentID == parent
+	i.mu.RUnlock()
+	if !valid || i.foreignAntigravitySpawn() {
+		return false
+	}
+	if launch != "" {
+		// The pane initially opens its parent. Only a subsequent child
+		// hook can contradict our discovery.
+		if h := readHookStatusFile(i.ID); h != nil && h.LaunchToken == launch && h.SessionID != "" && h.SessionID != parent {
+			if h.SessionID != candidate || i.hookCwdIsForeign(h.Cwd) {
+				return false
+			}
+		}
+	}
+	current, _ := currentLaunchToken(i.ID)
+	return current == launch
+}
+
+func (i *Instance) foreignAntigravitySpawn() bool {
+	if instanceSpawnLockHeld(i.ID) {
+		_, own := ownSpawnLockAcquiredAt(i.ID)
+		return !own
+	}
+	return false
 }
 
 // bindAntigravityConversation publishes a binding to memory, tmux and SQLite.
@@ -1278,6 +1468,7 @@ func (i *Instance) bindAntigravityConversation(candidate string) {
 	i.mu.Lock()
 	i.AntigravitySessionID = candidate
 	i.AntigravityDetectedAt = now
+	i.lastAntigravityLiveProbeAt = now
 	i.antigravitySessionCleared = false
 	i.antigravityForkParentID = ""
 	i.antigravityPendingID = ""
@@ -1300,10 +1491,74 @@ func (i *Instance) bindAntigravityConversation(candidate string) {
 	}
 }
 
+// Scope the override to the old tmux session. A later CLI process can see
+// it, and killing the session drops it before the next launch. The caller
+// holds antigravitySyncMu so a status tick cannot race the change.
+const antigravitySupersededEnv = "AGENTDECK_AGY_SUPERSEDED_ID"
+
+// antigravitySupersededUnknown marks a set or clear made while the probe could
+// not name the live conversation. It is not a valid conversation ID.
+const antigravitySupersededUnknown = "?"
+
+func (i *Instance) supersedeAntigravityConversation() error {
+	t := i.GetTmuxSession()
+	if t == nil || i.SSHHost != "" || i.IsSandboxed() || !t.Exists() {
+		return nil
+	}
+	id := i.liveAntigravityConversationID(nil)
+	if id == "" {
+		id = antigravitySupersededUnknown
+	}
+	return t.SetEnvironment(antigravitySupersededEnv, id)
+}
+
+// An observer can have loaded this row before the latest spawn. Read the
+// hook and the launch marker from disk, never from that observer's cache.
+// The live presence lock and an explicit selection take precedence.
+func (i *Instance) antigravityHookCandidate(dataDir, launch string) string {
+	h := readHookStatusFile(i.ID)
+	if h == nil || h.LaunchToken != launch || i.hookCwdIsForeign(h.Cwd) || dataDir == "" {
+		return ""
+	}
+	switch h.Event {
+	case "SessionStart", "PreInvocation", "PostInvocation", "Stop":
+	default:
+		return ""
+	}
+	id := antigravityValidConversationID(h.SessionID)
+	if id == "" {
+		return ""
+	}
+	info, err := os.Lstat(filepath.Join(dataDir, "conversations", id+".db"))
+	if err != nil || !info.Mode().IsRegular() || i.antigravitySessionIDBoundElsewhere(id) {
+		return ""
+	}
+	// A slow ownership scan may have crossed a new launch or a manual set.
+	err = i.withOwningStateDB(func(db *statedb.StateDB) error {
+		row, err := db.LoadInstanceByID(i.ID)
+		if err == nil && row != nil && ReadAntigravitySessionIDFromToolData(row.ToolData) != "" {
+			return errors.New("already bound")
+		}
+		return err
+	})
+	if err != nil && !errors.Is(err, errNoStateDB) {
+		return ""
+	}
+	if current, ok := currentLaunchToken(i.ID); !ok || current != launch || i.foreignAntigravitySpawn() {
+		return ""
+	}
+	return id
+}
+
 // SyncAntigravitySessionID resolves and binds the Antigravity conversation ID
-// from explicit command flags, tmux environment, or local disk metadata.
+// from the live agy process presence lock, explicit command flags, tmux
+// environment, or local disk metadata.
 func (i *Instance) SyncAntigravitySessionID() string {
-	if i.Tool != "antigravity" {
+	return i.syncAntigravitySessionID(nil)
+}
+
+func (i *Instance) syncAntigravitySessionID(pass *StatusUpdatePass) string {
+	if !pass.IsAntigravityCompatible(i.Tool) {
 		return ""
 	}
 	// Serialize discovery with its commit: a slower scan must not publish an
@@ -1319,6 +1574,7 @@ func (i *Instance) SyncAntigravitySessionID() string {
 	wrapper := i.Wrapper
 	tmuxSession := i.tmuxSession
 	excludeID := strings.TrimSpace(i.antigravityForkParentID)
+	cleared := i.antigravitySessionCleared
 	startedAt := i.AntigravityStartedAt
 	if startedAt <= 0 && !i.LastStartedAt.IsZero() {
 		startedAt = i.LastStartedAt.UnixMilli()
@@ -1328,6 +1584,42 @@ func (i *Instance) SyncAntigravitySessionID() string {
 	workDir := i.EffectiveWorkingDir()
 	projectPath := i.ProjectPath
 	i.mu.RUnlock()
+
+	// Check the live agy process's presence lock first when local and running:
+	// it is direct per-pane proof of the active foreground conversation, so it
+	// catches in-pane /clear, /resume, and /fork transitions even after an
+	// earlier conversation ID was bound and persisted.
+	if sshHost == "" && !sandboxed && tmuxSession != nil {
+		liveID := i.liveAntigravityConversationID(pass)
+		// Bypass the env cache: session set may have run in another process.
+		old, err := tmuxSession.ReadEnvironment(antigravitySupersededEnv)
+		if err != nil {
+			if tmuxSession.Exists() {
+				return currentID
+			}
+			liveID = "" // the pane was replaced mid-probe: its ID is stale
+		}
+		if old == antigravitySupersededUnknown {
+			// The first ID seen afterwards may predate the choice: supersede it.
+			if liveID != "" {
+				_ = tmuxSession.SetEnvironment(antigravitySupersededEnv, liveID)
+			}
+			return currentID
+		}
+		if old != "" {
+			if liveID == "" || liveID == old {
+				// Also suppress stale env and workspace fallback after a clear.
+				return currentID
+			}
+			if err := tmuxSession.UnsetEnvironment(antigravitySupersededEnv); err != nil {
+				return currentID
+			}
+		}
+		if liveID != "" && liveID != excludeID && liveID != currentID {
+			i.bindAntigravityConversation(liveID)
+			return liveID
+		}
+	}
 
 	// A binding that reached memory but not SQLite is retried before the early
 	// return; otherwise a recovered database would never see it. Failures back
@@ -1365,15 +1657,33 @@ func (i *Instance) SyncAntigravitySessionID() string {
 		candidate, trusted = explicit, true
 	}
 	if candidate == "" && tmuxSession != nil {
-		if envID, err := tmuxSession.GetEnvironment("ANTIGRAVITY_SESSION_ID"); err == nil {
+		if envID, err := tmuxSession.ReadEnvironment("ANTIGRAVITY_SESSION_ID"); err == nil {
 			envID = strings.TrimSpace(envID)
 			if envID != "" && envID != excludeID && antigravitySessionIDPattern.MatchString(envID) {
 				candidate, trusted = envID, true
 			}
 		}
 	}
+	dataDir := ""
 	if candidate == "" && sshHost == "" && !sandboxed {
-		candidate = discoverAntigravityConversationFromDisk(antigravityDataDir(), workDir, projectPath, "", excludeID, startedAt)
+		dataDir = i.antigravityDataDir()
+		// Workspace recency cannot establish ownership for a fresh launch,
+		// even after two identical scans. The launch marker is committed
+		// before SaveWithGroups, independently of the observer's row.
+		if cleared || i.foreignAntigravitySpawn() {
+			return ""
+		}
+		if excludeID == "" {
+			if launch, ok := currentLaunchToken(i.ID); ok {
+				candidate = i.antigravityHookCandidate(dataDir, launch)
+				trusted = true
+			} else if startedAt <= 0 || spawnGenerationSnapshot(i.ID) > 0 {
+				return ""
+			}
+		}
+		if !trusted {
+			candidate = discoverAntigravityConversationFromDisk(dataDir, workDir, projectPath, "", excludeID, startedAt)
+		}
 	}
 	if candidate == "" {
 		return currentID
@@ -1384,12 +1694,15 @@ func (i *Instance) SyncAntigravitySessionID() string {
 	// that state stays unbound (fail safe) instead of adopting a sibling; the
 	// forking process's wait remains the only binder.
 	if !trusted {
+		if dataDir == "" {
+			dataDir = i.antigravityDataDir()
+		}
 		if excludeID != "" {
 			i.mu.RLock()
 			forkSentAt := i.antigravityForkSentAt
 			forkKnown := i.antigravityForkKnownIDs
 			i.mu.RUnlock()
-			if forkSentAt.IsZero() {
+			if forkSentAt.IsZero() || forkKnown == nil {
 				sessionLog.Debug("antigravity_fork_poll_without_send_time",
 					slog.String("instance_id", logging.SanitizeValue(i.ID)))
 				return ""
@@ -1400,7 +1713,7 @@ func (i *Instance) SyncAntigravitySessionID() string {
 				return ""
 			}
 			newIDs := antigravityUnknownConversations(
-				antigravityConversationsSince(antigravityDataDir(), i.antigravityWorkspaceDirs(), excludeID, forkSentAt),
+				antigravityConversationsSince(dataDir, i.antigravityWorkspaceDirs(), excludeID, forkSentAt),
 				forkKnown,
 			)
 			if len(newIDs) != 1 || newIDs[0] != candidate {
@@ -1419,7 +1732,7 @@ func (i *Instance) SyncAntigravitySessionID() string {
 			i.clearAntigravityPending()
 			return ""
 		}
-		if excludeID == "" && i.antigravityUnboundSiblingSharesWorkspace() {
+		if excludeID == "" && i.antigravityUnboundSiblingSharesWorkspaceInDir(dataDir) {
 			sessionLog.Debug("antigravity_binding_ambiguous_workspace",
 				slog.String("instance_id", logging.SanitizeValue(i.ID)))
 			i.clearAntigravityPending()
@@ -1427,35 +1740,64 @@ func (i *Instance) SyncAntigravitySessionID() string {
 		}
 	}
 
+	if !trusted && excludeID != "" && !i.antigravityForkCurrent(excludeID, candidate) {
+		return ""
+	}
+	// A legacy workspace scan can span a launch (including its commit
+	// before the new row is saved). Recheck before publishing its result.
+	if !trusted && excludeID == "" {
+		if _, launched := currentLaunchToken(i.ID); launched || instanceSpawnLockHeld(i.ID) || spawnGenerationSnapshot(i.ID) > 0 {
+			return ""
+		}
+	}
 	i.bindAntigravityConversation(candidate)
 	return candidate
 }
 
 // UpdateAntigravitySession refreshes the bound Antigravity conversation ID,
 // rate-limited to avoid unnecessary filesystem reads on render/status ticks.
-// A durable binding stops the scan entirely; only an unbound session, or one
-// whose SQLite write still has to be retried, reads the cache again.
+// Unbound sessions (and pending SQLite retries) scan every
+// antigravityScanMinInterval; already-bound local panes re-check their live
+// agy presence lock at antigravityRotationScanInterval so /clear and /resume
+// transitions are persisted without repeating disk metadata scans.
 func (i *Instance) UpdateAntigravitySession() {
-	if i.Tool != "antigravity" {
+	i.updateAntigravitySession(nil)
+}
+
+func (i *Instance) updateAntigravitySession(pass *StatusUpdatePass) {
+	if !pass.IsAntigravityCompatible(i.Tool) {
 		return
 	}
+	now := time.Now()
 	i.mu.Lock()
 	if i.AntigravitySessionID != "" && !i.antigravityBindingPending {
+		if i.SSHHost != "" || i.IsSandboxed() || i.tmuxSession == nil {
+			i.mu.Unlock()
+			return
+		}
+		if !i.lastAntigravityLiveProbeAt.IsZero() && now.Sub(i.lastAntigravityLiveProbeAt) < antigravityRotationScanInterval {
+			i.mu.Unlock()
+			return
+		}
+		i.lastAntigravityLiveProbeAt = now
+		i.mu.Unlock()
+		i.syncAntigravitySessionID(pass)
+		return
+	}
+	if !i.lastAntigravityScanAt.IsZero() && now.Sub(i.lastAntigravityScanAt) < antigravityScanMinInterval {
 		i.mu.Unlock()
 		return
 	}
-	if !i.lastAntigravityScanAt.IsZero() && time.Since(i.lastAntigravityScanAt) < antigravityScanMinInterval {
-		i.mu.Unlock()
-		return
-	}
-	i.lastAntigravityScanAt = time.Now()
+	i.lastAntigravityScanAt = now
 	i.mu.Unlock()
 
-	i.SyncAntigravitySessionID()
+	i.syncAntigravitySessionID(pass)
 }
 
 func (i *Instance) postStartSyncAntigravity(maxWait time.Duration) {
-	if i.Tool != "antigravity" {
+	// A switch must deliver its first message before waiting for a conversation.
+	// Its observer requires live pane evidence and owns the resulting binding.
+	if !IsAntigravityCompatible(i.Tool) || i.crossHarnessLaunch != nil {
 		return
 	}
 	if maxWait <= 0 || maxWait > AntigravityConfirmWait {
@@ -1469,7 +1811,7 @@ func (i *Instance) postStartSyncAntigravity(maxWait time.Duration) {
 // scan right after launch (or before a CLI fork) would report "not forkable"
 // for a session that is about to bind.
 func (i *Instance) WaitForAntigravitySession(maxWait time.Duration) string {
-	if i.Tool != "antigravity" {
+	if !IsAntigravityCompatible(i.Tool) {
 		return ""
 	}
 	if maxWait <= 0 {
@@ -1526,9 +1868,20 @@ func (i *Instance) stopAntigravityForkPane(err error) error {
 // and not a sibling that happened to be newer.
 func (i *Instance) antigravityKnownConversations() map[string]bool {
 	known := map[string]bool{}
-	dataDir := antigravityDataDir()
+	dataDir := i.antigravityDataDir()
 	if dataDir == "" {
 		return known
+	}
+	// The cache can lag a database already on disk. Its later appearance
+	// in metadata must not turn a pre-existing sibling into our child.
+	entries, err := os.ReadDir(filepath.Join(dataDir, "conversations"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil
+	}
+	for _, entry := range entries {
+		if id, ok := strings.CutSuffix(entry.Name(), ".db"); ok {
+			known[id] = true
+		}
 	}
 	wantDirs := make([]string, 0, 2)
 	if norm := normalizePath(i.EffectiveWorkingDir()); norm != "" {
@@ -1633,6 +1986,9 @@ func (i *Instance) waitForAntigravityForkChild(forkSentAt time.Time, knownBefore
 		knownBefore = i.antigravityForkKnownIDs
 		i.mu.RUnlock()
 	}
+	if knownBefore == nil || forkSentAt.IsZero() {
+		return false
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		i.mu.RLock()
@@ -1649,7 +2005,7 @@ func (i *Instance) waitForAntigravityForkChild(forkSentAt time.Time, knownBefore
 		// concurrent forks in one workspace make it ambiguous, so keep waiting
 		// and let the timeout fail loudly rather than bind a sibling's child.
 		newIDs := antigravityUnknownConversations(
-			antigravityConversationsSince(antigravityDataDir(), i.antigravityWorkspaceDirs(), parentID, forkSentAt),
+			antigravityConversationsSince(i.antigravityDataDir(), i.antigravityWorkspaceDirs(), parentID, forkSentAt),
 			knownBefore,
 		)
 		if len(newIDs) == 1 {
@@ -1668,11 +2024,14 @@ func (i *Instance) waitForAntigravityForkChild(forkSentAt time.Time, knownBefore
 				i.antigravitySyncMu.Lock()
 				i.mu.RLock()
 				currentID = strings.TrimSpace(i.AntigravitySessionID)
-				parentID = strings.TrimSpace(i.antigravityForkParentID)
 				i.mu.RUnlock()
 				if currentID != "" && currentID != parentID {
 					i.antigravitySyncMu.Unlock()
 					return true
+				}
+				if !i.antigravityForkCurrent(parentID, candidate) {
+					i.antigravitySyncMu.Unlock()
+					return false
 				}
 				i.bindAntigravityConversation(candidate)
 				i.antigravitySyncMu.Unlock()
@@ -1689,10 +2048,24 @@ func (i *Instance) waitForAntigravityForkChild(forkSentAt time.Time, knownBefore
 // CanForkAntigravity reports whether this Antigravity session currently has a
 // resolvable conversation ID to fork from.
 func (i *Instance) CanForkAntigravity() bool {
-	if i.Tool != "antigravity" {
+	return i.canForkAntigravity(i.DisplayFieldsThreadSafe())
+}
+
+// canForkAntigravity is CanForkAntigravity with the tool and wrapper SetField
+// writes under mu read by the caller under that lock (#3639).
+//
+// Every stored field it needs (tool, wrapper, command, bound id, detection
+// time) comes from f, so a TUI draw deciding on its non-blocking copy never
+// takes mu here (#3639).
+func (i *Instance) canForkAntigravity(f DisplayFields) bool {
+	tool, wrapper := f.Tool, f.Wrapper
+	if tool != "antigravity" {
 		return false
 	}
-	sid := i.effectiveAntigravitySessionID()
+	sid := strings.TrimSpace(f.AntigravitySessionID)
+	if sid == "" {
+		sid = extractAntigravityConversationID(f.Command, f.Wrapper)
+	}
 	if sid == "" {
 		return false
 	}
@@ -1706,22 +2079,20 @@ func (i *Instance) CanForkAntigravity() bool {
 		// execution scope.
 		return false
 	}
-	i.mu.RLock()
-	detectedAt := i.AntigravityDetectedAt
-	explicit := extractAntigravityConversationID(i.Command, i.Wrapper) != ""
-	i.mu.RUnlock()
-	if _, ok := stripAntigravitySessionFlags(i.antigravityCommand()); !ok {
+	detectedAt := f.AntigravityDetectedAt
+	explicit := extractAntigravityConversationID(f.Command, f.Wrapper) != ""
+	if _, ok := stripAntigravitySessionFlags(antigravityCommandFor(f.Command)); !ok {
 		// CanFork drives the TUI/Web affordance; a command the fork builder
 		// would refuse must not offer the key in the first place.
 		return false
 	}
-	if _, ok := stripAntigravityConversationFromWrapper(i.Wrapper); !ok {
+	if _, ok := stripAntigravityConversationFromWrapper(wrapper); !ok {
 		return false
 	}
 	if explicit || (!detectedAt.IsZero() && time.Since(detectedAt) < 5*time.Minute) {
 		return true
 	}
-	return antigravityConversationExistsOnDisk(normalized)
+	return antigravityConversationExistsInDir(i.antigravityDataDir(), normalized)
 }
 
 // buildAntigravityForkCommandForTarget builds the one-shot launch command for
@@ -1795,6 +2166,7 @@ func (i *Instance) CreateForkedAntigravityInstanceWithOptions(
 	}
 	forked.tmuxSession.SetGroupPath(forked.GroupPath)
 	forked.Tool = "antigravity"
+	forked.setAccountThreadSafe(i.antigravityAccount())
 	wrapper, ok := stripAntigravityConversationFromWrapper(i.Wrapper)
 	if !ok {
 		return nil, "", fmt.Errorf("cannot fork: Antigravity wrapper %q has no {command} placeholder, so its arguments cannot be rewritten safely", i.Wrapper)
@@ -1825,4 +2197,15 @@ func (i *Instance) CreateForkedAntigravityInstanceWithOptions(
 	}
 
 	return forked, cmd, nil
+}
+
+// antigravityTranscriptPath is the step log agy writes for the session's
+// conversation, or "" when openAntigravityTranscript finds none.
+func antigravityTranscriptPath(inst *Instance) string {
+	transcript, err := inst.openAntigravityTranscript("")
+	if err != nil {
+		return ""
+	}
+	defer transcript.Close()
+	return transcript.path
 }

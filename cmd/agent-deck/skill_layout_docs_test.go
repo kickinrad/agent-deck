@@ -59,30 +59,46 @@ func TestRepoShipsOneAgentDeckSkill(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("parse marketplace.json: %v", err)
 	}
+	// The plugin root is what Claude Code copies on install, and the desktop
+	// app uploads it to every SSH host, so it must be skills/, not the repo.
+	if len(manifest.Plugins) != 1 {
+		t.Fatalf("marketplace.json lists %d plugins, want 1", len(manifest.Plugins))
+	}
 	for _, p := range manifest.Plugins {
 		if p.Name == "deck" {
 			continue // the fork's Claude Code mod ships agents, not skills
 		}
-		// The source is what an install copies into the plugin cache, so it
-		// names the skills folder, never the repo root.
-		if p.Source != "./skills" {
-			t.Errorf("marketplace.json plugin source = %q, want ./skills", p.Source)
-		}
-		if len(p.Skills) != 1 || p.Skills[0] != "./agent-deck" {
-			t.Errorf("marketplace.json plugin skills = %v, want [./agent-deck]", p.Skills)
+		if p.Source != "./skills" || len(p.Skills) != 1 || p.Skills[0] != "./agent-deck" {
+			t.Errorf("marketplace.json plugin source = %q, skills = %v, want ./skills and [./agent-deck]", p.Source, p.Skills)
 		}
 	}
+}
+
+// realPath is the absolute path with every symlink resolved, so a link that
+// stays inside the skill on paper but points out through a symlink is caught.
+func realPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
 }
 
 var markdownLink = regexp.MustCompile(`\]\(([^)\s]+)\)`)
 
 // Every relative link in the skill must resolve, so a folded or renamed
-// reference cannot leave the SKILL.md table pointing at a missing file.
+// reference cannot leave the SKILL.md table pointing at a missing file. It
+// must also stay inside skills/agent-deck, the only part of the repo the
+// plugin installs; repo docs are linked by GitHub URL.
 func TestAgentDeckSkillRelativeLinksResolve(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..", "skills", "agent-deck")
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	realRoot, err := realPath(root)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", root, err)
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -99,8 +115,13 @@ func TestAgentDeckSkillRelativeLinksResolve(t *testing.T) {
 				if target == "" || strings.Contains(target, "://") || strings.HasPrefix(target, "mailto:") {
 					continue
 				}
-				if _, err := os.Stat(filepath.Join(filepath.Dir(path), target)); err != nil {
+				resolved, err := realPath(filepath.Join(filepath.Dir(path), target))
+				if err != nil {
 					t.Errorf("%s:%d links %q, which does not exist", path, i+1, m[1])
+					continue
+				}
+				if rel, err := filepath.Rel(realRoot, resolved); err != nil || !filepath.IsLocal(rel) {
+					t.Errorf("%s:%d links %q, which resolves outside the installed skill; use a GitHub URL", path, i+1, m[1])
 				}
 			}
 		}
@@ -143,7 +164,7 @@ func TestAgentDeckSkillEvalsCoverEveryArea(t *testing.T) {
 		}
 		count[e.Area]++
 	}
-	for _, area := range []string{"core", "fleet", "session-share", "recall", "retro", "repro", "contributing"} {
+	for _, area := range []string{"core", "fleet", "session-share", "recall", "retro", "repro", "contributing", "observability"} {
 		if count[area] < 2 {
 			t.Errorf("area %q has %d task evals, want at least 2", area, count[area])
 		}

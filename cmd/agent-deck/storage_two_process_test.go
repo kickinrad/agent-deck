@@ -25,7 +25,9 @@ func TestStorageTwoCLIProcesses(t *testing.T) {
 			configDir := filepath.Join(home, ".config", "agent-deck")
 			require.NoError(t, os.MkdirAll(configDir, 0700))
 			require.NoError(t, os.WriteFile(filepath.Join(configDir, "config.toml"), []byte("[profiles.seminno]\n"), 0600))
-			db, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", "ch_support_test", "state.db"))
+			out, stderr, code := runAgentDeck(t, home, "list", "--json")
+			require.Zero(t, code, "%s %s", out, stderr)
+			db, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", cliTestProfile, "state.db"))
 			require.NoError(t, err)
 			require.NoError(t, db.Migrate())
 			t.Cleanup(func() { db.Close() })
@@ -102,7 +104,7 @@ exit 0
 				require.NoError(t, err, "first CLI: %s", aOut)
 			}
 			// A fresh third database reader verifies both process outcomes.
-			check, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", "ch_support_test", "state.db"))
+			check, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", cliTestProfile, "state.db"))
 			require.NoError(t, err)
 			defer check.Close()
 			rows, err := check.LoadInstances()

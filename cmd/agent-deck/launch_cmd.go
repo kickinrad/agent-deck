@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,8 @@ import (
 // parent inbox both key off this line; without it "done" is never trustworthy.
 const assertDoneInstruction = "\n\n## Final step — assert completion\n" +
 	"When the task is fully done, print exactly this as the last line of your final message:\n" +
-	"  ===AGENTDECK_DONE=== status=ok summary=<what you accomplished, one line>\n" +
-	"Use status=fail if you could not complete it; put the blocker in the summary."
+	"  ===AGENTDECK_DONE=== status=<ok|fail> summary=<what you accomplished, one line>\n" +
+	"Write ok when it is done, or fail if you could not complete it and put the blocker in the summary."
 
 // applyAssertDone appends the completion-sentinel instruction when enabled and
 // there is an initial message to attach it to. A no-op for an empty message
@@ -48,6 +49,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
 	title := fs.String("title", "", "Session title (defaults to folder name; an explicit title is locked against Claude's session-name sync)")
 	titleShort := fs.String("t", "", "Session title (short)")
+	color := fs.String("color", "", "Session tint saved before first start ('#RRGGBB' or ANSI 0..255)")
 	group := fs.String("group", "", "Group path (defaults to parent folder)")
 	groupShort := fs.String("g", "", "Group path (short)")
 	command := fs.String("cmd", "", "Tool/command to run (e.g., 'claude' or 'codex --dangerously-bypass-approvals-and-sandbox')")
@@ -56,7 +58,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	message := fs.String("message", "", "Initial message to send once agent is ready")
 	messageShort := fs.String("m", "", "Initial message to send (short)")
 	messageFile := fs.String("message-file", "", "Read the initial message from a file ('-' for stdin); avoids shell quoting of long prompts")
-	noWait := fs.Bool("no-wait", false, "Don't wait for agent to be ready before sending message (Antigravity embeds it when the launcher is agy; a wrapper or custom tool waits for the composer)")
+	noWait := fs.Bool("no-wait", false, "Don't wait for agent to be ready before sending message (Antigravity embeds it when the launcher is agy; a wrapper or custom tool waits for the composer). The message is still typed only into the agent's input prompt: the send waits up to 30s for it to appear, and is refused if it does not")
 	ignoreBudget := fs.Bool("ignore-budget", false, ignoreBudgetFlagHelp)
 	assertDone := fs.Bool("assert-done", false, "Append a completion-sentinel instruction to the message (default on for -c claude)")
 	noAssertDone := fs.Bool("no-assert-done", false, "Disable the completion-sentinel instruction")
@@ -216,6 +218,11 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if *capabilities {
 		writeCreationCatalog(profile, fs, *jsonOutput)
 		return
+	}
+	sessionColor := strings.TrimSpace(*color)
+	if !session.IsValidSessionColor(sessionColor) {
+		NewCLIOutput(*jsonOutput, false).Error("invalid color: expected '#RRGGBB' or ANSI 0..255", ErrCodeInvalidOperation)
+		exitCLI(1)
 	}
 	validatedAdditionalPaths, pathValidationErr := validateCreationPaths(additionalPaths)
 	if pathValidationErr != nil {
@@ -477,7 +484,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 
 	// Load sessions
-	storage, instances, _, err := loadSessionData(profile)
+	storage, instances, _, err := loadSessionDataFor(profile, session.MayCreateProfile)
 	if err != nil {
 		out.Error(err.Error(), ErrCodeNotFound)
 		exitCLI(1)
@@ -549,6 +556,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		newInstance.GroupPath = derivedLaunchGroup(profile, typedGroup)
 	}
 
+	// SessionStart hooks can read the initial registration before Start returns.
+	newInstance.Color = sessionColor
+
 	// An initial message is a send: an enforced cost budget refuses the
 	// launch before the session is saved or started (a worktree made for it
 	// is removed again).
@@ -615,8 +625,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 	// #2895: no --account or AGENTDECK_ACCOUNT → [claude].default_account,
 	// applied once the tool is known (Claude sessions only).
+	var accountNote string
 	if newInstance.Account == "" {
-		newInstance.Account = defaultCLIAccountSlot(newInstance, parentInstance)
+		newInstance.Account, accountNote = defaultCLIAccountSlot(newInstance, parentInstance, instances)
 	}
 	if err := newInstance.ValidateAccount(); err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
@@ -744,8 +755,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		exitCLI(1)
 	}
 
+	// A Codex kickoff also registers the session before tmux accepts the
+	// command. A rejected spawn must not leave that row looking idle.
 	var creationRollback *startupCreationRollback
-	if *startupQuery != "" {
+	if *startupQuery != "" || (initialMessage != "" && session.IsCodexCompatible(newInstance.Tool)) {
 		creationRollback = &startupCreationRollback{
 			id:        newInstance.ID,
 			removeRow: func() error { return storage.RemoveSessionAndVerify(newInstance.ID, nil, nil) },
@@ -834,7 +847,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	tree := session.NewGroupTreeWithGroups(instances, groups)
 	maxC := session.GroupMaxConcurrent(tree, newInstance.GroupPath)
 	if session.ShouldQueue(instances, newInstance.GroupPath, maxC) {
-		if creationRollback != nil {
+		if *startupQuery != "" {
 			err := creationRollback.run("queue startup query", func() error {
 				return fmt.Errorf("startup query cannot be queued; retry when group capacity is available")
 			})
@@ -849,7 +862,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		// initial insert above — saveSessionData → SaveWithGroups is
 		// the load-modify-write rewrite that loses sibling launches'
 		// rows under concurrency.
-		if err := storage.InsertSessionAndVerify(newInstance, tree); err != nil {
+		if err := creationRollback.run("save queued state", func() error { return storage.InsertSessionAndVerify(newInstance, tree) }); err != nil {
 			out.Error(fmt.Sprintf("failed to save queued state: %v", err), ErrCodeInvalidOperation)
 			exitCLI(1)
 		}
@@ -861,9 +874,16 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 			"group":          newInstance.GroupPath,
 			"max_concurrent": maxC,
 		}
+		if accountNote != "" {
+			queuedJSON["account_note"] = accountNote
+			queuedJSON["account"] = newInstance.Account
+		}
 		addModelInfoJSON(queuedJSON, newInstance.LaunchModelInfo())
 		addEffortJSON(queuedJSON, newInstance)
 		addClaudeOptionsJSON(queuedJSON, newInstance)
+		if accountNote != "" && !*jsonOutput && !quietMode {
+			printAccountChoice(newInstance.Account, accountNote)
+		}
 		out.Success(fmt.Sprintf("Queued session: %s (group at cap %d)", newInstance.Title, maxC), queuedJSON)
 		return
 	}
@@ -938,6 +958,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		}
 	}
 	newInstance.RecordTelemetryCreate(telemetry.ViaCLILaunch)
+	if warning := newInstance.SpawnWarning(); warning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	}
 
 	// Capture session ID from tmux
 	newInstance.PostStartSync(3 * time.Second)
@@ -963,17 +986,24 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// Even in no-wait mode, run a send-verification loop so Enter-loss
 	// races don't silently drop the initial prompt.
 	//
-	// v1.7.64 (internal task "54-launch-verify-prompt"): after the initial
-	// sendWithRetryTarget pass, run verifyPromptConsumedAfterLaunch to catch
-	// the welcome-screen race where claude eats the first Enter. 10s budget
-	// per window + single retry + stderr warning on persistent no-op.
+	// After the initial sendWithRetryTarget pass, verifyPromptConsumedAfterLaunch
+	// looks for up to 10s and warns on stderr when the prompt was not taken.
+	warned := &strings.Builder{}
+	warned.WriteString(newInstance.SpawnWarning())
+	warn := io.MultiWriter(os.Stderr, warned)
 	if initialMessage != "" && !startWithMessage {
 		tmuxSess := newInstance.GetTmuxSession()
 		if tmuxSess != nil {
-			// One pre-send probe (#1777) shared with the recovery pass
-			// below, whose attribution gate needs the same provenance (#1855).
-			opts := launchPromptSendOptions(tmuxSess, newInstance.Tool)
-			if _, err := sendWithRetryTarget(tmuxSess, initialMessage, skipClaudeDeliveryVerify(newInstance.Tool), opts); err != nil {
+			gated, _, err := sendLaunchPromptNoWait(tmuxSess, newInstance.Tool, initialMessage, launchNoWaitInputWait)
+			if err != nil && gatePressedEnter(gated) {
+				// The agent may have the prompt, so the session stays. Where the
+				// check below reads the input box, it says what it found.
+				if !launchPromptCheckApplies(newInstance.Tool) {
+					fmt.Fprintln(warn, launchPromptNotConfirmed)
+				}
+				err = nil
+			}
+			if err != nil {
 				// Check whether the pane died before delivery was attempted.
 				// When it did, the paste-buffer failure is a symptom of the
 				// dead pane, not a transport fault. The spawn-failure sidecar
@@ -988,15 +1018,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 				exitCLI(1)
 			}
 			// The check reads the agent's composer (see
-			// launchPromptCheckApplies). A tool without one sat out both
-			// windows, had the message typed a second time in between and
-			// was then warned about claude.
+			// launchPromptCheckApplies).
 			if launchPromptCheckApplies(newInstance.Tool) {
-				verifyPromptConsumedAfterLaunchAttributed(
-					tmuxSess, newInstance.Tool, initialMessage, opts.composerPasteFreeBeforeSend,
-					10*time.Second, 250*time.Millisecond,
-					os.Stderr,
-				)
+				verifyPromptConsumedAfterLaunch(gated, initialMessage, 10*time.Second, 250*time.Millisecond, warn)
 			}
 		}
 	}
@@ -1022,6 +1046,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		"tool":       newInstance.Tool,
 		"group":      newInstance.GroupPath,
 		"profile":    storage.Profile(),
+	}
+	if accountNote != "" {
+		jsonData["account_note"] = accountNote
+		jsonData["account"] = newInstance.Account
 	}
 	if sessionCommandInput != "" {
 		jsonData["command"] = sessionCommandInput
@@ -1060,6 +1088,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if trustWarning != nil {
 		jsonData["warnings"] = []*session.LaunchWarning{trustWarning}
 	}
+	confirmed := addMessageWarningJSON(jsonData, warned.String())
 	addModelInfoJSON(jsonData, newInstance.LaunchModelInfo())
 	addEffortJSON(jsonData, newInstance)
 	addClaudeOptionsJSON(jsonData, newInstance)
@@ -1073,12 +1102,18 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 
 	msg := fmt.Sprintf("Launched session: %s", newInstance.Title)
-	if initialMessage != "" {
+	switch {
+	case initialMessage != "" && !confirmed:
+		msg += " (message not confirmed)"
+	case initialMessage != "":
 		if *noWait {
 			msg += " (message sent with --no-wait)"
 		} else {
 			msg += " (message sent)"
 		}
+	}
+	if accountNote != "" && !*jsonOutput && !quietMode {
+		printAccountChoice(newInstance.Account, accountNote)
 	}
 	out.Success(msg, jsonData)
 }
@@ -1090,7 +1125,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 // registry that cannot be read keeps the selector too; the load further down
 // reports that error.
 func resolveLaunchGroup(profile, groupSelector string) (string, error) {
-	storage, instances, groups, err := loadSessionData(profile)
+	storage, instances, groups, err := loadSessionDataFor(profile, session.MayCreateProfile)
 	if err != nil {
 		return groupSelector, nil
 	}
@@ -1110,7 +1145,7 @@ func derivedLaunchGroup(profile, derived string) string {
 	if session.CanonicalGroupPath(derived) == derived {
 		return derived
 	}
-	storage, instances, groups, err := loadSessionData(profile)
+	storage, instances, groups, err := loadSessionDataFor(profile, session.MayCreateProfile)
 	if err != nil {
 		return derived
 	}
@@ -1135,7 +1170,7 @@ func resolveLaunchPath(rawPathArg, groupSelector, profile string) (string, error
 
 	var recentSessionPath string
 	if grp := strings.TrimSpace(groupSelector); grp != "" {
-		if storage, instances, groups, err := loadSessionData(profile); err == nil {
+		if storage, instances, groups, err := loadSessionDataFor(profile, session.MayCreateProfile); err == nil {
 			groupTree := session.NewGroupTreeWithGroups(instances, groups)
 			resolvedGroup, _ := resolveGroupPathForAdd(groupTree, grp)
 			explicitPath, hasExplicit := groupTree.ExplicitDefaultPathForGroup(resolvedGroup)

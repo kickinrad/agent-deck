@@ -25,6 +25,14 @@ const (
 	// ErrCodeRemoteOffline: a remote route while the fleet scan sees that
 	// remote offline.
 	ErrCodeRemoteOffline = "REMOTE_OFFLINE"
+	// ErrCodeSessionNotRunning: a send to a session whose pane is not running.
+	ErrCodeSessionNotRunning = "SESSION_NOT_RUNNING"
+	// ErrCodePromptUndeliverable: a send to a session that has no prompt to
+	// type into (Instance.PromptDeliveryError), refused as `session send` does.
+	ErrCodePromptUndeliverable = "PROMPT_UNDELIVERABLE"
+	// ErrCodeBudgetExceeded: a send to a session over an enforced
+	// [costs.budgets] limit.
+	ErrCodeBudgetExceeded = "BUDGET_EXCEEDED"
 )
 
 // CreateSessionRequest is the body for POST /api/sessions.
@@ -38,6 +46,25 @@ type CreateSessionRequest struct {
 	ModelID            string   `json:"modelId,omitempty"`
 	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
 	KimiPermissionMode string   `json:"kimiPermissionMode,omitempty"`
+}
+
+// CreateRemoteSessionRequest is the body for POST /api/remotes/{name}/sessions.
+type CreateRemoteSessionRequest struct {
+	Title              string `json:"title"`
+	Tool               string `json:"tool"`
+	ProjectPath        string `json:"projectPath"`
+	CreateDir          bool   `json:"createDir,omitempty"`
+	GroupPath          string `json:"groupPath,omitempty"`
+	Account            string `json:"account,omitempty"`
+	ModelID            string `json:"modelId,omitempty"`
+	ReasoningEffort    string `json:"reasoningEffort,omitempty"`
+	KimiPermissionMode string `json:"kimiPermissionMode,omitempty"`
+}
+
+// RemoteSessionActionResponse is returned by POST /api/remotes/{name}/sessions.
+type RemoteSessionActionResponse struct {
+	SessionID  string `json:"sessionId"`
+	RemoteName string `json:"remoteName"`
 }
 
 // CreateGroupRequest is the body for POST /api/groups.
@@ -137,6 +164,13 @@ type SettingsResponse struct {
 	ReadOnly     bool   `json:"readOnly"`
 	WebMutations bool   `json:"webMutations"`
 	Version      string `json:"version"`
+	// BuildDate is the build day ("YYYY-MM-DD"), "" when unknown.
+	// LatestVersion is the newest release in the local update-check cache
+	// ("" unknown; the handler never calls the network) and
+	// UpdateAvailable reports that it is newer than Version.
+	BuildDate       string `json:"buildDate"`
+	LatestVersion   string `json:"latestVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
 
 	// show_only_installed_tools filter (issue #1259). ToolFilter reports the
 	// flag is on; VisibleTools lists the tool names that resolved on PATH (the
@@ -158,6 +192,9 @@ type SettingsResponse struct {
 	// ConfirmLinkOpen reports whether every other host still confirms.
 	TrustedDomains  []string `json:"trustedDomains"`
 	ConfirmLinkOpen bool     `json:"confirmLinkOpen"`
+	// OSC52Clipboard is the web terminal's OSC 52 clipboard-write policy:
+	// "off", "gesture" or "on" ([web] osc52_clipboard, WUI-1).
+	OSC52Clipboard string `json:"osc52Clipboard"`
 	// FileLinkRoots are the `[web] file_link_roots` directories whose
 	// file:// links open through GET /api/files (issue #2676). Empty means
 	// file links only copy their path.
@@ -169,6 +206,12 @@ type SettingsResponse struct {
 	// PhoneView is the effective [web] phone_view (or --phone-view). The
 	// page itself carries it too, in index.html's agentdeck-phone-view meta.
 	PhoneView bool `json:"phoneView"`
+	// ChatSend is whether the Chat tab may send: [web] chat_send on a
+	// server that accepts writes.
+	ChatSend bool `json:"chatSend"`
+	// RemoteControl is whether [web] remote_control is enabled for remote
+	// session catalogs, lifecycle controls, and interactive SSH terminals.
+	RemoteControl bool `json:"remoteControl"`
 
 	// ModelCatalog carries the same model and effort lists the TUI dialog
 	// uses, keyed by picker tool name, so the web dialog shows models the
@@ -206,12 +249,6 @@ type SSEDeleteEvent struct {
 type SSEGroupEvent struct {
 	EventType string     `json:"eventType"`
 	Group     *MenuGroup `json:"group"`
-}
-
-// SSEGroupDeleteEvent is emitted on group:deleted events.
-type SSEGroupDeleteEvent struct {
-	EventType string `json:"eventType"`
-	Path      string `json:"path"`
 }
 
 // SSECostEvent is emitted on cost:updated events.

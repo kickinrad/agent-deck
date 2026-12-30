@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/comms"
 )
 
 // emitTurn is the single producer chokepoint for a child's finished turn
@@ -21,7 +23,8 @@ import (
 //     carries the child's text. A completion sentinel makes that one record
 //     a finished record (no separate transition record).
 //
-// Tools without a readable Claude transcript take the legacy path: the size
+// Except for a verified Codex reply, tools without a readable Claude
+// transcript take the legacy path: the size
 // or Codex signal, no text, treated as urgent. That is today's behaviour,
 // except for a restart's boot (#2792) and a fresh start's boot (#2954), which
 // are not turns.
@@ -41,13 +44,15 @@ import (
 // commit; in both cases the caller leaves its bookkeeping untouched so the
 // next poll retries.
 func (d *TransitionDaemon) emitTurn(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool) (TransitionNotificationEvent, bool) {
-	return d.emitTurnWith(profile, inst, byID, from, to, ts, observedFlip, nil)
+	return d.emitTurnWith(profile, inst, byID, from, to, ts, observedFlip, nil, nil)
 }
 
 // emitTurnWith is emitTurn for a pi child whose verdict the caller already
-// derived from one status snapshot (nil: read one here).
-func (d *TransitionDaemon) emitTurnWith(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict) (TransitionNotificationEvent, bool) {
-	event, ok := d.emitTurnInner(profile, inst, byID, from, to, ts, observedFlip, pi)
+// derived from one status snapshot (nil: read one here), and with the hook
+// the caller read for this pass (nil: none). The boot judges count a blocking
+// event in it as news: the hook file can lose it to an async SessionStart.
+func (d *TransitionDaemon) emitTurnWith(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict, captured *HookStatus) (TransitionNotificationEvent, bool) {
+	event, ok := d.emitTurnInner(profile, inst, byID, from, to, ts, observedFlip, pi, captured)
 	// A transiently failed commit leaves the run open so the fallback (or
 	// the next poll) retries it.
 	if ok && event.DeliveryResult != transitionDeliveryFailed {
@@ -62,7 +67,7 @@ func (d *TransitionDaemon) emitTurnWith(profile string, inst *Instance, byID map
 // child's pane (a seam for tests; it never captures the pane).
 var turnCachedSubstate = func(inst *Instance) Substate { return inst.CachedSubstate() }
 
-func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict) (TransitionNotificationEvent, bool) {
+func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID map[string]*Instance, from, to string, ts time.Time, observedFlip bool, pi *piTurnVerdict, captured *HookStatus) (TransitionNotificationEvent, bool) {
 	event := TransitionNotificationEvent{
 		ChildSessionID: inst.ID,
 		ChildTitle:     inst.Title,
@@ -78,6 +83,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	}
 
 	facts, classified := instanceTurnFacts(inst)
+	readableTranscript := classified
 	if classified && facts.Pending {
 		return event, false
 	}
@@ -94,14 +100,19 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	// pane, but no one started a turn and the child said nothing. A flip into
 	// error still reaches the parent the legacy way.
 	compaction := classified && facts.Compaction && attentionClass(to) != "error"
-	if classified && !compaction && facts.UUID == "" && facts.TextHash == "" {
+	blankTurn := classified && facts.Blank && attentionClass(to) != "error"
+	if classified && !compaction && !blankTurn && facts.UUID == "" && facts.TextHash == "" {
 		// No turn identity (an interrupted turn, a reply with no text): the
 		// noise rule cannot recognise it next poll, so journaling it would add
 		// one line per observation. Treat it as unclassified: legacy signal,
 		// the notifier's dedup is the bound.
 		classified = false
 	}
-	if strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") {
+	var codexHook *HookStatus
+	if IsCodexCompatible(inst.Tool) {
+		codexHook = readHookStatusFile(inst.ID)
+		event.LastOutputHash = codexSignalForHook(inst, codexHook)
+	} else if strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") {
 		event.LastOutputHash = piv.Signal // from the one snapshot; "" is the fallback
 	} else {
 		event.LastOutputHash = transitionEventOutputHash(inst)
@@ -130,7 +141,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	}
 	// Issue #2954: nor is a fresh start's arrival at its empty prompt
 	// (fresh_start.go). A resuming restart leaves no fresh-start token.
-	switch ftok, verdict := judgeFreshStart(inst, to, event.Timestamp, event.Substate); verdict {
+	switch ftok, verdict := judgeFreshStart(inst, to, event.Timestamp, event.Substate, captured); verdict {
 	case freshStartNotYet:
 		// Only the poll pass (recordTerminalTurns) retries a false: it keeps
 		// its key uncommitted. The snapshot edge and hook candidates discard it.
@@ -151,13 +162,58 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		return event, true
 	}
 
-	if compaction {
+	if compaction || blankTurn {
 		_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
 		event.DeliveryResult = transitionDeliveryDropped
 		return event, true
 	}
 
+	var commitCodex func(TransitionNotificationEvent)
+	if !classified && IsCodexCompatible(inst.Tool) {
+		hookSignal := event.LastOutputHash
+		facts, classified = codexReplyFacts(inst, codexHook, hookSignal)
+		if classified {
+			event.Trigger, event.FromID = facts.Trigger, facts.FromID
+		}
+		// Issue #2900: a Codex turn whose hook evidence is stale carries a
+		// signal minted from its observed run, and a late hook completion of
+		// a run already recorded that way is absorbed.
+		var absorb bool
+		absorb, commitCodex = d.codexTurnGate(profile, inst, &event, time.Now())
+		if absorb {
+			event.DeliveryResult = transitionDeliveryDropped
+			return event, true
+		}
+		// A stale hook replaced by a run signal belongs to a previous turn.
+		if event.LastOutputHash != hookSignal {
+			classified = false
+			event.Trigger, event.FromID = "", ""
+		}
+	}
+
 	if !classified {
+		// A readable Claude transcript with no reply and an empty prompt is
+		// a silent settle, not a finished turn. The flush window has already
+		// elapsed above; a later reply changes the transcript signal and is
+		// classified on the next poll. Keep unknown panes, missing transcripts
+		// and errors on the legacy attention path.
+		if readableTranscript && IsClaudeCompatible(inst.Tool) &&
+			event.Substate == string(SubstateIdleAtEmptyPrompt) &&
+			(to == string(StatusIdle) || to == string(StatusWaiting)) {
+			_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
+			event.DeliveryResult = transitionDeliveryDropped
+			return event, true
+		}
+		// Nor is the boot of a Claude child that got no fresh-start token
+		// (fresh_start.go, judgeUntokenedBoot).
+		switch judgeUntokenedBoot(inst, readableTranscript, to, ts, event.Substate, captured) {
+		case freshStartNotYet:
+			return event, false
+		case freshStartBoot:
+			_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
+			event.DeliveryResult = transitionDeliveryDropped
+			return event, true
+		}
 		if selfConductor {
 			// Issue #2481: no transcript, so no sender to answer; the notifier
 			// would drop it as self_conductor after a registry load.
@@ -166,16 +222,16 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		}
 		// Legacy signal, no text: emit as before. The notifier's dedup is the
 		// only improvement available without a transcript.
-		// Issue #2900: a Codex turn whose hook evidence is stale carries a
-		// signal minted from its observed run, and a late hook completion of
-		// a run already recorded that way is absorbed.
-		absorb, commitCodex := d.codexTurnGate(profile, inst, &event, time.Now())
-		if absorb {
-			event.DeliveryResult = transitionDeliveryDropped
-			return event, true
+		if event.LastOutputHash == "" {
+			// A quiet boot's menu or permission prompt: its occurrence is
+			// the wake's identity, so the notifier and the inbox keep a
+			// later one apart from it.
+			event.LastOutputHash = d.bootAttention(inst, to, captured, time.Now())
 		}
 		result := d.notifier.NotifyTransition(event)
-		commitCodex(result)
+		if commitCodex != nil {
+			commitCodex(result)
+		}
 		if result.DeliveryResult == transitionDeliveryCommitted {
 			_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.RecordsLegacy++ })
 		}
@@ -310,6 +366,9 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	} else {
 		result = d.notifier.NotifyTransition(event)
 	}
+	if commitCodex != nil {
+		commitCodex(result)
+	}
 	if result.DeliveryResult == transitionDeliveryFailed {
 		return result, false
 	}
@@ -355,6 +414,26 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		d.commsInboxOnlyEdge(inst, from, to, event.Timestamp)
 	}
 	return result, true
+}
+
+// codexReplyFacts binds the reply and the completed signal to one snapshot.
+// Keep the ledger's opaque turn key so an enrolled parent sees one answer
+// even when both its inbox and its ledger contain the turn.
+func codexReplyFacts(inst *Instance, hs *HookStatus, signal string) (TurnFacts, bool) {
+	if signal == "" || hs == nil || hs.CodexCompletedGeneration == "" ||
+		hs.CodexCompletedGeneration != hs.CodexStartedGeneration || hs.SessionID != inst.CodexSessionID ||
+		!ValidRemoteSessionID(hs.CodexReplyFrom) || hs.CodexReplyText == "" {
+		return TurnFacts{}, false
+	}
+	facts := TurnFacts{
+		Trigger: TurnTriggerSend, FromID: hs.CodexReplyFrom,
+		UUID: comms.Key(comms.KindTurn, inst.ID, "codex", hs.CodexCompletedGeneration),
+		Text: hs.CodexReplyText, TextHash: turnTextHash(hs.CodexReplyText), Question: textAsksParent(hs.CodexReplyText),
+	}
+	if hs.DoneStatus != "" {
+		facts.Done, facts.HasDone = DoneSignal{Status: hs.DoneStatus, Summary: hs.DoneSummary}, true
+	}
+	return facts, true
 }
 
 // journaledThisRun reports whether emitTurn journaled turn uuid for the

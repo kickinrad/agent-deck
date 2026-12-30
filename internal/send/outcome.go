@@ -66,7 +66,7 @@ type DeliveryEvidence struct {
 	// PaneGone is the pane disappearing during the observation window.
 	PaneGone bool
 	// ComposerHoldsBody is the FINAL frame still showing the message in the
-	// composer after every bounded Enter retry.
+	// composer after the last look.
 	ComposerHoldsBody bool
 	// MenuOpen is the FINAL frame showing an open AskUserQuestion picker or
 	// permission dialog (internal/tmux substate) with the message not taken.
@@ -307,7 +307,7 @@ func NewObserver(tool, message string, baseline PaneCapture) *Observer {
 	if baseline.OK {
 		o.baselineOK = true
 		o.baselineCount, o.baselineMarkers = o.counts(baseline.Raw)
-		o.baselineHeld = HasUnsentComposerPrompt(tmux.StripANSI(baseline.Raw), message)
+		o.baselineHeld = UnsentInBox(tool, tmux.StripANSI(baseline.Raw), message)
 		o.baselineCodexCells = codexTranscriptCopies(tmux.StripANSI(baseline.Raw), o.token)
 	}
 	return o
@@ -385,11 +385,14 @@ func (o *Observer) hasComposer() bool {
 // composer holding unsent bytes. A Claude pane keeps the whole-pane fallback
 // the verification loop has always used for its own unsent-marker check.
 func (o *Observer) composerHolds(raw string) bool {
+	content := tmux.StripANSI(raw)
+	if held, sure := ownBoxHolds(o.Tool, content, o.message); sure {
+		return held && !o.baselineHeld
+	}
 	_, visible := ComposerDraft(raw, tmux.StripANSI)
 	if (visible || o.ClaudeLike) && ComposerPasteMarkerCount(raw, tmux.StripANSI) > o.baselineMarkers {
 		return true
 	}
-	content := tmux.StripANSI(raw)
 	return !o.baselineHeld && (HasUnsentComposerPrompt(content, o.message) || composerHoldsWrappedBody(content, o.message))
 }
 
@@ -426,9 +429,6 @@ func (o *Observer) NoteTurnStarted() { o.ev.TurnStarted = true }
 
 // NoteBodyArrived records arrival established by the caller's own check.
 func (o *Observer) NoteBodyArrived() { o.ev.BodyArrived = true }
-
-// BodyArrived reports whether a new copy of the body has been observed.
-func (o *Observer) BodyArrived() bool { return o.ev.BodyArrived }
 
 // TurnStarted reports whether any positive submission signal was recorded.
 func (o *Observer) TurnStarted() bool { return o.ev.TurnStarted }

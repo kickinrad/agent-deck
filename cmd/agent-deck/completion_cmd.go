@@ -140,7 +140,9 @@ var completionTree = []completionNode{
 			"start", "stop", "remove", "cleanup", "prune", "archive", "unarchive",
 			"restart", "revive", "fork", "handoff", "attach", "focus", "show",
 			"viewers", "current", "primer", "set-parent", "unset-parent", "update", "set-transition-notify",
-			"set-title-lock", "set", "switch-account", "switch-settle", "move", "send", "ref", "approve",
+			"set-title-lock", "set", "switch-account", "switch-settle", "move",
+			"transfer-info", "transfer-preflight", "transfer-export", "transfer-import", "transfer-status", "transfer-cleanup",
+			"send", "ref", "approve",
 			"send-keys", "command", "commands", "output", "children", "search",
 		},
 		args: map[string][]argKind{
@@ -166,6 +168,8 @@ var completionTree = []completionNode{
 			"switch-account":        {argSession, argProfile},
 			"switch-settle":         {argSession},
 			"move":                  {argSession},
+			"transfer-info":         {argSession},
+			"transfer-export":       {argSession},
 			"send":                  {argSession},
 			"ref":                   {argSession, argSession},
 			"approve":               {argSession},
@@ -205,6 +209,10 @@ var completionTree = []completionNode{
 		},
 	},
 	{
+		name: "secret",
+		subs: []string{"set", "list", "rm", "push"},
+	},
+	{
 		name: "group",
 		subs: []string{"list", "show", "create", "update", "delete", "move", "change", "reorder"},
 		args: map[string][]argKind{
@@ -240,14 +248,17 @@ var completionTree = []completionNode{
 	{name: "oc", subs: []string{"sync", "bridge", "status", "list", "send"}},
 	{
 		name: "remote",
-		subs: []string{"add", "remove", "destroy", "list", "sessions", "drain", "attach", "rename", "update"},
+		subs: []string{"add", "remove", "pause", "resume", "destroy", "list", "sessions", "drain", "attach", "rename", "update", "clear-chat-cache"},
 		args: map[string][]argKind{
-			"remove":   {argRemote},
-			"destroy":  {argRemote},
-			"sessions": {argRemote},
-			"attach":   {argRemote, argRemoteSession},
-			"rename":   {argRemote, argRemoteSession},
-			"update":   {argRemote},
+			"remove":           {argRemote},
+			"pause":            {argRemote},
+			"resume":           {argRemote},
+			"destroy":          {argRemote},
+			"sessions":         {argRemote},
+			"attach":           {argRemote, argRemoteSession},
+			"rename":           {argRemote, argRemoteSession},
+			"clear-chat-cache": {argRemote, argRemoteSession},
+			"update":           {argRemote},
 		},
 	},
 	{
@@ -272,6 +283,8 @@ var completionTree = []completionNode{
 	{name: "todo", subs: []string{"add", "list", "done", "undo", "remove"}},
 	{name: "file", subs: []string{"bundle", "read", "roots"}},
 	{name: "costs", subs: []string{"sync", "summary", "recompute", "daily", "sessions", "models", "groups", "budgets"}},
+	{name: "discover"},
+	{name: "stats", subs: []string{"sessions", "costs", "status", "security", "harnesses", "errors", "collect"}},
 	{name: "hooks", subs: []string{"install", "uninstall", "status"}},
 	{name: "codex-hooks", subs: []string{"install", "uninstall", "status"}},
 	{name: "gemini-hooks", subs: []string{"install", "uninstall", "status"}},
@@ -447,7 +460,9 @@ func appendTitleOrIDCandidate(names []string, seen map[string]bool, title, id st
 // profile's store is swallowed: it prints nothing rather than an error line
 // a shell would otherwise offer as a bogus candidate.
 func printSessionCompletions(profile string) {
-	storage, err := session.NewStorageWithProfile(profile)
+	// Completion never creates a profile and never prints an error a
+	// shell would offer as a candidate (#3579).
+	storage, err := session.OpenStorage(profile, session.ExistingProfileOnly)
 	if err != nil {
 		return
 	}
@@ -489,7 +504,7 @@ func printRemoteCompletions() {
 // handleRemoteRename's own resolution).
 func printRemoteSessionCompletions(remoteName string) {
 	rc, exists, err := resolveRemoteConfig(remoteName)
-	if err != nil || !exists {
+	if err != nil || !exists || rc.Paused {
 		return
 	}
 
@@ -540,7 +555,9 @@ func printProfileCompletions() {
 // `group show <TAB>`. The default group is where ungrouped sessions live,
 // not a real move/rename destination, so offering it would just be noise.
 func printGroupCompletions(profile string) {
-	storage, err := session.NewStorageWithProfile(profile)
+	// Completion never creates a profile and never prints an error a
+	// shell would offer as a candidate (#3579).
+	storage, err := session.OpenStorage(profile, session.ExistingProfileOnly)
 	if err != nil {
 		return
 	}

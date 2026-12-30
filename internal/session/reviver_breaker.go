@@ -15,8 +15,9 @@ import (
 // "successfully" reconnects their pipes — which die again immediately. Because
 // pm.Connect returns nil each time, there is no failure signal, so the reviver
 // respawns the same dead pipes forever (observed: 37 respawns of ~7 sessions in
-// 9 minutes). Pressing R in the TUI just triggers another doomed attach. Only a
-// full `pkill tmux` + relaunch recovers, and nothing tells the user that.
+// 9 minutes). Pressing R in the TUI just triggers another doomed attach, and
+// nothing tells the user why. The warning below says what to check; it never
+// advises killing tmux, which ends every live session (#3634).
 //
 // The breaker detects futility by transition, not by action return code: a
 // revive is futile when the session is ClassErrored AGAIN on a later sweep
@@ -43,6 +44,7 @@ type breakerEntry struct {
 	cooldown      time.Duration // current backoff window
 	cooldownUntil time.Time     // no probe until this instant
 	lastSeen      time.Time     // for TTL pruning
+	socket        string        // tmux -L name of the session (reviver_wedge_socket.go)
 }
 
 // Breaker tuning. Kept in one block so review can adjust N / backoff / TTL
@@ -81,8 +83,8 @@ func NewReviveBreaker(log *slog.Logger) *ReviveBreaker {
 // OnClassify records this sweep's classification for an instance and returns
 // whether a revive should be attempted (only meaningful for ClassErrored).
 //
-//   - ClassAlive  → full reset (the session actually recovered). Returns true
-//     but the caller ignores it for non-errored classes.
+//   - ClassAlive  → full reset (the session recovered, or no pipe is wanted
+//     any more). Returns true but the caller ignores it for non-errored classes.
 //   - ClassDead   → no attempt, counters untouched (a gone server is a
 //     different condition; an errored↔dead flap must not lose futility state).
 //   - ClassErrored → if a revive from a prior sweep is pending verification and
@@ -103,7 +105,7 @@ func (b *ReviveBreaker) OnClassify(id, title string, class RevivalClass) bool {
 
 	switch class {
 	case ClassAlive:
-		// Genuine recovery — wipe all breaker state for this session.
+		// Recovered, or no pipe wanted any more — wipe all breaker state for this session.
 		delete(b.entries, id)
 		return true
 	case ClassDead:
@@ -205,7 +207,7 @@ func (b *ReviveBreaker) maybeWarnWedgeLocked(now time.Time) {
 	if b.log != nil {
 		b.log.Warn("reviver_tmux_wedge_suspected",
 			slog.Int("open_circuits", open),
-			slog.String("remedy", "tmux server likely wedged; reconnect/R cannot recover it — run `pkill tmux` then relaunch agent-deck"))
+			slog.String("remedy", b.wedgeRemedyLocked()))
 	}
 }
 
@@ -219,17 +221,4 @@ func (b *ReviveBreaker) Prune() {
 			delete(b.entries, id)
 		}
 	}
-}
-
-// openCircuits reports how many circuits are currently open. Test helper.
-func (b *ReviveBreaker) openCircuits() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	open := 0
-	for _, e := range b.entries {
-		if e.circuitOpen {
-			open++
-		}
-	}
-	return open
 }

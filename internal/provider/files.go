@@ -61,7 +61,7 @@ type sandboxInfo struct {
 }
 
 // WriteSandboxFiles writes remoteName's ssh_config and known_hosts (and
-// sandbox.json) for a validated sandbox into a private (0700) directory, each
+// sandbox.json) after validating the sandbox, into a private (0700) directory, each
 // file 0600, and returns the ssh_config path. With host keys the keys are
 // pinned (StrictHostKeyChecking yes); without them the first key seen is
 // trusted into this sandbox's own known_hosts (accept-new), never the user's.
@@ -70,6 +70,9 @@ func WriteSandboxFiles(remoteName string, sb *Sandbox) (string, error) {
 }
 
 func writeSandboxFiles(remoteName, providerName string, sb *Sandbox) (string, error) {
+	if err := sb.Validate(); err != nil {
+		return "", err
+	}
 	dir, err := SandboxDir(remoteName)
 	if err != nil {
 		return "", err
@@ -252,22 +255,4 @@ func RemoveSandboxFiles(remoteName string) error {
 		return fmt.Errorf("removing sandbox files for %q: %w", remoteName, err)
 	}
 	return nil
-}
-
-// SandboxLabels returns the labels and expiry recorded in remoteName's
-// sandbox.json, for display. Missing or unreadable files yield nothing.
-func SandboxLabels(remoteName string) (map[string]string, *time.Time) {
-	dir, err := SandboxDir(remoteName)
-	if err != nil {
-		return nil, nil
-	}
-	data, err := os.ReadFile(filepath.Join(dir, sandboxInfoFile))
-	if err != nil {
-		return nil, nil
-	}
-	var info sandboxInfo
-	if json.Unmarshal(data, &info) != nil {
-		return nil, nil
-	}
-	return info.Labels, info.ExpiresAt
 }

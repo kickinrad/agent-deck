@@ -258,21 +258,23 @@ func (i *Instance) resetHookLagLocked() {
 // ApplyPersistedHookLag merges a record read from the instance's DB row
 // (statedb.StatusRow.HookLag) into the in-memory evidence when it is newer —
 // how a long-lived TUI learns of samples a CLI pass took. A nil/empty raw is
-// a no-op. Thread-safe.
-func (i *Instance) ApplyPersistedHookLag(raw json.RawMessage) {
+// a no-op. Reports whether the in-memory hook_lag record changed. Thread-safe.
+func (i *Instance) ApplyPersistedHookLag(raw json.RawMessage) bool {
 	if len(raw) == 0 || !IsClaudeCompatible(i.Tool) {
-		return
+		return false
 	}
 	var rec hookLagRecord
 	if err := json.Unmarshal(raw, &rec); err != nil || rec.HookTS == 0 {
-		return
+		return false
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if rec.newerThan(i.hookLag) {
 		i.hookLag = rec
 		i.hookLagPersisted = rec
+		return true
 	}
+	return false
 }
 
 // persistHookLag writes the record to tool_data.hook_lag when it differs from
@@ -314,6 +316,21 @@ func (i *Instance) persistHookLag() {
 // instance's current status and hook-lag evidence. Takes i.mu briefly.
 func (i *Instance) reconcileSubstate(sub Substate) Substate {
 	i.mu.Lock()
+	return i.reconcileSubstateUnlock(sub)
+}
+
+// tryReconcileSubstate is reconcileSubstate for TUI draws: ok is false, and
+// nothing is read, when mu is busy (#1753, #3639).
+func (i *Instance) tryReconcileSubstate(sub Substate) (Substate, bool) {
+	if !i.mu.TryLock() {
+		return SubstateNone, false
+	}
+	return i.reconcileSubstateUnlock(sub), true
+}
+
+// reconcileSubstateUnlock is reconcileSubstate's body: the caller holds mu as
+// a writer, and it is released here once the evidence is read.
+func (i *Instance) reconcileSubstateUnlock(sub Substate) Substate {
 	status, lagged := i.Status, i.hookLag.observed(i.hookLastUpdate)
 	bgActive := i.bgWorkActive
 	watching := i.bgWork.Watching()

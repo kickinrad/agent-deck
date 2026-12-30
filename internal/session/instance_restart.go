@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -89,7 +90,8 @@ func (i *Instance) ensureClaudeSessionIDFromDiskForRestart() {
 		slog.String("reason", "jsonl_discovery_restart"))
 }
 
-func (i *Instance) clearSessionBindingForFreshStart() {
+func (i *Instance) clearSessionBindingForFreshStart() error {
+	var devinErr error
 	if IsClaudeCompatible(i.Tool) {
 		i.ClaudeSessionID = ""
 		i.ClaudeDetectedAt = time.Time{}
@@ -123,13 +125,19 @@ func (i *Instance) clearSessionBindingForFreshStart() {
 		i.CopilotStartedAt = 0
 	}
 
-	if i.Tool == "antigravity" {
+	if IsAntigravityCompatible(i.Tool) {
+		i.antigravitySyncMu.Lock()
+		defer i.antigravitySyncMu.Unlock()
+		if err := i.supersedeAntigravityConversation(); err != nil {
+			return err
+		}
 		// Drop the binding, its timestamp and the launch-recorded tmux env so
 		// a fresh restart opens a new conversation instead of resuming the old.
 		i.mu.Lock()
 		hadBinding := i.AntigravitySessionID != ""
 		i.AntigravitySessionID = ""
 		i.AntigravityDetectedAt = time.Time{}
+		i.lastAntigravityLiveProbeAt = time.Time{}
 		i.antigravityForkParentID = ""
 		i.antigravityPendingID = ""
 		i.antigravityPendingAt = time.Time{}
@@ -143,6 +151,12 @@ func (i *Instance) clearSessionBindingForFreshStart() {
 		if hadBinding {
 			i.persistAntigravitySessionBinding("", time.Time{})
 		}
+	}
+
+	if i.Tool == "devin" {
+		// Drop the recorded resume ID so the next launch starts a new devin
+		// session; its sessions.db row is captured by detection after spawn.
+		devinErr = i.clearDevinBinding()
 	}
 
 	if i.Tool == "hermes" {
@@ -204,26 +218,30 @@ func (i *Instance) clearSessionBindingForFreshStart() {
 			}
 		}
 	}
+	return devinErr
 }
 
 func (i *Instance) recreateTmuxSession() {
 	// Issue #663: multi-repo sessions must cwd into MultiRepoTempDir, not
 	// ProjectPath (which is a symlink into that parent dir). Delegates to
 	// EffectiveWorkingDir so single-repo sessions keep using ProjectPath.
-	i.tmuxSession = tmux.NewSession(i.Title, i.EffectiveWorkingDir())
-	i.tmuxSession.GroupPath = i.GroupPath
+	next := tmux.NewSession(i.Title, i.EffectiveWorkingDir())
+	next.GroupPath = i.GroupPath
 	// Preserve the socket the instance was originally created on (issue
 	// #687). A restart/respawn cycle must NOT silently relocate the session
 	// to the current default socket — that would strand the old tmux pane
 	// on the stored socket and create an invisible duplicate on the new
 	// one.
-	i.tmuxSession.SocketName = i.TmuxSocketName
-	i.tmuxSession.InstanceID = i.ID
-	i.tmuxSession.SetInjectStatusLine(GetTmuxSettings().GetInjectStatusLine())
-	i.tmuxSession.SetMouse(GetTmuxSettings().GetMouse())
-	i.tmuxSession.SetIndicZeroWidthMarks(GetTmuxSettings().IndicZeroWidthMarks)
-	i.tmuxSession.SetClearOnRestart(GetTmuxSettings().ClearOnRestart)
-	i.tmuxSession.SetTerminalChromeEnabled(GetTerminalSettings().GetITermBadge())
+	next.SocketName = i.TmuxSocketName
+	next.InstanceID = i.ID
+	next.SetInjectStatusLine(GetTmuxSettings().GetInjectStatusLine())
+	next.SetMouse(GetTmuxSettings().GetMouse())
+	next.SetIndicZeroWidthMarks(GetTmuxSettings().IndicZeroWidthMarks)
+	next.SetClearOnRestart(GetTmuxSettings().ClearOnRestart)
+	next.SetTerminalChromeEnabled(GetTerminalSettings().GetITermBadge())
+	// Published only once fully configured, in one step with the old
+	// object's retirement.
+	i.rebindTmuxSession(next)
 }
 
 // restoreTmuxBindingOnFailure puts the pre-recreate tmux session back onto
@@ -270,7 +288,42 @@ func (i *Instance) restoreTmuxBindingOnFailure(prevTmux *tmux.Session, prevKille
 	}
 	mcpLog.Info("restart_binding_restored",
 		slog.String("session_name", prevTmux.Name))
-	i.tmuxSession = prevTmux
+	// The probes above stay outside Instance.mu; only the swap takes it.
+	i.rebindTmuxSession(prevTmux)
+}
+
+// testHookBeforeTmuxRebind, when set by a test, runs in rebindTmuxSession
+// just before it takes Instance.mu.
+var testHookBeforeTmuxRebind func()
+
+// rebindTmuxSession binds the instance to next, a fully configured tmux
+// session object, and retires the one it drops in the same step under
+// Instance.mu. A visit or observed row samples the binding and its revision
+// together under Instance.mu, so it decides either on the old object at a
+// revision before its retirement (its mark write or commit is then
+// rejected) or on next. It can never pair the old object with a revision
+// taken after the retirement, which would let it land on the dropped object
+// and stamp the rebound instance. Caller must not hold Instance.mu; nothing
+// here runs tmux I/O.
+func (i *Instance) rebindTmuxSession(next *tmux.Session) {
+	if testHookBeforeTmuxRebind != nil {
+		testHookBeforeTmuxRebind()
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	retireTmuxBinding(i.tmuxSession)
+	i.tmuxSession = next
+}
+
+// retireTmuxBinding moves the seen revision of a tmux session object the
+// instance is about to drop for another: a visit or observed row decided
+// against it is rejected at its mark write or commit instead of landing on
+// the old object and stamping the rebound instance. Called from
+// rebindTmuxSession under Instance.mu, together with the pointer swap.
+func retireTmuxBinding(old *tmux.Session) {
+	if old != nil {
+		old.BumpAckLifecycle()
+	}
 }
 
 func (i *Instance) prepareRestartMCPConfig() {
@@ -313,12 +366,16 @@ func (i *Instance) ServiceUnitOwnership() tmux.ServiceUnitOwnership {
 // tmux.UnitStop* reasons); a skip is never an error — leaving a transient
 // unit behind is recoverable, killing a sibling session is not.
 func (i *Instance) RetireServiceUnit(own tmux.ServiceUnitOwnership) tmux.ServiceUnitDecision {
+	if _, separate := agentpaths.HomeOverride(); separate {
+		return tmux.ServiceUnitDecision{Reason: tmux.UnitStopSkipNoTmuxSession}
+	}
 	return tmux.StopServiceUnitOwned(own)
 }
 
 // Kill terminates the tmux session and cleans up sandbox container if present.
 func (i *Instance) Kill() error {
-	return i.killInternal(false)
+	_, err := i.KillWithNotice(false)
+	return err
 }
 
 // KillAndWait is the synchronous companion to Kill. It performs the
@@ -329,12 +386,16 @@ func (i *Instance) Kill() error {
 // variant — see issue #59 (v1.7.68). The TUI and web callers can
 // keep using Kill for the non-blocking path.
 func (i *Instance) KillAndWait() error {
-	return i.killInternal(true)
+	_, err := i.KillWithNotice(true)
+	return err
 }
 
-func (i *Instance) killInternal(sync bool) error {
+// KillWithNotice performs Kill (or KillAndWait when sync is true) and returns
+// a separate cleanup notice for interactive callers.
+func (i *Instance) KillWithNotice(sync bool) (string, error) {
+	var notice string
 	if err := i.checkRecoveredTmuxOwnership(); err != nil {
-		return err
+		return "", err
 	}
 
 	// #1580/#1775: supersede any in-flight fast-death watcher BEFORE the tmux
@@ -391,6 +452,7 @@ func (i *Instance) killInternal(sync bool) error {
 	}
 	i.Status = StatusStopped
 	i.stopRevision++
+	i.bumpAckLifecycleLocked() // an observed row or visit decided before the stop must not publish over it
 	// A deliberate stop releases any auth hold: the session's whole runtime state
 	// is being discarded, and the next start is by definition a user act — the
 	// same intent the hold is waiting for. Without this, a session that showed a
@@ -406,13 +468,21 @@ func (i *Instance) killInternal(sync bool) error {
 
 	// Clean up sandbox container (only if name matches our prefix convention).
 	// Runs regardless of tmux kill result to avoid orphaned containers.
-	if i.SandboxContainer != "" && docker.IsManagedContainer(i.SandboxContainer) {
+	_, separate := agentpaths.HomeOverride()
+	managed := i.SandboxContainer != "" && docker.IsManagedContainer(i.SandboxContainer)
+	if managed && separate {
+		notice = fmt.Sprintf("Left sandbox container %q in place. Remove it from the ordinary deck.", i.SandboxContainer)
+		sessionLog.Warn(notice)
+	} else if managed {
 		dockerCfg := GetDockerSettings()
 		if dockerCfg.GetAutoCleanup() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			ctr := docker.FromName(i.SandboxContainer)
-			_ = ctr.Remove(ctx, true) // Force remove, ignore errors.
+			// Force remove, ignore errors.
+			if ctr.Remove(ctx, true) == nil {
+				removeSandboxSeedDir(i.SandboxContainer)
+			}
 			i.SandboxContainer = ""
 		} else {
 			sessionLog.Info("sandbox_container_kept", slog.String("container", i.SandboxContainer))
@@ -467,9 +537,9 @@ func (i *Instance) killInternal(sync bool) error {
 	// reintroduce the write/write data race with concurrent UpdateStatus.
 
 	if tmuxErr != nil {
-		return fmt.Errorf("failed to kill tmux session: %w", tmuxErr)
+		return notice, fmt.Errorf("failed to kill tmux session: %w", tmuxErr)
 	}
-	return nil
+	return notice, nil
 }
 
 // Restart restarts the Claude session
@@ -508,6 +578,9 @@ func (i *Instance) RestartWithEnv(env map[string]string) error {
 // restartRecorded restarts and records session.end(restart) from surface sf
 // on success.
 func (i *Instance) restartRecorded(env map[string]string, sf telemetry.Surface) error {
+	if _, ok := agentpaths.HomeOverride(); ok && (i.IsSSH() || i.IsSandboxed()) {
+		return fmt.Errorf("SSH and sandbox starts are not supported with AGENT_DECK_HOME yet")
+	}
 	// An old recovered copy must not respawn, recreate or restamp another
 	// profile's live tmux session (#3270).
 	if err := i.checkRecoveredTmuxOwnership(); err != nil {
@@ -576,9 +649,21 @@ func (i *Instance) restart(env map[string]string) (err error) {
 	// A one-shot environment request is explicit operator intent. If another
 	// spawn won while this call waited for the lock, restart that fresh process
 	// so the requested environment is not silently discarded.
-	if spawnedSince(i.ID, beforeLock) && len(env) == 0 {
-		return errRestartLostSpawn
+	if spawnedSince(i.ID, beforeLock) {
+		if movedSince(i.ID, beforeLock) {
+			return errInstanceMovedOrRemoved
+		}
+		if len(env) == 0 {
+			return errRestartLostSpawn
+		}
 	}
+	if err := i.refuseIfArchivedUnderSpawnLock(); err != nil {
+		return err
+	}
+	// Secret launch env files built for this spawn: removed at once when it
+	// fails, handed to the tmux server for a timed delete when it succeeds
+	// (the spawn lock is held, so no other start of this instance uses them).
+	defer func() { i.finishSecretLaunchEnvFiles(err) }()
 	// #1873: the case this issue reports IS a restart — a pane that died during
 	// startup, a wrapped tree that escaped it, and a later legitimate restart
 	// that spawns a second one. The gate runs before the generation bump and
@@ -632,6 +717,17 @@ func (i *Instance) restart(env map[string]string) (err error) {
 	// REPLACEMENT pane with the old spawn's command and start time — and
 	// recording a failure against it if that pane died.
 	i.bumpSpawnGenAndBarrier()
+
+	// The previous spawn's record for judgeUntokenedBoot (fresh_start.go)
+	// goes now; the paths below that spawn a Claude child write this one's
+	// right before the spawn (noteUntokenedRespawn), so plugin and MCP
+	// preparation do not eat the boot window.
+	clearUntokenedStart(i.ID)
+	defer func() {
+		if err != nil {
+			clearUntokenedStart(i.ID)
+		}
+	}()
 
 	if len(env) > 0 {
 		i.restartEnv = make(map[string]string, len(env))
@@ -706,13 +802,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if err != nil {
 			// #1924: a restart that fails here left StatusError with no reason.
 			i.recordPrepareFailure(prepInput, err)
-			return err
+			return i.spawnPromptError(err)
 		}
 		if containerName != "" {
 			i.SandboxContainer = containerName
 		}
 		ownershipCommand = resumeCmd
-		mcpLog.Debug("respawn_pane_claude", slog.String("command", logging.RedactCommandEnv(resumeCmd)))
+		mcpLog.Debug("respawn_pane_claude", slog.String("command", i.spawnCommandLogValue(resumeCmd)))
 
 		// #1822 F2: assert AGENTDECK_PROFILE / CLAUDE_CONFIG_DIR host-side
 		// BEFORE respawn-pane, not after. tmux applies the session environment
@@ -727,10 +823,14 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		// Use respawn-pane for atomic restart
 		// This is more reliable than Ctrl+C + wait for shell + send command
 		// respawn-pane -k kills the current process and starts the new command atomically
+		i.armTmuxDiagnosticRedaction()
+		i.dropInheritedEnv()
+		noteUntokenedRespawn(i)
 		if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
-			mcpLog.Debug("respawn_pane_claude_failed", slog.String("error", err.Error()))
-			return fmt.Errorf("failed to restart Claude session: %w", err)
+			mcpLog.Debug("respawn_pane_claude_failed", slog.String("error", i.spawnPromptErrorText(err)))
+			return fmt.Errorf("failed to restart Claude session: %w", i.spawnPromptError(err))
 		}
+		i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 		mcpLog.Debug("respawn_pane_claude_succeeded")
 
@@ -763,13 +863,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if err != nil {
 			// #1924: a restart that fails here left StatusError with no reason.
 			i.recordPrepareFailure(prepInput, err)
-			return err
+			return i.spawnPromptError(err)
 		}
 		if containerName != "" {
 			i.SandboxContainer = containerName
 		}
 		ownershipCommand = resumeCmd
-		sessionLog.Info("restart_gemini_respawn", slog.String("command", logging.RedactCommandEnv(resumeCmd)))
+		sessionLog.Info("restart_gemini_respawn", slog.String("command", i.spawnCommandLogValue(resumeCmd)))
 
 		// #1822 F2: gemini's rebuilt resume command carries no inline
 		// AGENTDECK_PROFILE prefix, and this branch returns before the
@@ -780,10 +880,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		i.ensureProfileEnv()
 		i.ensureClaudeConfigDirEnv()
 
+		i.armTmuxDiagnosticRedaction()
+		i.dropInheritedEnv()
 		if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
-			sessionLog.Info("restart_gemini_respawn_failed", slog.String("error", err.Error()))
-			return fmt.Errorf("failed to restart Gemini session: %w", err)
+			sessionLog.Info("restart_gemini_respawn_failed", slog.String("error", i.spawnPromptErrorText(err)))
+			return fmt.Errorf("failed to restart Gemini session: %w", i.spawnPromptError(err))
 		}
+		i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 		sessionLog.Info("restart_gemini_respawn_succeeded")
 
@@ -823,13 +926,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if err != nil {
 			// #1924: a restart that fails here left StatusError with no reason.
 			i.recordPrepareFailure(prepInput, err)
-			return err
+			return i.spawnPromptError(err)
 		}
 		if containerName != "" {
 			i.SandboxContainer = containerName
 		}
 		ownershipCommand = resumeCmd
-		sessionLog.Info("restart_opencode_respawn", slog.String("command", logging.RedactCommandEnv(resumeCmd)))
+		sessionLog.Info("restart_opencode_respawn", slog.String("command", i.spawnCommandLogValue(resumeCmd)))
 
 		// #1822 F2: opencode's rebuilt resume command carries no inline
 		// AGENTDECK_PROFILE prefix, and this branch returns before the
@@ -838,10 +941,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		i.ensureProfileEnv()
 		i.ensureClaudeConfigDirEnv()
 
+		i.armTmuxDiagnosticRedaction()
+		i.dropInheritedEnv()
 		if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
-			sessionLog.Info("restart_opencode_respawn_failed", slog.String("error", err.Error()))
-			return fmt.Errorf("failed to restart OpenCode session: %w", err)
+			sessionLog.Info("restart_opencode_respawn_failed", slog.String("error", i.spawnPromptErrorText(err)))
+			return fmt.Errorf("failed to restart OpenCode session: %w", i.spawnPromptError(err))
 		}
+		i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
@@ -898,13 +1004,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if err != nil {
 			// #1924: a restart that fails here left StatusError with no reason.
 			i.recordPrepareFailure(prepInput, err)
-			return err
+			return i.spawnPromptError(err)
 		}
 		if containerName != "" {
 			i.SandboxContainer = containerName
 		}
 		ownershipCommand = resumeCmd
-		sessionLog.Info("restart_codex_respawn", slog.String("command", logging.RedactCommandEnv(resumeCmd)))
+		sessionLog.Info("restart_codex_respawn", slog.String("command", i.spawnCommandLogValue(resumeCmd)))
 
 		// #1822 F2: belt-and-suspenders to the inline prefix buildCodexCommand
 		// already injects; this branch returns before the fallback recreate
@@ -913,10 +1019,13 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		i.ensureProfileEnv()
 		i.ensureClaudeConfigDirEnv()
 
+		i.armTmuxDiagnosticRedaction()
+		i.dropInheritedEnv()
 		if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
-			sessionLog.Info("restart_codex_respawn_failed", slog.String("error", err.Error()))
-			return fmt.Errorf("failed to restart Codex session: %w", err)
+			sessionLog.Info("restart_codex_respawn_failed", slog.String("error", i.spawnPromptErrorText(err)))
+			return fmt.Errorf("failed to restart Codex session: %w", i.spawnPromptError(err))
 		}
+		i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 		// If no session ID, start async detection
 		if i.CodexSessionID == "" {
@@ -942,23 +1051,26 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if err != nil {
 			// #1924: a restart that fails here left StatusError with no reason.
 			i.recordPrepareFailure(prepInput, err)
-			return err
+			return i.spawnPromptError(err)
 		}
 		if containerName != "" {
 			i.SandboxContainer = containerName
 		}
 		ownershipCommand = resumeCmd
-		sessionLog.Info("restart_cursor_respawn", slog.String("command", logging.RedactCommandEnv(resumeCmd)))
+		sessionLog.Info("restart_cursor_respawn", slog.String("command", i.spawnCommandLogValue(resumeCmd)))
 
 		// #1822 F2: must run BEFORE RespawnPane — see the Claude branch above
 		// for why (tmux applies session env at process start, not after).
 		i.ensureProfileEnv()
 		i.ensureClaudeConfigDirEnv()
 
+		i.armTmuxDiagnosticRedaction()
+		i.dropInheritedEnv()
 		if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
-			sessionLog.Info("restart_cursor_respawn_failed", slog.String("error", err.Error()))
-			return fmt.Errorf("failed to restart Cursor session: %w", err)
+			sessionLog.Info("restart_cursor_respawn_failed", slog.String("error", i.spawnPromptErrorText(err)))
+			return fmt.Errorf("failed to restart Cursor session: %w", i.spawnPromptError(err))
 		}
+		i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 		sessionLog.Info("restart_cursor_respawn_succeeded")
 		i.sweepDuplicateToolSessions()
@@ -977,17 +1089,12 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		if toolDef != nil && toolDef.ResumeFlag != "" && sessionID != "" {
 			// The session ID env var is propagated via host-side SetEnvironment after tmux start.
 			// Same shape as buildGenericCommand (shared helper) so start/restart cannot drift.
-			dangerous := ""
-			if toolDef.DangerousMode && toolDef.DangerousFlag != "" {
-				dangerous = toolDef.DangerousFlag
-			}
-			rawCmd := i.buildRestartEnvPrefix() + formatGenericResumeCommand(
-				i.Command, toolDef.ResumeFlag, sessionID, dangerous)
+			rawCmd := i.buildGenericRespawnCommand(toolDef, sessionID)
 			resumeCmd, containerName, err := i.prepareCommand(rawCmd)
 			if err != nil {
 				// #1924: a restart that fails here left StatusError with no reason.
 				i.recordPrepareFailure(rawCmd, err)
-				return err
+				return i.spawnPromptError(err)
 			}
 			if containerName != "" {
 				i.SandboxContainer = containerName
@@ -1001,21 +1108,25 @@ func (i *Instance) restart(env map[string]string) (err error) {
 				slog.String("tool", logging.SanitizeValue(i.Tool)),
 				slog.String("session_id_fingerprint", fingerprintSessionID(sessionID)))
 
-			// #1822 F2: the generic resume command is a bare
-			// `<cmd> <resumeFlag> <sid>` with no inline AGENTDECK_PROFILE prefix,
-			// and this branch returns before the fallback recreate path. Must run
-			// BEFORE RespawnPane — see the Claude branch above for why.
+			// #1822 F2: this branch returns before the fallback recreate path,
+			// so set the profile on the tmux session here too (the respawn line
+			// itself exports AGENTDECK_PROFILE since #3451). Must run BEFORE
+			// RespawnPane — see the Claude branch above for why.
 			i.ensureProfileEnv()
 			i.ensureClaudeConfigDirEnv()
 
+			i.armTmuxDiagnosticRedaction()
+			i.dropInheritedEnv()
+			noteUntokenedRespawn(i)
 			if err := i.tmuxSession.RespawnPane(resumeCmd); err != nil {
 				sessionLog.Info(
 					"restart_generic_respawn_failed",
 					slog.String("tool", i.Tool),
-					slog.String("error", err.Error()),
+					slog.String("error", i.spawnPromptErrorText(err)),
 				)
-				return fmt.Errorf("failed to restart %s session: %w", i.Tool, err)
+				return fmt.Errorf("failed to restart %s session: %w", i.Tool, i.spawnPromptError(err))
 			}
+			i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 			sessionLog.Info("restart_generic_respawn_succeeded", slog.String("tool", i.Tool))
 
@@ -1035,6 +1146,17 @@ func (i *Instance) restart(env map[string]string) (err error) {
 	prevTmux := i.tmuxSession
 	prevKilled := false
 	if prevTmux != nil && prevTmux.Exists() {
+		// Capture any in-pane Antigravity conversation switch (/clear, /resume)
+		// from the live agy process before killing the pane, unless the caller
+		// intentionally cleared the binding for a fresh restart.
+		if IsAntigravityCompatible(i.Tool) {
+			i.mu.RLock()
+			cleared := i.antigravitySessionCleared
+			i.mu.RUnlock()
+			if !cleared {
+				i.SyncAntigravitySessionID()
+			}
+		}
 		mcpLog.Debug("restart_killing_old_session", slog.String("session_name", prevTmux.Name))
 		if killErr := prevTmux.Kill(); killErr != nil {
 			mcpLog.Warn("restart_kill_old_session_failed", slog.String("error", killErr.Error()))
@@ -1105,6 +1227,18 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		} else {
 			command = i.buildMuseCommand(i.Command)
 		}
+	} else if i.Tool == "devin" {
+		// Resume the recorded devin session; with none recorded, re-discover
+		// the workspace's newest session bound since the last start, for the
+		// same self-healing reason as muse/deepseek: a pruned session yields
+		// the current newest, or "" — in which case the launch boots fresh
+		// instead of resuming a dead ID forever.
+		if sid := i.devinResumeTarget(); sid != "" {
+			command = i.buildDevinResumeCommand(sid)
+		} else {
+			i.beginDevinSpawn()
+			command = i.buildDevinCommand(i.Command)
+		}
 	} else {
 		// Route to appropriate command builder based on tool
 		switch {
@@ -1112,8 +1246,8 @@ func (i *Instance) restart(env map[string]string) (err error) {
 			command = i.buildClaudeCommand(i.Command)
 		case i.Tool == "gemini":
 			command = i.buildGeminiCommand(i.Command)
-		case i.Tool == "antigravity":
-			command = i.antigravityLaunchPrefix() + i.buildAntigravityResumeCommand()
+		case nativeAntigravityTool(i.Tool):
+			command = i.buildAntigravityLaunchCommand(i.buildAntigravityResumeCommand())
 			i.AntigravityStartedAt = time.Now().UnixMilli()
 		case i.Tool == "opencode":
 			command = i.buildOpenCodeCommand(i.Command)
@@ -1156,9 +1290,12 @@ func (i *Instance) restart(env map[string]string) (err error) {
 	if err != nil {
 		i.recordPrepareFailure(command, err) // #1924, sister path
 		i.restoreTmuxBindingOnFailure(prevTmux, prevKilled)
-		return err
+		return i.spawnPromptError(err)
 	}
-	ownershipCommand = command
+	// Diagnostics keep no part of the command when the session carries a
+	// prompt (see Start).
+	diagnosticCommand := i.spawnDiagnosticCommand(command)
+	ownershipCommand = diagnosticCommand
 	if containerName != "" {
 		i.SandboxContainer = containerName
 	}
@@ -1176,7 +1313,7 @@ func (i *Instance) restart(env map[string]string) (err error) {
 	// call to Start(); config edits land on the next restart this way.
 	ApplyConfiguredLoadout(i)
 
-	mcpLog.Debug("restart_starting_new_session", slog.String("command", logging.RedactCommandEnv(command)))
+	mcpLog.Debug("restart_starting_new_session", slog.String("command", i.spawnCommandLogValue(command)))
 	command, err = i.wrapTrackedCommandExit(command)
 	if err != nil {
 		i.restoreTmuxBindingOnFailure(prevTmux, prevKilled)
@@ -1185,17 +1322,21 @@ func (i *Instance) restart(env map[string]string) (err error) {
 
 	i.retireFastDeathWatchers() // #2805
 	i.setInteractiveShellLaunchEnv()
+	i.armTmuxDiagnosticRedaction()
+	i.dropInheritedEnv()
+	noteUntokenedRespawn(i)
 	if err := i.tmuxSession.Start(command); err != nil {
-		mcpLog.Debug("restart_start_failed", slog.String("error", err.Error()))
+		mcpLog.Debug("restart_start_failed", slog.String("error", i.spawnPromptErrorText(err)))
 		// #1924: Start() and its sister path have recorded this since #1580,
 		// but restart() never did — so the one case where the user has just
 		// changed something and is most likely to ask "why?" was the one that
 		// set StatusError with nothing to show for it.
-		i.recordTmuxStartFailure(command, err)
+		i.recordTmuxStartFailure(diagnosticCommand, err)
 		i.restoreTmuxBindingOnFailure(prevTmux, prevKilled)
 		i.Status = StatusError
-		return fmt.Errorf("failed to restart tmux session: %w", err)
+		return fmt.Errorf("failed to restart tmux session: %w", i.spawnPromptError(err))
 	}
+	i.commitLaunchToken() // the pane is this launch's now (#3603)
 
 	mcpLog.Debug("restart_start_succeeded")
 
@@ -1268,6 +1409,29 @@ func (i *Instance) restart(env map[string]string) (err error) {
 // session binding, before the old process is killed. Tests replace it.
 var restartFreshBindingCleared = func(*Instance) {}
 
+const StoppedRestartFlagError = "--if-stopped cannot be combined with --all or --if-idle; --fresh requires --if-stopped and cannot be combined with --env"
+
+// CheckStoppedRestart checks the current pane on the session's host before
+// acting on a potentially stale stopped row from a remote dashboard.
+func (i *Instance) CheckStoppedRestart(fresh bool) error {
+	if i.GetStatusThreadSafe() == StatusQueued {
+		return fmt.Errorf("session %q is queued", i.Title)
+	}
+	if ts := i.GetTmuxSession(); ts != nil {
+		exists, err := ts.ProbeExists()
+		if err != nil {
+			return fmt.Errorf("checking whether session %q is stopped: %w", i.Title, err)
+		}
+		if exists && !ts.AllPanesDead() {
+			return fmt.Errorf("session %q is already running", i.Title)
+		}
+	}
+	if fresh && !i.CanRestartFresh() {
+		return fmt.Errorf("session %q has no saved %s conversation to drop", i.Title, i.Tool)
+	}
+	return nil
+}
+
 // RestartFresh restarts the current tool without resuming the existing tool session.
 // This recreates the tmux session and clears the stored tool session binding first,
 // so the next start gets a brand-new tool session ID.
@@ -1292,7 +1456,12 @@ func (i *Instance) RestartFresh() error {
 		i.hermesStartFresh = true
 	}
 
-	i.clearSessionBindingForFreshStart()
+	// A Devin binding that could not be durably cleared would be read back
+	// on the next load and resumed: fail the fresh restart before anything
+	// is torn down instead of reporting success.
+	if err := i.clearSessionBindingForFreshStart(); err != nil {
+		return fmt.Errorf("clearing the discarded %s session binding: %w", i.Tool, err)
+	}
 	restartFreshBindingCleared(i)
 
 	// #1775: same reasoning as the restart-fallback-recreate path above, and
@@ -1318,15 +1487,25 @@ func (i *Instance) RestartFresh() error {
 	// for, so reap what its receipt owns, identity-checked, as a stop does.
 	i.clearOwnershipAfterTeardown(false)
 
+	// A status file from the previous conversation can otherwise bind its
+	// old ID back as soon as a CLI process cold-loads the new session.
+	i.ClearHookStatus()
 	i.recreateTmuxSession()
 
-	if err := i.Start(); err != nil {
+	if err := i.start(true); err != nil {
 		i.restoreTmuxBindingOnFailure(prevTmux, prevKilled)
 		i.hermesStartFresh = false // a failed start must not make a later one fresh
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart session fresh: %w", err)
 	}
 
+	// Retire the same conversation selectors the fresh launch ignored.
+	// Otherwise Start would adopt the discarded ID from the saved command
+	// before consulting the new binding.
+	if IsClaudeCompatible(i.Tool) && persistedClaudeSessionCommand(i.Command) {
+		i.Command = "claude"
+		i.IsForkAwaitingStart = false
+	}
 	return nil
 }
 
@@ -1475,13 +1654,25 @@ func (i *Instance) ClearLaunchModel() error {
 // For custom tools with session resume config: can restart if session ID available
 // For other sessions: only if dead/error state
 func (i *Instance) CanRestart() bool {
+	// The fields CanRestartWith reads, read here as before (unlocked).
+	return i.CanRestartWith(DisplayFields{
+		Tool: i.Tool, Command: i.Command, ProjectPath: i.ProjectPath, Status: i.Status,
+		ClaudeSessionID: i.ClaudeSessionID, GeminiSessionID: i.GeminiSessionID,
+		OpenCodeSessionID: i.OpenCodeSessionID, CodexSessionID: i.CodexSessionID,
+	})
+}
+
+// CanRestartWith is CanRestart decided on f, a locked copy of the tool,
+// session ids and status, for the TUI: a web edit writes the tool and the
+// status sweep the status under mu from their own goroutines (#3639).
+func (i *Instance) CanRestartWith(f DisplayFields) bool {
 	// Gemini sessions with known session ID can always be restarted
-	if i.Tool == "gemini" && i.GeminiSessionID != "" {
+	if f.Tool == "gemini" && f.GeminiSessionID != "" {
 		return true
 	}
 
 	// Claude sessions with known session ID can always be restarted
-	if IsClaudeCompatible(i.Tool) && i.ClaudeSessionID != "" {
+	if IsClaudeCompatible(f.Tool) && f.ClaudeSessionID != "" {
 		return true
 	}
 
@@ -1493,47 +1684,47 @@ func (i *Instance) CanRestart() bool {
 	// to the dead-or-error fallback below and the registry refuses
 	// restart even when the underlying tmux pane is alive — the false-
 	// error class this issue tracks. Mirrors the opencode/codex policy.
-	if IsClaudeCompatible(i.Tool) {
+	if IsClaudeCompatible(f.Tool) {
 		return true
 	}
 
 	// OpenCode sessions with known session ID can always be restarted
-	if i.Tool == "opencode" && i.OpenCodeSessionID != "" {
+	if f.Tool == "opencode" && f.OpenCodeSessionID != "" {
 		return true
 	}
 
 	// OpenCode sessions without ID can still restart (will start fresh)
 	// This allows restart even before session ID is detected
-	if i.Tool == "opencode" {
+	if f.Tool == "opencode" {
 		return true
 	}
 
 	// Codex sessions with known session ID can always be restarted
-	if IsCodexCompatible(i.Tool) && i.CodexSessionID != "" {
+	if IsCodexCompatible(f.Tool) && f.CodexSessionID != "" {
 		return true
 	}
 
 	// Codex sessions without ID can still restart (will start fresh)
 	// This allows restart even before session ID is detected
-	if IsCodexCompatible(i.Tool) {
+	if IsCodexCompatible(f.Tool) {
 		return true
 	}
 
 	// Pi sessions are scoped to an Agent Deck instance-specific session dir and
 	// can always be relaunched with --continue.
-	if i.Tool == "pi" {
+	if f.Tool == "pi" {
 		return true
 	}
 
 	// omp sessions are scoped to an Agent Deck instance-specific session dir
 	// and can always be relaunched with --continue (verified live: --continue
 	// on a fresh empty --session-dir starts a new session gracefully).
-	if i.Tool == "omp" {
+	if f.Tool == "omp" {
 		return true
 	}
 
 	// Cursor sessions resume via --continue on restart (workspace-scoped chat).
-	if i.Tool == "cursor" {
+	if f.Tool == "cursor" {
 		return true
 	}
 
@@ -1541,10 +1732,10 @@ func (i *Instance) CanRestart() bool {
 	// (#2582). Always restartable (resumes when an id is recorded, else starts
 	// fresh) rather than only when dead/errored,
 	// which left a live hermes session silently un-restartable.
-	if i.Tool == "hermes" {
+	if f.Tool == "hermes" {
 		return true
 	}
-	if i.Tool == "kimi" {
+	if f.Tool == "kimi" {
 		return true
 	}
 
@@ -1559,7 +1750,7 @@ func (i *Instance) CanRestart() bool {
 	// a recorded task there is nothing to restart INTO — the rebuild would be
 	// `dsh --profile headless`, which dsh rejects. Claiming restartability there
 	// promises an action that can only fail (PR #1942 review, P1c).
-	if i.Tool == "deepseek" {
+	if f.Tool == "deepseek" {
 		if i.deepSeekPromptDelivery() == DeepSeekPromptCommandLine {
 			return strings.TrimSpace(i.DeepSeekTask) != ""
 		}
@@ -1568,51 +1759,64 @@ func (i *Instance) CanRestart() bool {
 
 	// Antigravity restarts with its stored command, including any explicit
 	// --conversation flag. Without one, it starts a fresh conversation.
-	if i.Tool == "antigravity" {
+	if f.Tool == "antigravity" {
+		return true
+	}
+
+	// Devin resumes its recorded session with `--resume <id>` and starts
+	// fresh when none is recorded, so a live Devin session can always restart.
+	// Without this it fell through to CanRestartGeneric, which has no
+	// definition for the built-in name, and a live session was refused.
+	if f.Tool == "devin" {
 		return true
 	}
 
 	// Custom tools: check if they have session resume support
-	if i.CanRestartGeneric() {
+	if i.CanRestartGenericWith(f) {
 		return true
 	}
 
 	// Other sessions: only if dead or error
-	return i.Status == StatusError || i.tmuxSession == nil || !i.tmuxSession.Exists()
+	return f.Status == StatusError || i.tmuxSession == nil || !i.tmuxSession.Exists()
 }
 
 // CanRestartFresh returns true when the session has a known tool session binding
 // that can be intentionally discarded to start with a new session ID.
 func (i *Instance) CanRestartFresh() bool {
-	if IsClaudeCompatible(i.Tool) {
-		return i.ClaudeSessionID != ""
+	// The tool and session ids are read as one locked copy: SetField writes
+	// them under mu from the web and CLI goroutines (#3639).
+	return i.CanRestartFreshWith(i.DisplayFieldsThreadSafe())
+}
+
+// CanRestartFreshWith is CanRestartFresh decided on f, a locked copy of the
+// session's fields, without reading them again: the TUI passes the copy it
+// took without waiting (#1753, #3639). The generic-id rule may still ask tmux.
+func (i *Instance) CanRestartFreshWith(f DisplayFields) bool {
+	if can, decided := f.CanRestartFreshFromFields(); decided {
+		return can
 	}
-	if i.Tool == "gemini" {
-		return i.GeminiSessionID != ""
-	}
-	if i.Tool == "opencode" {
-		return i.OpenCodeSessionID != ""
-	}
-	if i.Tool == "codex" {
-		return i.CodexSessionID != ""
-	}
-	// Hermes and Kimi fresh-restart discard the resume binding and start a new session.
-	if i.Tool == "hermes" || i.Tool == "kimi" {
-		return true
+	tool := f.Tool
+	// Devin fresh-restart, like Antigravity's, is only meaningful when there
+	// is a recorded conversation to discard.
+	if tool == "devin" {
+		return i.devinRecordedResumeIDWith(f) != ""
 	}
 	// Antigravity fresh-restart is only meaningful when a binding exists to
 	// discard; otherwise every restart already starts a new conversation.
-	if i.Tool == "antigravity" {
-		return i.effectiveAntigravitySessionID() != ""
+	if tool == "antigravity" {
+		if bound := strings.TrimSpace(f.AntigravitySessionID); bound != "" {
+			return true
+		}
+		return extractAntigravityConversationID(f.Command, f.Wrapper) != ""
 	}
 	// DeepSeek fresh-restart is only meaningful when there is a resume binding
 	// to discard. With [deepseek].resume_flag unset (the default) every restart
 	// is already fresh, so offering "restart fresh" as a distinct action would
 	// promise a difference that does not exist.
-	if i.Tool == "deepseek" {
+	if tool == "deepseek" {
 		return DeepSeekSupportsResume()
 	}
-	return i.CanRestartGeneric()
+	return i.CanRestartGenericWith(f)
 }
 
 // regenerateMCPConfig regenerates .mcp.json with current pool status

@@ -531,15 +531,14 @@ func TestBridgeTemplate_SlackHandlersHaveAuthorization(t *testing.T) {
 	}
 }
 
-func TestBridgeTemplate_HeartbeatScopesToConductorGroups(t *testing.T) {
+func TestBridgeTemplate_HeartbeatScopesToConductor(t *testing.T) {
 	template := conductorBridgePy
 
 	patterns := []string{
 		"def select_heartbeat_conductors(conductors: list[dict]) -> list[dict]:",
 		"conductors = select_heartbeat_conductors(all_conductors)",
-		`s_group = s.get("group", "") or ""`,
-		`if s_group != name and not s_group.startswith(f"{name}/"):`,
-		`for s in scoped_sessions:`,
+		`scoped_sessions = _supervised_sessions(sessions, name)`,
+		`owner = s.get("supervised_by")`,
 	}
 
 	for _, pattern := range patterns {
@@ -3418,7 +3417,7 @@ func TestSetupConductorWithAgent_PreAcceptsCodexTrust(t *testing.T) {
 
 // The heartbeat names itself in `agent-deck triggers` (issue #2702).
 func TestConductorHeartbeatScript_TagsSource(t *testing.T) {
-	if !strings.Contains(conductorHeartbeatScript, `--json --no-wait --source "heartbeat:{NAME}"`) {
+	if !strings.Contains(conductorHeartbeatScript, `--json --no-wait --require-input-prompt --source "heartbeat:{NAME}"`) {
 		t.Fatal("heartbeat send must pass --source heartbeat:<name>")
 	}
 	if script := renderConductorHeartbeatScript("ops", "default"); !strings.Contains(script, `--source "heartbeat:ops"`) {

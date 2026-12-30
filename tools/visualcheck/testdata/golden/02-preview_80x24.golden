@@ -16,9 +16,9 @@ SESSIONS                     │ PREVIEW
    ├─ ○ pi-idle              │ ────────────────── Output ──────────────────
   ▶├─ ◐ claude-i18n          │ ⋮ 3 more lines above
    └─ ○ shell-live           │ esc to interrupt
-  ▾ remotes/lab (0) · host … │ नमस्ते दुनिया 🚀🌟 यह परीक्षण है।
+  ▾ remotes/lab (0) · offli… │ नमस्ते दुनिया 🚀🌟 यह परीक्षण है।
                              │ ❯
                              │
                              │
 ────────────────────────────────────────────────────────────────────────────────
-⏎ Attach n/N New R Restart o Send │    ↑↓ Nav / Search S Settings ? Help q Quit
+⏎ Attach n/N New R Restart o Msg │     ↑↓ Nav / Search S Settings ? Help q Quit

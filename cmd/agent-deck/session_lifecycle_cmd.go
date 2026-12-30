@@ -155,7 +155,7 @@ func handleSessionStart(profile string, args []string) {
 		return spawnErr
 	})
 	if spawnErr != nil {
-		failSpawnVerification(out, "start", storage, instances, groups, inst, spawnErr)
+		failSpawnVerification(out, "start", storage, instances, groups, inst, err)
 	}
 	if err != nil {
 		out.Error(fmt.Sprintf("failed to start session: %v", err), ErrCodeInvalidOperation)
@@ -177,7 +177,7 @@ func handleSessionStart(profile string, args []string) {
 		exitCLI(1)
 	}
 
-	if warning := inst.ConductorRecoveryWarning(); warning != "" && !*jsonOutput {
+	if warning := inst.SpawnWarning(); warning != "" && !*jsonOutput {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
 	}
 
@@ -208,8 +208,10 @@ func handleSessionStart(profile string, args []string) {
 		"id":      inst.ID,
 		"title":   inst.Title,
 	}
-	if warning := inst.ConductorRecoveryWarning(); warning != "" {
-		jsonData["warning"] = warning
+	sent := "message sent"
+	if !addMessageWarningJSON(jsonData, inst.SpawnWarning()) {
+		sent = "message not confirmed"
+		jsonData["session_id"] = inst.ID // as launch names it: the session is there
 	}
 	if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
 		jsonData["tmux"] = tmuxSess.Name
@@ -221,7 +223,7 @@ func handleSessionStart(profile string, args []string) {
 	if initialMessage != "" {
 		jsonData["message"] = initialMessage
 		jsonData["message_pending"] = false
-		out.Success(fmt.Sprintf("Started session: %s (message sent)", inst.Title), jsonData)
+		out.Success(fmt.Sprintf("Started session: %s (%s)", inst.Title, sent), jsonData)
 	} else {
 		out.Success(fmt.Sprintf("Started session: %s", inst.Title), jsonData)
 	}
@@ -376,7 +378,7 @@ func stopInstanceAndSave(storage *session.Storage, inst *session.Instance, insta
 	loaded := session.BeforeStopKill(storage, inst.ID)
 
 	// Stop the session by killing the tmux session
-	if err := inst.Kill(); err != nil {
+	if err := killWithCLINotice(inst, false); err != nil {
 		return nil, fmt.Errorf("failed to stop session: %w", err)
 	}
 	session.WriteStoppedAfterKill(storage, inst, loaded) // defect 317
@@ -567,7 +569,7 @@ func handleSessionArchive(profile string, args []string) {
 	// deliberate stop, and a dead pane usually left error behind.
 	if inst.Exists() {
 		adoptLiveCodexIdentity(storage, inst)
-		if err := inst.Kill(); err != nil {
+		if err := killWithCLINotice(inst, false); err != nil {
 			out.Error(fmt.Sprintf("failed to stop session: %v", err), ErrCodeInvalidOperation)
 			exitCLI(1)
 		}
@@ -793,9 +795,8 @@ func persistArchivedCLI(storage *session.Storage, inst *session.Instance, persis
 func drainGroupQueue(storage *session.Storage, groupPath string, instances []*session.Instance, groups []*session.GroupData) *session.Instance {
 	tree := session.NewGroupTreeWithGroups(instances, groups)
 	max := session.GroupMaxConcurrent(tree, groupPath)
-	// The cap is checked on every pass, counting starting sessions too: a
-	// claim lost to another drainer (or to a direct start) means that session
-	// now holds a slot, and its stale copy here is marked starting.
+	// StartQueued refreshes rejected claims before the next cap check:
+	// a competing start holds a slot and an archived row is skipped.
 	for !session.IsAtCap(session.CountOccupiedInGroup(instances, groupPath), max) {
 		next := session.FindNextQueued(instances, groupPath)
 		if next == nil {
@@ -814,8 +815,6 @@ func drainGroupQueue(storage *session.Storage, groupPath string, instances []*se
 		if started.Started {
 			return next
 		}
-		// Claimed by another drainer: this copy is stale.
-		next.Status = session.StatusStarting
 	}
 	return nil
 }
@@ -829,6 +828,8 @@ func handleSessionRestart(profile string, args []string) {
 	force := fs.Bool("force", false, "Restart even if the session is already healthy and fresh (bypasses issue #30 guard)")
 	all := fs.Bool("all", false, "Restart all active sessions")
 	ifIdle := fs.Bool("if-idle", false, "Restart only if the session is idle at an empty prompt, checked under the send lock (skipped otherwise); a conductor gets no recovery turn")
+	ifStopped := fs.Bool("if-stopped", false, "Restart only if the session has no live pane and is not queued")
+	fresh := fs.Bool("fresh", false, "Start a new conversation (requires --if-stopped)")
 	envFlags := newEnvVarFlags()
 	fs.Var(envFlags, "env", "Environment variable in KEY=VALUE format for the restarted process (can be repeated)")
 
@@ -873,6 +874,11 @@ func handleSessionRestart(profile string, args []string) {
 	quietMode := *quiet || *quietShort
 	out := NewCLIOutput(*jsonOutput, quietMode)
 
+	if *ifStopped && (*all || *ifIdle) || *fresh && (!*ifStopped || len(envFlags.Map()) != 0) {
+		out.Error(session.StoppedRestartFlagError, ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+
 	// Load sessions
 	storage, instances, groups, err := loadSessionData(profile)
 	if err != nil {
@@ -912,6 +918,12 @@ func handleSessionRestart(profile string, args []string) {
 	// must not tear down the fresh scope. It reads the status list shows,
 	// not the stored one.
 	refreshLiveStatus([]*session.Instance{inst})
+	if *ifStopped {
+		if err := inst.CheckStoppedRestart(*fresh); err != nil {
+			out.Error(err.Error(), ErrCodeInvalidOperation)
+			exitCLI(1)
+		}
+	}
 	if skip, reason := session.ShouldSkipRestart(inst, time.Now(), *force || len(envFlags.Map()) > 0); skip {
 		data := map[string]interface{}{
 			"success": true,
@@ -959,7 +971,13 @@ func handleSessionRestart(profile string, args []string) {
 	// a failed restart restores the exact archive timestamp.
 	var spawnErr error
 	unarchived, err := session.UnarchiveAround(inst, "restart", storage.PersistArchived, func() error {
-		if restartErr := inst.RestartWithEnv(envFlags.Map()); restartErr != nil {
+		var restartErr error
+		if *fresh {
+			restartErr = inst.RestartFresh()
+		} else {
+			restartErr = inst.RestartWithEnv(envFlags.Map())
+		}
+		if restartErr != nil {
 			return restartErr
 		}
 		// #2099: confirm the new pane is actually there before reporting success.
@@ -967,7 +985,7 @@ func handleSessionRestart(profile string, args []string) {
 		return spawnErr
 	})
 	if spawnErr != nil {
-		failSpawnVerification(out, "restart", storage, instances, groups, inst, spawnErr)
+		failSpawnVerification(out, "restart", storage, instances, groups, inst, err)
 	}
 	if err != nil {
 		out.Error(fmt.Sprintf("failed to restart session: %v", err), ErrCodeInvalidOperation)
@@ -976,7 +994,7 @@ func handleSessionRestart(profile string, args []string) {
 	// Stamp the persisted freshness marker so subsequent watchdog ticks see
 	// this session as "just started" and skip (issue #30).
 	inst.LastStartedAt = time.Now()
-	warning := strings.TrimSpace(inst.ConsumeCodexRestartWarning() + "\n" + inst.ConductorRecoveryWarning())
+	warning := strings.TrimSpace(inst.ConsumeCodexRestartWarning() + "\n" + inst.SpawnWarning())
 	if warning != "" && !*jsonOutput {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
 	}
@@ -1075,7 +1093,7 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 		inst.LastStartedAt = time.Now()
 		restarted = append(restarted, inst.ID)
 
-		warning := strings.TrimSpace(inst.ConsumeCodexRestartWarning() + "\n" + inst.ConductorRecoveryWarning())
+		warning := strings.TrimSpace(inst.ConsumeCodexRestartWarning() + "\n" + inst.SpawnWarning())
 		if warning != "" && !out.jsonMode {
 			fmt.Fprintf(os.Stderr, "  Warning: %s\n", warning)
 		}
@@ -1146,4 +1164,12 @@ func branchCleanupHint(createdBranch bool, repoRoot, branchName string) string {
 		return ""
 	}
 	return fmt.Sprintf(" && git -C %s branch -D %s", shellescape.Quote(repoRoot), shellescape.Quote(branchName))
+}
+
+func killWithCLINotice(inst *session.Instance, wait bool) error {
+	notice, err := inst.KillWithNotice(wait)
+	if notice != "" {
+		fmt.Fprintln(os.Stderr, notice)
+	}
+	return err
 }

@@ -1,16 +1,21 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/fswatch"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -160,6 +165,81 @@ func (s *SessionDataService) LoadMenuSnapshot() (*MenuSnapshot, error) {
 	return BuildMenuSnapshot(profile, active, groupsData, s.now()), nil
 }
 
+// LiveStateFingerprint returns a cheap digest of live state that changes
+// without a persisted menu revision: the storage revision plus the hook
+// status records that the web overlay applies. It never polls tmux, so
+// MemoryMenuData can check it on every request and skip a full LoadMenuSnapshot
+// while nothing changed (#3657).
+func (s *SessionDataService) LiveStateFingerprint() (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("session data service is nil")
+	}
+	revision, err := s.MenuDataRevision()
+	if err != nil {
+		return "", err
+	}
+	loader := s.loadHookStatuses
+	if loader == nil {
+		loader = defaultLoadHookStatuses
+	}
+	return liveStateFingerprint(revision, loader()), nil
+}
+
+// liveStateFingerprint hashes the storage revision and the hook fields that
+// feed the opaque hook overlay / status derivation. Field values are
+// length-prefixed so distinct hook records cannot hash to the same stream.
+func liveStateFingerprint(revision int64, hooks map[string]*session.HookStatus) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "revision=%d\n", revision)
+	ids := make([]string, 0, len(hooks))
+	for id := range hooks {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		hs := hooks[id]
+		if hs == nil {
+			continue
+		}
+		hashValue(h, id)
+		hashValue(h, hs.Status)
+		hashValue(h, hs.SessionID)
+		hashValue(h, hs.Event)
+		fmt.Fprintf(h, "%d|%d|", hs.UpdatedAt.UnixNano(), hs.ReceivedAt.UnixNano())
+		hashValue(h, hs.CodexStartedGeneration)
+		hashValue(h, hs.CodexCompletedGeneration)
+		hashValue(h, hs.CodexReplyFrom)
+		hashValue(h, hs.CodexReplyText)
+		hashValue(h, hs.CodexStartedSessionID)
+		hashValue(h, hs.CodexCompletedSessionID)
+		fmt.Fprintf(h, "%d|%d|", hs.CodexStartedSequence, hs.CodexCompletedSequence)
+		hashValue(h, hs.HookGeneration)
+		fmt.Fprintf(h, "%d|", hs.Sequence)
+		hashValue(h, hs.LaunchToken)
+		hashValue(h, hs.PiSettleTurnID)
+		hashValue(h, hs.PiSettleSessionID)
+		fmt.Fprintf(h, "%d|%d|", hs.PiSettledAt, hs.PiOrphanCount)
+		hashValue(h, hs.PiRunID)
+		if hs.Settles {
+			_, _ = h.Write([]byte("1;"))
+		} else {
+			_, _ = h.Write([]byte("0;"))
+		}
+		hashValue(h, hs.DoneStatus)
+		hashValue(h, hs.DoneSummary)
+		hashValue(h, hs.TranscriptPath)
+		hashValue(h, hs.Cwd)
+		hashValue(h, hs.Platform)
+		fmt.Fprintf(h, "%d|", hs.TurnSeq)
+		hashValue(h, hs.ClientType)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashValue(h hash.Hash, value string) {
+	fmt.Fprintf(h, "%d:%s", len(value), value)
+}
+
 // ResolveMenuSession reads the active session from storage without refreshing live status.
 func (s *SessionDataService) ResolveMenuSession(id string) (*MenuSession, string, error) {
 	if s == nil {
@@ -255,13 +335,25 @@ type rawHookStatus struct {
 	// must be recognised there or it rebinds the entry (#2582).
 	Cwd      string `json:"cwd"`
 	Platform string `json:"platform"`
+	// PriorWaitingNS is the turn a restart or "dead" record replaced
+	// (session.RestartPriorWaitingNS), for the seen check.
+	PriorWaitingNS int64 `json:"prior_waiting_ns"`
+	// ExitDisposition qualifies a SessionEnd's legacy status (issue #3603,
+	// session.HookRecordStatus).
+	ExitDisposition string `json:"exit_disposition"`
+	// ReceivedAtNS orders two records written in the same second and dates
+	// the record to the nanosecond, so a clean exit can be told apart from
+	// a restart begun in the same second.
+	ReceivedAtNS int64 `json:"received_at_ns"`
 }
+
+var hookListing fswatch.Listing
 
 func defaultLoadHookStatuses() map[string]*session.HookStatus {
 	hooksByInstance := make(map[string]*session.HookStatus)
 	hooksDir := session.GetHooksDir()
 
-	entries, err := os.ReadDir(hooksDir)
+	entries, err := hookListing.ReadDir(hooksDir)
 	if err != nil {
 		// ENOENT is benign — directory simply hasn't been created yet
 		// because no hook event has fired in this profile. Anything else
@@ -285,7 +377,8 @@ func defaultLoadHookStatuses() map[string]*session.HookStatus {
 			continue
 		}
 
-		raw, err := os.ReadFile(filepath.Join(hooksDir, entry.Name()))
+		path := filepath.Join(hooksDir, entry.Name())
+		raw, err := os.ReadFile(path)
 		if err != nil {
 			hookStatusLog.Warn("hook_status_read_failed",
 				slog.String("file", entry.Name()),
@@ -310,13 +403,13 @@ func defaultLoadHookStatuses() map[string]*session.HookStatus {
 
 		updatedAt := time.Unix(parsed.Timestamp, 0)
 		if parsed.Timestamp <= 0 {
-			if info, err := entry.Info(); err == nil {
+			if info, err := os.Lstat(path); err == nil {
 				updatedAt = info.ModTime()
 			}
 		}
 
 		hooksByInstance[instanceID] = &session.HookStatus{
-			Status:                   parsed.Status,
+			Status:                   session.HookRecordStatus(parsed.Status, parsed.ExitDisposition),
 			SessionID:                parsed.SessionID,
 			Event:                    parsed.Event,
 			Source:                   parsed.Source,
@@ -328,6 +421,22 @@ func defaultLoadHookStatuses() map[string]*session.HookStatus {
 			CodexCompletedSessionID:  parsed.CodexCompletedSessionID,
 			Cwd:                      parsed.Cwd,
 			Platform:                 parsed.Platform,
+		}
+		if parsed.ReceivedAtNS > 0 {
+			hooksByInstance[instanceID].ReceivedAt = time.Unix(0, parsed.ReceivedAtNS)
+		}
+		// A clean exit decides through the shared terminal verdict, which
+		// needs the record's launch: take it from the canonical reader, with
+		// its generation checks (issue #3603). A refused record is none.
+		if hooksByInstance[instanceID].Status == session.HookStatusExited {
+			if canonical := session.ReadHookStatusFile(instanceID); canonical != nil {
+				hooksByInstance[instanceID] = canonical
+			} else {
+				delete(hooksByInstance, instanceID)
+			}
+		}
+		if parsed.PriorWaitingNS > 0 && hooksByInstance[instanceID] != nil {
+			hooksByInstance[instanceID].PriorWaitingAt = time.Unix(0, parsed.PriorWaitingNS)
 		}
 	}
 
@@ -344,14 +453,19 @@ const menuStatusWorkers = 10
 // cache instead of probing tmux one session at a time.
 const menuCacheRefreshAge = time.Second
 
-// refreshMenuTmuxCaches re-lists tmux sessions and panes into the shared
-// caches that per-session status checks read.
+// refreshMenuTmuxCaches re-lists tmux sessions, window activity, and panes in
+// a single `tmux list-panes -a -F ...` call (issue #3419).
 func refreshMenuTmuxCaches() {
-	tmux.RefreshExistingSessions()
-	tmux.RefreshPaneInfoCache()
+	tmux.RefreshSessionAndPaneCaches()
 }
 
 func (s *SessionDataService) refreshStatuses(instances []*session.Instance) {
+	// One config.toml check for the whole pass (session.HoldUserConfig).
+	defer session.HoldUserConfig()()
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	// Keep tmux caches warm so per-instance status checks reflect current pane state.
 	refreshCaches := refreshMenuTmuxCaches
 	if s.refreshTmuxCaches != nil {
@@ -377,6 +491,9 @@ func (s *SessionDataService) refreshStatuses(instances []*session.Instance) {
 	// Each instance is touched by exactly one worker, and StatusUpdatePass is
 	// safe for concurrent workers.
 	var statusPass session.StatusUpdatePass
+	if cfg := statusPass.UserConfig(); cfg != nil {
+		s.quietStatus.setMinAge(cfg.Web.GetQuietRecheckInterval())
+	}
 	var g errgroup.Group
 	g.SetLimit(menuStatusWorkers)
 	seen := make(map[string]bool, len(instances))
@@ -394,8 +511,9 @@ func (s *SessionDataService) refreshStatuses(instances []*session.Instance) {
 			if hooksByInstance != nil {
 				hs = hooksByInstance[inst.ID]
 			}
+			now := nowFn()
 			// Read before the hook and the check below change inst.
-			quietKey, quiet := quietStatusKeyFor(inst, hs, time.Now())
+			quietKey, quiet := quietStatusKeyFor(inst, hs, now)
 			haveHookStatus := false
 			if hs != nil {
 				inst.UpdateHookStatus(hs)
@@ -413,12 +531,16 @@ func (s *SessionDataService) refreshStatuses(instances []*session.Instance) {
 				s.quietStatus.forget(inst.ID)
 				return nil
 			}
-			if quiet && s.quietStatus.reuse(inst, quietKey, time.Now()) {
+			if quiet && s.quietStatus.reuse(inst, quietKey, now) {
 				return nil
 			}
-			_ = statusPass.UpdateStatus(inst)
+			if quiet && s.quietStatus.prepareUnchangedRecheck(inst, quietKey) {
+				_ = statusPass.UpdateStatusOnly(inst)
+			} else {
+				_ = statusPass.UpdateStatus(inst)
+			}
 			if quiet {
-				s.quietStatus.record(inst, quietKey, time.Now())
+				s.quietStatus.record(inst, quietKey, nowFn())
 			} else {
 				s.quietStatus.forget(inst.ID)
 			}

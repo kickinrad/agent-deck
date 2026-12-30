@@ -6,15 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-// SessionState represents the detected state of a session
-type SessionState string
-
-const (
-	StateIdle    SessionState = "idle"    // No activity, waiting for user
-	StateBusy    SessionState = "busy"    // Actively working (output changing)
-	StateWaiting SessionState = "waiting" // Showing a prompt, needs input
-)
-
 // =============================================================================
 // Prompt Detector - Detects tool-specific prompts (from Claude Squad source)
 // =============================================================================
@@ -68,6 +59,7 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 		content = StripANSI(content)
 		return antigravityPrompt.MatchString(content) &&
 			!antigravityBusy.MatchString(content) &&
+			!antigravityQueued.MatchString(content) &&
 			!antigravityMenuAfterFooter(content)
 
 	case "codex":
@@ -99,6 +91,9 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 	case "omp":
 		return d.hasOMPPrompt(content)
 
+	case "devin":
+		return d.hasDevinPrompt(content)
+
 	default:
 		// Generic shell - check for common prompts
 		return d.hasShellPrompt(content)
@@ -109,20 +104,79 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 // footer at the end of the pane: inline mode can leave old frames in view.
 // A bare '>' also appears in transcripts and onboarding menus.
 const (
-	antigravityComposerFrame = `(?m)^[ \t]*─{5,}[ \t]*\n[ \t]*>[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n[ \t]*─{5,}[ \t]*\n[^\n]*`
+	antigravityComposerTop  = `(?m)^[ \t]*─{5,}[ \t]*\n`
+	antigravityComposerBody = `[ \t]*>[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n`
+	// While timers, crons or background commands run, Antigravity lists them
+	// between the composer and the footer, closed by a second rule:
+	//   ● [16:57:58] 25m timer running
+	//   ● [16:58:03] sleep 7; make running
+	// Only the words of a timer or cron row are accepted, however the row
+	// wraps, so nothing else drawn there can read as part of one. A command
+	// can hold any words, so its row counts only on one line, stamp to end.
+	antigravityTaskRow = `[ \t]*●\s+\[\d{2}:\d{2}:\d{2}\](?:\s+` +
+		`(?:(?:\d+[dhms]\s*)+timer|cron\s+\([0-9A-Z*,/?#\s-]+\))\s+|[ \t]+[^\n]*[^ \t\n][ \t]+)running[ \t]*\n`
+	// A sub-agent counts only while it generates. "Blocked" waits for an answer.
+	antigravityAgentRow  = `[ \t]*●[ \t]+Agent\([^()\n]+\)(?:[ \t]+·[ \t]+[A-Za-z0-9 .()-]+)?[ \t]+Generating(?:[ \t]+·[ \t]+[0-9][0-9dhms ]*)?[ \t]*\n`
+	antigravityTaskRows  = `(?:` + antigravityTaskRow + `|` + antigravityAgentRow + `)+[ \t]*─{5,}[ \t]*\n`
+	antigravityTaskBlock = `(?:` + antigravityTaskRows + `)?`
+	// Every footer pattern below shares this border, so ready, busy and queued
+	// agree on where the footer starts.
+	antigravityComposerBot   = `[ \t]*─{5,}[ \t]*\n` + antigravityTaskBlock
+	antigravityComposerFrame = antigravityComposerTop + antigravityComposerBody + antigravityComposerBot + `[^\n]*`
 	// Allow a toast or extra status rows, but not enough lines for a newer
 	// composer to have replaced the matched one.
-	antigravityFooterEnd   = `[^\n]*(?:\n[^\n]*){0,3}(?:\n[ \t]*)*\z`
-	antigravityReadyFooter = antigravityComposerFrame + `\? for shortcuts\b` + antigravityFooterEnd
-	antigravityBusyFooter  = antigravityComposerFrame + `(?i:\besc to (?:cancel|interrupt)\b)` + antigravityFooterEnd
+	antigravityFooterEnd = `[^\n]*(?:\n[^\n]*){0,3}(?:\n[ \t]*)*\z`
+	// Same bounded tail, refusing any line starting with a horizontal rule so a
+	// stale composer cannot match across a newer composer frame below it.
+	antigravityNoRuleFooterEnd = `[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?){0,3}(?:\n[ \t]*)*\z`
+	antigravityReadyFooter     = antigravityComposerFrame + `\? for shortcuts\b` + antigravityNoRuleFooterEnd
+	antigravityBusyFooter      = antigravityComposerFrame + `(?i:\besc to (?:cancel|interrupt)\b)` + antigravityFooterEnd
+	// When a turn is running with follow-up input queued, Antigravity renders
+	// "Press up to edit queued messages" in the composer placeholder or in the
+	// footer below the composer, even while "? for shortcuts" stays visible in
+	// the footer. Lines above the composer's top rule are transcript output and
+	// are deliberately excluded so agent prose cannot spoof busy status.
+	antigravityQueuedComposer = antigravityComposerTop +
+		`[ \t]*>[ \t\x{00a0}]*(?i:Press up to edit queued messages)[ \t\x{00a0}]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n` +
+		antigravityComposerBot +
+		`[^\n]*` + antigravityNoRuleFooterEnd
+	antigravityQueuedFooter = antigravityComposerTop + antigravityComposerBody + antigravityComposerBot +
+		`(?:[ \t]*[^─\n][^\n]*\n|[ \t]*\n){0,3}[^\n]*(?i:\bPress up to edit queued messages\b)` +
+		antigravityNoRuleFooterEnd
+	antigravityQueuedBusy = `(?:` + antigravityQueuedComposer + `|` + antigravityQueuedFooter + `)`
 )
 
 var (
 	antigravityPrompt = regexp.MustCompile(antigravityReadyFooter)
 	antigravityBusy   = regexp.MustCompile(antigravityBusyFooter)
+	antigravityQueued = regexp.MustCompile(antigravityQueuedBusy)
+	// antigravityTasks is a task block under a composer's bottom rule ($1).
+	antigravityTasks = regexp.MustCompile(`(?m)(^[ \t]*─{5,}[ \t]*\n)` + antigravityTaskRows)
 	// antigravityMenuRow matches a sign-in, workspace-trust or first-run row.
 	antigravityMenuRow = regexp.MustCompile(`(?i)(?:Trust this folder\?|Do you trust the contents of this project\?|Select login method:|\d+\. Google OAuth\b|(?:Choose|Select) (?:your |a )?(?:colou?r scheme|rendering mode)|Rendering mode\b)`)
 )
+
+// antigravityFrameTail starts at the fifth rule from the bottom, or at the
+// highest one when there are fewer: a full frame (two composer rules and one
+// drawer rule) plus the two rules of a partial redraw, whatever the drawer's
+// height. A pane without a rule has no frame.
+func antigravityFrameTail(content string) string {
+	start := len(content)
+	for scan, rules := len(content), 0; rules < 5; {
+		at := strings.LastIndex(content[:scan], "─────")
+		if at < 0 {
+			break
+		}
+		scan = strings.LastIndexByte(content[:at], '\n') + 1
+		line, _, _ := strings.Cut(content[scan:], "\n")
+		// A command, box or draft can contain a run of rule characters.
+		if strings.Trim(strings.Trim(line, " \t"), "─") == "" {
+			start = scan
+			rules++
+		}
+	}
+	return content[start:]
+}
 
 // antigravityMenuAfterFooter rejects a matched ready footer when a menu row
 // follows it. Inline redraw can leave an old composer and its footer visible
@@ -147,7 +201,7 @@ func antigravityMenuAfterFooter(content string) bool {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if antigravityMenuRow.MatchString(line) {
+		if antigravityMenuRow.MatchString(line) || agySelection.MatchString(strings.TrimSpace(line)) {
 			return true
 		}
 		if seen++; seen >= 3 {
@@ -156,6 +210,63 @@ func antigravityMenuAfterFooter(content string) bool {
 		}
 	}
 	return false
+}
+
+// WithoutAntigravityTasks returns content (ANSI stripped) without the task
+// rows above the footer and the rule that closes them: the pane as Antigravity
+// draws it when nothing is scheduled. The input gate reads the bottom two
+// rules as the composer, and with task rows those enclose the rows instead.
+func WithoutAntigravityTasks(content string) string {
+	return antigravityTasks.ReplaceAllString(content, "$1")
+}
+
+// AntigravityMenuOpen reports a sign-in, workspace-trust or first-run menu
+// at the bottom of an Antigravity pane: a menu row after the live footer, or
+// one in the last rows with no composer frame drawn below it. The send
+// path's input boundary asks it just before the paste and the Enter.
+func AntigravityMenuOpen(content string) bool {
+	possible, _ := antigravityMenuState(StripANSI(content))
+	return possible
+}
+
+// A partial redraw is enough to block a send. Only a complete menu can
+// tell the user that Antigravity is waiting for a choice.
+func antigravityMenuState(content string) (possible, complete bool) {
+	possible = antigravityMenuCue(content)
+	return possible, possible && antigravityMenuChoices(content)
+}
+
+func antigravityMenuCue(content string) bool {
+	if antigravityMenuAfterFooter(content) {
+		return true
+	}
+	if antigravityPrompt.MatchString(content) || antigravityBusy.MatchString(content) || antigravityQueued.MatchString(content) {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
+	seen := 0
+	for i := len(lines) - 1; i >= 0 && seen < 6; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		seen++
+		if antigravityMenuRow.MatchString(lines[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// AntigravityComposerAtBottom reports Antigravity's ruled composer with its
+// footer as the bottom of the pane (idle, busy or with queued input), and no
+// sign-in, workspace-trust or first-run menu. The send path's input gate
+// asks it before every key batch.
+func AntigravityComposerAtBottom(content string) bool {
+	content = StripANSI(content)
+	if !antigravityPrompt.MatchString(content) && !antigravityBusy.MatchString(content) && !antigravityQueued.MatchString(content) {
+		return false
+	}
+	return !antigravityMenuAfterFooter(content)
 }
 
 func (d *PromptDetector) hasOMPPrompt(content string) bool {
@@ -168,7 +279,56 @@ func (d *PromptDetector) hasOMPPrompt(content string) bool {
 	return d.hasShellPrompt(content)
 }
 
-var ompApprovalPrompt = regexp.MustCompile(`(?m)^\s*Allow tool:\s`)
+// ompApprovalPattern is OMP's approval question: its frame right on the status
+// row over the input box, or the older form without a frame. The same frame
+// further up is a part of the conversation.
+const ompApprovalPattern = `(?m)^\s*Allow tool:\s|^\s*╭─+ Allow tool:.*\n(?:\s*[│├].*\n)+\s*╰─+╯\s*\n.*▶─`
+
+var ompApprovalPrompt = regexp.MustCompile(ompApprovalPattern)
+
+// hasDevinPrompt detects a Devin CLI pane that is waiting for input.
+//
+// Without this arm devin fell through to hasShellPrompt, which looks for
+// "$ ", "# " and "% " — shell prompt glyphs a devin pane never prints (the
+// same failure deepseek had before its own arm). Busy is checked first so a
+// live status line ("… (esc twice to interrupt)") is never read as waiting
+// while an idle footer hint is still on screen. The waiting strings mirror
+// the devin preset's PromptPatterns (patterns.go) so the two cannot drift:
+// the idle composer hints, "blocked:kind=" (question/permission/auth), and
+// the needs-input banners. Anything unexplained falls through to the generic
+// shell heuristic rather than answering a hard "not ready".
+func (d *PromptDetector) hasDevinPrompt(content string) bool {
+	// Busy only from the live status line or busy composer near the bottom
+	// (devinLiveBusyRe), never from a status word in the transcript.
+	if devinLiveBusyRe.MatchString(strings.Join(lastNLines(content, 25), "\n")) {
+		return false
+	}
+	lower := strings.ToLower(content)
+	for _, marker := range devinWaitingCues {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return d.hasShellPrompt(content)
+}
+
+// devinWaitingCues mirror the devin preset's PromptPatterns in patterns.go;
+// its BusyPatterns are devinLiveBusyRe. Keep them in sync.
+var devinWaitingCues = []string{
+	"ask devin to build features, fix bugs, or work on your code",
+	"type @ to mention files",
+	"use /help to see all available slash commands",
+	"use shift+tab to cycle permission modes",
+	"send a message first so the agent can start",
+	"devin is awaiting instructions",
+	"devin finished",
+	"devin needs authentication",
+	"devin went to sleep",
+	"devin crashed. send a message to attempt recovery",
+	"devin encountered an error",
+	"blocked:kind=",
+	"↵ confirm · esc cancel",
+}
 
 // hasDeepSeekPrompt detects a DeepSeek Harness pane that is waiting.
 //
@@ -234,6 +394,13 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 	lastLines := recentTailLines(content, 15)
 	recentContent := strings.Join(lastLines, "\n")
 	recentLower := strings.ToLower(recentContent)
+	// Preserve wrapped draft rows for prompt detection. Only busy evidence
+	// should ignore rows that look like stale ASCII spinners.
+	busyLines, filtered := claudeFallbackLines(lastLines)
+	busyLower := recentLower
+	if filtered {
+		busyLower = strings.ToLower(strings.Join(busyLines, "\n"))
+	}
 
 	// ═══════════════════════════════════════════════════════════════════════
 	// BUSY indicators (if these are present, Claude is NOT waiting)
@@ -244,7 +411,7 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 		"esc to interrupt",    // FALLBACK - older versions
 	}
 	for _, indicator := range busyIndicators {
-		if strings.Contains(recentLower, indicator) {
+		if strings.Contains(busyLower, indicator) {
 			return false // Claude is BUSY, not waiting
 		}
 	}
@@ -256,7 +423,7 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 		"✳", "✽", "✶", "✢", // Claude 2.1.25+ asterisk spinner chars
 	}
 	// Check last 10 lines (spinner can be further up due to tip lines, borders, status bar)
-	last10Lines := lastLines
+	last10Lines := busyLines
 	if len(last10Lines) > 10 {
 		last10Lines = last10Lines[len(last10Lines)-10:]
 	}
@@ -283,14 +450,14 @@ func (d *PromptDetector) hasClaudePrompt(content string) bool {
 	// The ellipsis and "tokens" must share a LINE: the idle footer carries both
 	// on separate lines ("… +24 lines (ctrl+o to expand)" + "new task? /clear
 	// to save 380k tokens"), which is not work (status-light audit, defect F).
-	if hasSameLineTimingCue(recentLower) {
+	if hasSameLineTimingCue(busyLower) {
 		return false // Actively processing (any whimsical word with timing info)
 	}
 	// Legacy patterns (pre-2.1.25)
-	if strings.Contains(recentLower, "thinking") && strings.Contains(recentLower, "tokens") {
+	if strings.Contains(busyLower, "thinking") && strings.Contains(busyLower, "tokens") {
 		return false // Actively thinking
 	}
-	if strings.Contains(recentLower, "connecting") && strings.Contains(recentLower, "tokens") {
+	if strings.Contains(busyLower, "connecting") && strings.Contains(busyLower, "tokens") {
 		return false // Connecting state
 	}
 
@@ -1195,7 +1362,7 @@ func hasOpenCodeComposer(content string) bool {
 	// A dialog leaves the composer visible behind its semi-transparent
 	// backdrop, and the transcript beside it keeps its text, so match the
 	// close label anywhere on the row rather than at the line start.
-	if openCodeModalHeader.MatchString(content) {
+	if OpenCodeDialogOpen(content) {
 		return false
 	}
 	lines := recentTailLines(content, 8)
@@ -1225,6 +1392,12 @@ func hasOpenCodeComposer(content string) bool {
 		spines++
 	}
 	return spines >= 3
+}
+
+// OpenCodeDialogOpen reports a dialog drawn over content (ANSI stripped), with
+// the composer possibly still visible around it. The dialog takes the keys.
+func OpenCodeDialogOpen(content string) bool {
+	return openCodeModalHeader.MatchString(content)
 }
 
 // openCodeFrameBorder matches the composer's bottom rule: a left spine and

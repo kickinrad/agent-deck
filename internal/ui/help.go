@@ -2,29 +2,13 @@ package ui
 
 import (
 	"strings"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
-
-// wrapWithHangingIndent wraps text to fit within width, indenting continuation
-// lines with the given indent string so wrapped descriptions stay aligned under
-// their column instead of bleeding back to column 0.
-//
-// width is the visible character budget for each line (excluding the indent on
-// continuation lines). If width <= 0 the text is returned unchanged.
-func wrapWithHangingIndent(text string, width int, indent string) string {
-	if text == "" || width <= 0 {
-		return text
-	}
-	lines := wrapLines(text, width)
-	for i := 1; i < len(lines); i++ {
-		lines[i] = indent + lines[i]
-	}
-	return strings.Join(lines, "\n")
-}
 
 // wrapLines wraps text at word boundaries and returns each visual row as its
 // own slice element, so callers that build a scrollable []string of real
@@ -95,6 +79,14 @@ type HelpOverlay struct {
 	// allKeys selects the full key list. '?' opens on the short "5 keys to
 	// start" view (onboarding, ASK-211); Tab switches between the two.
 	allKeys bool
+	search  *helpSearch
+}
+
+type helpSearch struct {
+	query           []rune
+	editing         bool
+	previousAllKeys bool
+	previousOffset  int
 }
 
 // SetHasAgents records whether anything has been adopted.
@@ -117,6 +109,7 @@ func NewHelpOverlay() *HelpOverlay {
 
 // Show makes the help overlay visible on the short "5 keys to start" view.
 func (h *HelpOverlay) Show() {
+	h.search = nil
 	h.visible = true
 	h.scrollOffset = 0
 	h.allKeys = false
@@ -188,8 +181,28 @@ func (h *HelpOverlay) Update(msg tea.Msg) (*HelpOverlay, tea.Cmd) {
 	}
 
 	if key, ok := msg.(tea.KeyMsg); ok {
+		if s := h.search; s != nil {
+			if key.Type == tea.KeyEsc {
+				h.allKeys, h.scrollOffset = s.previousAllKeys, s.previousOffset
+				h.search = nil
+				return h, nil
+			}
+			if s.editing && h.editHelpSearch(key) {
+				return h, nil
+			}
+		}
+		if key.String() == "/" {
+			if h.search == nil {
+				h.search = &helpSearch{previousAllKeys: h.allKeys, previousOffset: h.scrollOffset}
+			}
+			h.search.editing = true
+			h.allKeys = true
+			h.scrollOffset = 0
+			return h, nil
+		}
 		// Tab switches between "5 keys to start" and all keys.
 		if key.String() == "tab" {
+			h.search = nil
 			h.allKeys = !h.allKeys
 			h.scrollOffset = 0
 			return h, nil
@@ -238,6 +251,30 @@ func (h *HelpOverlay) Update(msg tea.Msg) (*HelpOverlay, tea.Cmd) {
 	return h, nil
 }
 
+// editHelpSearch leaves arrow and page keys to the normal scroll handler.
+func (h *HelpOverlay) editHelpSearch(key tea.KeyMsg) bool {
+	s := h.search
+	switch key.Type {
+	case tea.KeyDown, tea.KeyUp, tea.KeyPgDown, tea.KeyPgUp:
+		return false
+	case tea.KeyEnter:
+		s.editing = false
+	case tea.KeyBackspace, tea.KeyCtrlH:
+		if len(s.query) > 0 {
+			s.query = s.query[:len(s.query)-1]
+			h.scrollOffset = 0
+		}
+	case tea.KeyRunes, tea.KeySpace:
+		for _, r := range key.Runes {
+			if unicode.IsPrint(r) {
+				s.query = append(s.query, r)
+			}
+		}
+		h.scrollOffset = 0
+	}
+	return true
+}
+
 // View renders the help overlay
 func (h *HelpOverlay) View() string {
 	if !h.visible {
@@ -246,7 +283,47 @@ func (h *HelpOverlay) View() string {
 	if !h.allKeys {
 		return h.viewShort()
 	}
-	return h.renderAllKeys(h.allKeySections())
+	sections := h.allKeySections()
+	if h.search != nil {
+		terms := strings.Fields(strings.ToLower(string(h.search.query)))
+		var matches []helpSection
+		for _, section := range sections {
+			match := helpSection{title: section.title}
+			for _, item := range section.items {
+				if matchesHelpTerms(item, terms) {
+					match.items = append(match.items, item)
+				}
+			}
+			if len(match.items) > 0 {
+				matches = append(matches, match)
+			}
+		}
+		sections = matches
+	}
+	return h.renderAllKeys(sections)
+}
+
+// Match description word prefixes so "move up" finds "Move session up"
+// without also suggesting "Remove". Match anywhere in a key like Ctrl+X.
+func matchesHelpTerms(item [2]string, terms []string) bool {
+	key := strings.ToLower(item[0])
+	normalizeDescription := func(r rune) rune {
+		if unicode.IsPunct(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}
+	description := " " + strings.Map(normalizeDescription, item[1])
+	for _, term := range terms {
+		if strings.Contains(key, term) {
+			continue
+		}
+		descriptionTerm := strings.TrimSpace(strings.Map(normalizeDescription, term))
+		if descriptionTerm == "" || !strings.Contains(description, " "+descriptionTerm) {
+			return false
+		}
+	}
+	return true
 }
 
 // helpSection is one titled block of [key, description] rows in the full list.
@@ -286,8 +363,15 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 	previewKey := h.key(hotkeyTogglePreview, "v")
 	groupViewKey := h.key(hotkeyCycleGroupView, "t")
 	timeFilterKey := h.key(hotkeyCycleTimeFilter, "*")
+	sortKey := h.key(hotkeySortOrder, "alt+s")
 	// Opt-in: empty when switch_session is unbound, so the filter drops the row.
 	switchKey := h.key(hotkeySwitchSession, "")
+	// Opt-in in-session harness/context handoff shortcut; empty when unbound or
+	// when the bound chord is refused.
+	switchHarnessKey := h.key(hotkeySwitchHarness, "")
+	if switchHarnessByte(h.hotkeys) == 0 {
+		switchHarnessKey = ""
+	}
 	// In-attach scrollback pager (#1491). Its trigger is resolved directly (it is
 	// not a home-screen key); empty label when disabled drops the row.
 	scrollbackKey := ResolvedScrollbackTrigger(session.GetHotkeyOverrides()).Label()
@@ -315,6 +399,7 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 	watcherPanelKey := h.key(hotkeyWatcherPanel, "w")
 	deadLettersKey := h.key(hotkeyDeadLetters, "alt+d")
 	todosKey := h.key(hotkeyTodos, "alt+o")
+	remoteChatKey := h.key(hotkeyRemoteChat, "alt+c")
 	triggersKey := h.key(hotkeyTriggers, "alt+t")
 	agentsPanelKey := h.key(hotkeyAgentsPanel, "alt+a")
 	reportKey := h.key(hotkeyReportProblem, "Z")
@@ -405,7 +490,7 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 				{unarchiveKey, "Unarchive session"},
 				{viewArchivedKey, "Toggle archived view"},
 				{moveKey, "Move to group"},
-				{mcpKey, "MCP Manager (Claude/Gemini/Cursor)"},
+				{mcpKey, "MCP Manager (Claude/Codex/Gemini/Cursor/OpenCode)"},
 				{pluginKey, "Plugin Manager (Claude — RFC PLUGIN_ATTACH.md)"},
 				{skillsKey, "Skills Manager"},
 				{CostDashboardKey, "Cost Dashboard"},
@@ -417,8 +502,8 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 				{h.key(hotkeyPersonaPicker, "a"), "New session for a persona (~/.personas)"},
 				{promptSessionKey, "Send a message (a busy Claude session queues it; Ctrl+X E opens editor)"},
 				{queueMessageKey, "Queue message for after the current turn"},
-				{reorderUpKeys, "Reorder up (auto-promote at edge)"},
-				{reorderDownKeys, "Reorder down (auto-promote at edge)"},
+				{reorderUpKeys, "Move session up (reorder, promote at edge)"},
+				{reorderDownKeys, "Move session down (reorder, promote at edge)"},
 				{indentKeys, "Indent / outdent (in group)"},
 				{pinKeys, "Pin (cycle off→top→bottom→off)"},
 				{forkKeys, "Fork session (Claude/Pi)"},
@@ -427,6 +512,7 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 				{contextInspectorKey, "Inspect full context (everything the agent is being sent, ranked by cost)"},
 				{sendKey, "Send output to session"},
 				{sessionRefKey, "Hand a reference to another session (pick, move, ⏎ drop; never sent)"},
+				{remoteChatKey, "Chat with a remote session (Enter stays Terminal)"},
 				{execShellKey, "Exec shell in sandbox container"},
 				{openShellHereKey, "Open shell in session's worktree (split pane / window)"},
 				{editPathsKey, "Edit multi-repo paths"},
@@ -492,6 +578,7 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 				{"/idle", "In search: only idle sessions"},
 				{groupViewKey, "Cycle view: active-on-top / populated-on-top"},
 				{timeFilterKey, "Cycle time filter: today / 3 / 7 / 30 days / all"},
+				{sortKey, "Cycle sort: manual / longest waiting / newest started / name / status (local and remote rows)"},
 			},
 		},
 		{
@@ -503,6 +590,7 @@ func (h *HelpOverlay) allKeySections() []helpSection {
 				{restartDeckKey, "Restart agent-deck in place (picks up an installed update)"},
 				{importKey, "Import tmux sessions"},
 				{switchKey, "Switch session (here or attached)"},
+				{switchHarnessKey, "Switch harness / context handoff (while attached)"},
 				{scrollbackKey, "Scrollback pager (while attached)"},
 				{reportKey, "Report a problem or idea (GitHub issue; you see it in full and confirm first)"},
 				{whatsNewKey, "What's new in this version (and whether your reports are fixed)"},
@@ -602,6 +690,9 @@ func (h *HelpOverlay) renderAllKeys(sections []helpSection) string {
 
 	lines = append(lines, titleStyle.Render("KEYBOARD SHORTCUTS"))
 	lines = append(lines, "")
+	if len(sections) == 0 {
+		lines = append(lines, descStyle.Render("No matches"))
+	}
 
 	for i, section := range sections {
 		lines = append(lines, sectionStyle.Render(section.title))
@@ -682,11 +773,21 @@ func (h *HelpOverlay) renderAllKeys(sections []helpSection) string {
 
 	// Footer with appropriate hint
 	content.WriteString("\n\n")
+	footer := "Tab 5 keys • / search • Esc close"
 	if needsScroll {
-		content.WriteString(footerStyle.Render("j/k scroll • Tab 5 keys • any other key to close"))
-	} else {
-		content.WriteString(footerStyle.Render("Tab 5 keys • any other key to close"))
+		footer = "j/k scroll • " + footer
 	}
+	if s := h.search; s != nil {
+		hint := "  j/k scroll • / edit • Esc back"
+		if s.editing {
+			hint = "▏ Enter browse • Esc back"
+		}
+		if dialogWidth < 50 {
+			hint = "  Esc back"
+		}
+		footer = "/" + truncateDisplayLeft(string(s.query), dialogWidth-7-lipgloss.Width(hint), "…") + hint
+	}
+	content.WriteString(footerStyle.Render(footer))
 
 	// Wrap in dialog box
 	box := renderSurfaceBox(DialogBoxStyle.Width(dialogWidth), content.String())
@@ -734,7 +835,7 @@ func (h *HelpOverlay) viewShort() string {
 		lines = append(lines, " "+keyStyle.Render(r[0])+" "+descStyle.Render(r[1]))
 	}
 	lines = append(lines, "", noteStyle.Render("That is all you need today."), "",
-		tabStyle.Render("Tab all keys")+dimStyle.Render(" │ Esc close"))
+		tabStyle.Render("Tab all keys │ / search")+dimStyle.Render(" │ Esc close"))
 
 	box := renderSurfaceBox(DialogBoxStyle.Width(fitDialogWidth(56, 35, h.width)), strings.Join(lines, "\n"))
 	return centerInScreen(box, h.width, h.height)

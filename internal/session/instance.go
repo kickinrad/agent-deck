@@ -1,6 +1,8 @@
 package session
 
 import (
+	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,7 +153,20 @@ type Instance struct {
 	// reportsToCleared makes the next save write an explicit empty
 	// reports_to, so the extras merge does not carry the old value forward.
 	reportsToCleared bool
+	// ForkedFrom is the id of the session this one was forked from (issue
+	// #3639), set once at fork time and never cleared. A label only: the
+	// fork's tree position, grouping and routing ignore it. Persisted in the
+	// tool_data extras zone (forked_from.go); "" for a session that was not
+	// forked or was created before the field existed.
+	ForkedFrom string `json:"forked_from,omitempty"`
 
+	// TransferID is the idempotency key recorded when this row arrived through
+	// a cross-host move. Empty for ordinary local sessions.
+	TransferID string `json:"-"`
+	// TransferFingerprint binds the receipt to the source snapshot that was imported.
+	TransferFingerprint string `json:"-"`
+	// Written only at import. Later saves preserve this tool_data extra.
+	transferManifest json.RawMessage
 	// ConductorName is the stable conductor key ([conductors.<name>],
 	// meta.json), stamped by `conductor setup` and persisted in the tool_data
 	// extras zone. The title is display-only and may be decorated or renamed.
@@ -225,7 +240,8 @@ type Instance struct {
 	// account's settings.json and history live elsewhere. Empty means
 	// "fall through to conductor/group/env/profile/global/default" so
 	// pre-#924 sessions keep their existing behavior unchanged.
-	Account string `json:"account,omitempty"`
+	Account               string `json:"account,omitempty"`
+	nonAntigravityAccount string // unrelated slot inherited before tool selection
 
 	// Multi-repo support
 	MultiRepoEnabled   bool                `json:"multi_repo_enabled,omitempty"`
@@ -330,6 +346,7 @@ type Instance struct {
 	AntigravityDetectedAt       time.Time       `json:"-"`
 	AntigravityStartedAt        int64           `json:"-"` // Unix millis when Antigravity started (for session matching, not persisted)
 	lastAntigravityScanAt       time.Time       // Rate-limits ~/.gemini/antigravity-cli metadata scans
+	lastAntigravityLiveProbeAt  time.Time       // Rate-limits steady-state live-process presence-lock checks for bound sessions
 	antigravitySessionCleared   bool            // Set on explicit SetField clear so sticky merge clears it
 	antigravityForkParentID     string          // Source conversation of a fork whose child has not bound its own ID
 	antigravityPendingID        string          // Workspace candidate awaiting a second observation
@@ -347,6 +364,7 @@ type Instance struct {
 	// before /fork, so status polling cannot adopt a sibling while the child's
 	// own conversation is still being created.
 	antigravityForkKnownIDs map[string]bool
+	antigravityForkLaunch   string
 	antigravityForkSentAt   time.Time // When /fork was sent; only newer conversations can be the child
 	// antigravitySyncMu serializes discovery and its tmux/SQLite writes, so a
 	// slower scan cannot publish an older binding after a newer one.
@@ -389,6 +407,9 @@ type Instance struct {
 	usageLimitSessionID  string
 	usageLimitScanGen    uint64
 	lastCodexProbeAt     time.Time // Rate-limits expensive Codex process-file probes
+	// codexTurnEnd memoises the last read of the rollout's final turn event
+	// for the Codex idle-at-empty-prompt substate (#3483). Guarded by i.mu.
+	codexTurnEnd codexTurnEndMemo
 	// pendingCodexRestartWarning is consumed by UI/CLI after Restart() succeeds.
 	// It is intentionally transient and never persisted.
 	pendingCodexRestartWarning string `json:"-"`
@@ -398,6 +419,33 @@ type Instance struct {
 	// observed. They prevent later exports from selecting a neighbouring Pi file.
 	PiSessionID   string `json:"pi_session_id,omitempty"`
 	PiSessionPath string `json:"pi_session_path,omitempty"`
+
+	// Devin CLI integration. DevinSessionID is the id of the devin session
+	// this instance's run created, captured from Devin's own store
+	// (~/.local/share/devin/cli/sessions.db, devin_discovery.go) and resumed
+	// with `devin --resume <id>` on restart. It lives in the tool_data
+	// extras zone (devin_session_persist.go), not through this struct's JSON.
+	DevinSessionID  string    `json:"-"`
+	DevinDetectedAt time.Time `json:"-"`
+	// DevinStartedAt is unix millis when the current devin process was
+	// spawned; it lower-bounds the sessions.db scan so detection can only
+	// bind the session this run created. Not persisted.
+	DevinStartedAt int64 `json:"-"`
+	// devinMu guards devin id capture: the binding write in
+	// recordDevinSession and the status pass's scan rate limit (devin.go).
+	devinMu         sync.Mutex
+	lastDevinScanAt time.Time
+	devinScans      int // status-pass scans this spawn, capped (devinStatusScanCap)
+	// devinEpoch advances on every fresh devin spawn and fresh-restart clear;
+	// a discovery started under an older epoch cannot bind (devin.go).
+	devinEpoch uint64
+	// devinLifeMu is the binding's lifecycle guard: recordDevinSession holds
+	// it from its epoch check through publishing, clearDevinBinding and
+	// beginDevinSpawn while they advance the epoch. Taken before devinMu.
+	devinLifeMu sync.Mutex
+	// devinAwaitingSpawn is set by a fresh-restart clear and cleared by the
+	// next spawn stamp; discovery is refused in between (devinMu).
+	devinAwaitingSpawn bool
 
 	// Hermes CLI integration. HermesSessionID is the native session id this
 	// entry's OWN hook events reported (issue #2582); restart resumes exactly
@@ -461,10 +509,23 @@ type Instance struct {
 	// changes rendering for users who don't set it.
 	Color string `json:"color,omitempty"`
 
-	// JSONL tail-read cache: skip re-reading if file hasn't grown
-	lastJSONLSize int64
+	// JSONL tail-read cache: skip re-reading if the file is unchanged
+	// (same file, size and modification time as lastJSONLInfo, the same
+	// lastJSONLMark bytes and the same prompt line).
+	lastJSONLInfo os.FileInfo
 	lastJSONLPath string
 	cachedPrompt  string
+	// lastJSONLScanned is the offset just past the last complete transcript
+	// line readJSONLTail has searched; the next read starts there.
+	lastJSONLScanned int64
+	// lastJSONLMark holds the bytes just before lastJSONLScanned; if they
+	// change, the transcript was rewritten rather than appended to.
+	lastJSONLMark []byte
+	// lastJSONLPromptLine is where cachedPrompt's line is, and
+	// lastJSONLPromptSum a hash of its bytes; if they change, the transcript
+	// was rewritten.
+	lastJSONLPromptLine claudeLineSpan
+	lastJSONLPromptSum  []byte
 
 	// Docker sandbox support.
 	Sandbox          *SandboxConfig `json:"sandbox,omitempty"`
@@ -678,6 +739,7 @@ type Instance struct {
 	// non-nil → force on/off for this session regardless of config. When on
 	// and the tool is a built-in agent, the spawn command is wrapped so that
 	// exiting the agent drops the pane to an interactive shell at the same cwd.
+	// Does not apply to conductor sessions.
 	ExitToShell *bool `json:"exit_to_shell,omitempty"`
 
 	// LaunchShell is the per-session override for the [shell] launch_shell
@@ -706,9 +768,20 @@ type Instance struct {
 
 	tmuxSession              *tmux.Session // Internal tmux session
 	conductorRecoveryWarning string        // protected by mu; latest spawn only
+	kickoffRun               string        // synchronous handoff under the spawn lock
+	firstMessageWarning      string        // protected by mu; latest spawn only (confirmFirstMessage)
 	// Database that last loaded or saved this instance. Restart bookkeeping must
 	// return to that profile instead of whichever database is process-global.
 	restartDB atomic.Pointer[statedb.StateDB]
+
+	// Only set during a same-account Claude refresh.
+	switchResume atomic.Pointer[claudeSwitchResume]
+
+	// One-shot prompt path claimed by cleanup at the end of this spawn.
+	spawnPromptPath atomic.Pointer[string]
+	// codexLaunch records the last Codex launch built on this instance, so
+	// appendSpawnPrompt never re-parses command text.
+	codexLaunch codexLaunchState
 
 	paneDeadExitStatusForTest func() (int, bool) // nil uses tmuxSession.PaneDeadExitStatus
 
@@ -722,6 +795,20 @@ type Instance struct {
 	// from the same exit-code/hook-file evidence, no disk state needed).
 	terminatedPaneSubstate Substate
 	terminatedPaneExitCode *int
+	// terminatedPaneHadExitCode records that the last terminated-pane verdict
+	// came from a known exit code, which a late hook record cannot reopen
+	// (lateCleanExitOnDiskLocked).
+	terminatedPaneHadExitCode bool
+	// pendingLaunchToken is the launch token prepareCommand minted for the
+	// spawn under way (launchTokenPending set), stored by commitLaunchToken
+	// once tmux replaced the pane (issue #3603).
+	pendingLaunchToken string
+	launchTokenPending bool
+	// envPrelude is the last prefix buildEnvSourceCommand returned, so
+	// wrapExitToShell skips an exec in it (init_script) and strips the
+	// agent's launcher instead (issue #3767).
+	envPrelude         string
+	remoteIdentityMode string // generated export for this launch, cleared alongside envPrelude
 
 	// Hook-based status detection (set by StatusFileWatcher from Claude Code hooks)
 	hookStatus    string // running, idle, waiting, dead (empty = no hook data)
@@ -732,7 +819,11 @@ type Instance struct {
 	// carrying one must not revert ClaudeSessionID to the stalled copy.
 	claudeSupersededIDs         map[string]struct{}
 	hookLastUpdate              time.Time   // When hook status was last received
+	hookReceivedAt              time.Time   // The hook record's received_at_ns (HookStatus.ReceivedAt)
+	hookPriorWaitingAt          time.Time   // The turn a restart or exit record replaced (HookStatus.PriorWaitingAt)
 	acknowledgedAt              time.Time   // When the user last marked this session seen (from SQLite on load)
+	acknowledgedAtExact         bool        // acknowledgedAt is a visit in this process (ns), not one read back (ms)
+	visitMu                     sync.Mutex  // Guards acknowledgedAt(Exact), not mu: a visit publishes its time inside its mark write (noteVisit). A leaf lock
 	linkedClaudeSessionID       string      // Last Claude id confirmClaudeSessionLink wrote a session_links row for
 	skipRecoveryTurn            bool        // SkipConductorRecoveryTurn: the next spawn sends no recovery turn
 	restartReason               string      // SetRestartReason: why the next restart happens, for its resume note
@@ -776,8 +867,13 @@ type Instance struct {
 	// Use GetStatus()/SetStatus() and GetTool()/SetTool() for thread-safe access.
 	// UpdateStatus() acquires the write lock internally.
 	mu sync.RWMutex
+	// sortKeys is the title and pin last read under mu by a list sort
+	// (sortKeysThreadSafe), used when mu is busy so a sort never waits on
+	// it and never reads the fields SetField writes under it (#3639).
+	sortKeys atomic.Pointer[instanceSortKeys]
 
-	// archiveMu guards ArchivedAt alone (IsArchived, SetArchivedAtThreadSafe).
+	// archiveMu guards ArchivedAt (IsArchived, SetArchivedAtThreadSafe) and
+	// SupersededBy (SupersededByThreadSafe), which the switch sets together.
 	// It is not mu: UpdateStatus holds mu across tool detection and metadata
 	// I/O, and the TUI checks the archive state of every row it renders.
 	archiveMu sync.RWMutex
@@ -919,6 +1015,10 @@ type Instance struct {
 	// managedClaudeRootCheck is a test seam for the process-provenance check
 	// used by native /clear. Production instances leave it nil.
 	managedClaudeRootCheck func(int) bool
+
+	// OpenCode 2 status poll cache (volatile, not persisted). A sweep reuses
+	// the last answer for openCodeAPIStatusTTL instead of two loopback GETs.
+	openCodeAPIMemo openCodeAPIStatusMemo
 }
 
 // newSpawnGenWatch bumps the generation and hands back both the new generation
@@ -1203,6 +1303,16 @@ func (inst *Instance) SetStatusThreadSafe(s Status) {
 	inst.mu.Unlock()
 }
 
+// GetLatestPromptThreadSafe returns LatestPrompt under the instance lock: the
+// status pass writes it from the transcript while the TUI publishes it to the
+// web.
+func (inst *Instance) GetLatestPromptThreadSafe() string {
+	inst.mu.RLock()
+	p := inst.LatestPrompt
+	inst.mu.RUnlock()
+	return p
+}
+
 // GetToolThreadSafe returns the configured launch tool with read-lock protection.
 // Restart and resume read this, not the observed runtime.
 func (inst *Instance) GetToolThreadSafe() string {
@@ -1228,6 +1338,34 @@ func (inst *Instance) ObservedTool() string {
 func (inst *Instance) DisplayToolThreadSafe() string {
 	inst.mu.RLock()
 	defer inst.mu.RUnlock()
+	return inst.displayToolLocked()
+}
+
+// TryStatusThreadSafe is GetStatusThreadSafe for a caller on the TUI's update
+// loop that must not queue behind a status sweep holding mu (#1753): ok is
+// false, and nothing is read, when a writer holds or waits for the lock.
+func (inst *Instance) TryStatusThreadSafe() (status Status, ok bool) {
+	if !inst.mu.TryRLock() {
+		return "", false
+	}
+	defer inst.mu.RUnlock()
+	return inst.Status, true
+}
+
+// TryLabelsThreadSafe reads the title, display tool and status under the read
+// lock only when it is free now; ok is false, and nothing is read, when a
+// writer holds or waits for it. For callers on the TUI's goroutines that must
+// never queue behind a status sweep holding Instance.mu (#1753).
+func (inst *Instance) TryLabelsThreadSafe() (title, tool string, status Status, ok bool) {
+	if !inst.mu.TryRLock() {
+		return "", "", "", false
+	}
+	defer inst.mu.RUnlock()
+	return inst.Title, inst.displayToolLocked(), inst.Status, true
+}
+
+// displayToolLocked is DisplayToolThreadSafe's rule; the caller holds mu.
+func (inst *Instance) displayToolLocked() string {
 	tool := inst.Tool
 	if inst.observedTool != "" && inst.observedTool != "shell" {
 		tool = inst.observedTool
@@ -1251,6 +1389,7 @@ func (inst *Instance) setAccountThreadSafe(account string) string {
 	defer inst.mu.Unlock()
 	old := inst.Account
 	inst.Account = account
+	inst.nonAntigravityAccount = ""
 	return old
 }
 
@@ -1275,6 +1414,17 @@ func (inst *Instance) SetTitleThreadSafe(t string) {
 	inst.mu.Lock()
 	inst.Title = t
 	inst.mu.Unlock()
+}
+
+// withWriteLock runs set under the instance's write lock. SetField writes
+// every plain field through it, as SetTitleThreadSafe does for the title, so
+// a reader that holds mu (TryLabelsThreadSafe, DisplayToolThreadSafe) never
+// overlaps a web or CLI edit made on another goroutine. set must only assign
+// fields: it must not call anything that takes mu.
+func (inst *Instance) withWriteLock(set func()) {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	set()
 }
 
 // SetToolThreadSafe sets the tool name with write-lock protection.
@@ -1431,7 +1581,6 @@ func NewInstance(title, projectPath string) *Instance {
 
 	inst := &Instance{
 		ID:               id,
-		Account:          strings.TrimSpace(os.Getenv("AGENTDECK_ACCOUNT")),
 		Title:            title,
 		ProjectPath:      projectPath,
 		GroupPath:        DefaultGroupPath,
@@ -1442,6 +1591,7 @@ func NewInstance(title, projectPath string) *Instance {
 		tmuxSession:      tmuxSess,
 		addedThisProcess: true,
 	}
+	inst.InheritAccount()
 	tmuxSess.GroupPath = inst.GroupPath
 	logSessionCreated(inst)
 	return inst
@@ -1497,26 +1647,43 @@ func (i *Instance) applyVimModeFromConfig() {
 	i.tmuxSession.VimMode = cfg.Claude.GetVimMode()
 }
 
-// framePasteForTool reports whether a tool's input composer must receive the
-// message body as ONE framed (bracketed) paste even when it is a short
-// single-line message that the unframed `send-keys -l` transport could type
-// directly.
-//
-// Codex re-processes a typed burst character by character. While that
-// ingestion is still running its paste-burst detector treats an arriving Enter
-// as a newline inside the paste rather than a submit, and re-arms its 120ms
-// suppression window from that Enter — so the fixed pre-Enter delay left the
-// message sitting in the composer, unsent, and the Codex send path (which has
-// no automatic Enter retry) reported typed_not_submitted. Measured on
-// codex-cli 0.159.3 under tmux 3.4: a 513-byte single-line body sent with
-// `send-keys -l` was never submitted with Enter at 100ms or 200ms and
-// submitted at 500ms, while the identical body sent as a framed paste
-// submitted with Enter at 50ms. The frame gives the composer one paste event
-// to ingest, so the ordinary delay is enough.
-//
-// Every other tool returns false and keeps its transport unchanged.
-func framePasteForTool(tool string) bool {
-	return IsCodexCompatible(tool)
+// pasteOnlyTools are the tools with a composer that takes message bodies as a
+// framed paste, and which bodies (tmux.PasteOnly). Every other tool keeps its
+// transport unchanged. Add a line to switch a tool on.
+var pasteOnlyTools = []struct {
+	compatible func(tool string) bool
+	bodies     tmux.PasteOnly
+}{
+	{IsCodexCompatible, tmux.PasteOnlyAlways},
+	{IsAntigravityCompatible, tmux.PasteOnlyAlways},
+	{isHermesTool, tmux.PasteOnlyAlways},
+	{IsClaudeCompatible, tmux.PasteOnlyOneKey},
+}
+
+func isHermesTool(tool string) bool {
+	return strings.EqualFold(strings.TrimSpace(tool), "hermes")
+}
+
+// pasteOnlyForTool returns the message bodies for tool that must never be
+// typed character by character, also not when the paste is unavailable: the
+// send then fails and nothing reaches the pane.
+func pasteOnlyForTool(tool string) tmux.PasteOnly {
+	for _, t := range pasteOnlyTools {
+		if t.compatible(tool) {
+			return t.bodies
+		}
+	}
+	return tmux.PasteOnlyNever
+}
+
+// submitKeyForTool returns the tmux key that submits a message to tool, for a
+// composer with a key of its own that submits at idle and in a running turn
+// (measured with agy 1.6.3); empty is Enter.
+func submitKeyForTool(tool string) string {
+	if IsAntigravityCompatible(tool) {
+		return "M-m" // "Send with opposite Queued Messages setting"
+	}
+	return ""
 }
 
 // preEnterDelayForTool returns the pause a tool's input composer needs between
@@ -1560,7 +1727,6 @@ func NewInstanceWithTool(title, projectPath, tool string) *Instance {
 
 	inst := &Instance{
 		ID:               id,
-		Account:          strings.TrimSpace(os.Getenv("AGENTDECK_ACCOUNT")),
 		Title:            title,
 		ProjectPath:      projectPath,
 		GroupPath:        DefaultGroupPath,
@@ -1571,6 +1737,7 @@ func NewInstanceWithTool(title, projectPath, tool string) *Instance {
 		tmuxSession:      tmuxSess,
 		addedThisProcess: true,
 	}
+	inst.InheritAccount()
 	tmuxSess.GroupPath = inst.GroupPath
 
 	if tool == "opencode2" {
@@ -1623,16 +1790,27 @@ func extractGroupPath(projectPath string) string {
 	return DefaultGroupName
 }
 
+// logNoResume keeps the fresh and fork records consistent across Start and
+// StartWithMessage. Only the diagnostic copies of session fields are escaped.
+func (i *Instance) logNoResume(reason string) {
+	sessionLog.Info("resume: none reason="+reason,
+		slog.String("instance_id", logging.SanitizeValue(i.ID)),
+		slog.String("path", logging.SanitizeValue(i.ProjectPath)),
+		slog.String("reason", reason))
+}
+
 // Start starts the session in tmux.
 //
 // Issue #1040: gated by acquireInstanceSpawnLock plus a "spawned-while-
 // we-waited" stamp so concurrent `agent-deck session start <id>`
 // invocations after a Claude exit don't each fall through the "tmux
 // session does not exist" gate and spawn parallel sessions. The lock
-// and gate are inlined here (rather than wrapping the whole body in a
-// SpawnAttempt helper) to preserve the structural-grep contract that
-// checks Start()'s body for the #745 IsForkAwaitingStart guard.
-func (i *Instance) Start() (startErr error) {
+// and gate also cover restarts that explicitly start a fresh conversation.
+func (i *Instance) Start() error {
+	return i.start(false)
+}
+
+func (i *Instance) start(fresh bool) (startErr error) {
 	defer func() { i.recordTelemetryStartError(startErr) }()
 	if i.leftQueue() {
 		defer func() {
@@ -1651,8 +1829,28 @@ func (i *Instance) Start() (startErr error) {
 	}
 	defer release()
 	if spawnedSince(i.ID, beforeLock) {
+		if movedSince(i.ID, beforeLock) {
+			return errInstanceMovedOrRemoved
+		}
 		return nil
 	}
+	return i.startLocked(fresh)
+}
+
+// startLocked requires a validated account and the instance spawn lock.
+// Transfer recovery holds that lock from the original stop through restart.
+func (i *Instance) startLocked(fresh bool) (startErr error) {
+	if _, ok := agentpaths.HomeOverride(); ok && (i.IsSSH() || i.IsSandboxed()) {
+		return fmt.Errorf("SSH and sandbox starts are not supported with AGENT_DECK_HOME yet")
+	}
+
+	if err := i.refuseIfArchivedUnderSpawnLock(); err != nil {
+		return err
+	}
+	// Secret launch env files built for this spawn: removed at once when it
+	// fails, handed to the tmux server for a timed delete when it succeeds
+	// (the spawn lock is held, so no other start of this instance uses them).
+	defer func() { i.finishSecretLaunchEnvFiles(startErr) }()
 	if i.tmuxSession == nil {
 		return fmt.Errorf("tmux session not initialized")
 	}
@@ -1706,12 +1904,9 @@ func (i *Instance) Start() (startErr error) {
 		// and silently drop --resume / --fork-session. Run the fork command
 		// verbatim and clear the sentinel so a subsequent Restart() takes the
 		// normal resume path.
-		if i.IsForkAwaitingStart {
-			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+		if i.IsForkAwaitingStart && !fresh {
+			command = i.consumeClaudeForkStartCommand()
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		// REQ-2 dispatch: if a Claude session id is already bound to this
@@ -1730,30 +1925,29 @@ func (i *Instance) Start() (startErr error) {
 		// the field before the existing resume/fresh branch below decides.
 		// If discovery finds nothing, the field stays empty and the
 		// else-branch fires as today (fresh session).
-		i.ensureClaudeSessionIDFromDisk()
+		if !fresh {
+			i.ensureClaudeSessionIDFromDisk()
+		}
 		if i.ClaudeSessionID != "" {
 			command = i.buildClaudeResumeCommand()
 		} else {
-			sessionLog.Info("resume: none reason=fresh_session",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fresh_session"))
-			command = i.buildClaudeCommand(i.Command)
+			i.logNoResume("fresh_session")
+			command = i.buildClaudeLaunchCommand(i.Command, "", fresh)
+		}
+		if plan := i.switchResume.Load(); plan != nil && !plan.built.Load() {
+			return fmt.Errorf("refusing to launch a different conversation during account refresh")
 		}
 	case i.Tool == "gemini":
 		command = i.buildGeminiCommand(i.Command)
-	case i.Tool == "antigravity":
+	case nativeAntigravityTool(i.Tool):
 		i.AntigravityStartedAt = time.Now().UnixMilli()
 		if i.IsForkAwaitingStart {
-			command = i.antigravityLaunchPrefix() + i.consumeForkStartCommand()
+			command = i.buildAntigravityLaunchCommand(i.consumeForkStartCommand())
 			antigravityTmuxFork = true
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
-		command = i.antigravityLaunchPrefix() + i.buildAntigravityResumeCommand()
+		command = i.buildAntigravityLaunchCommand(i.buildAntigravityResumeCommand())
 	case i.Tool == "copilot":
 		command = buildCopilotCommand(i)
 		// Record start time for session ID detection (Unix millis)
@@ -1767,10 +1961,7 @@ func (i *Instance) Start() (startErr error) {
 			// child session id (re-running `--fork` would re-fork the parent).
 			command = i.buildOpenCodeCommand(i.consumeForkStartCommand())
 			i.OpenCodeStartedAt = time.Now().UnixMilli()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildOpenCodeCommand(i.Command)
@@ -1784,10 +1975,7 @@ func (i *Instance) Start() (startErr error) {
 			// parent it just forked from). The normal path stamps after
 			// buildCodexCommand, which this fork branch skips.
 			i.CodexStartedAt = time.Now().UnixMilli()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildCodexCommand(i.Command)
@@ -1796,25 +1984,27 @@ func (i *Instance) Start() (startErr error) {
 	case i.Tool == "pi":
 		if i.IsForkAwaitingStart {
 			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildPiCommand(i.Command)
+	case i.Tool == "devin":
+		// Resume the conversation this instance owns, else launch fresh and
+		// stamp the spawn that bounds detection (devinStartCommand).
+		command = i.devinStartCommand()
 	case i.Tool == "omp":
 		if i.IsForkAwaitingStart {
 			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildOMPCommand(i.Command)
 	case i.Tool == "copilot":
 		command = i.buildCopilotCommand(i.Command)
+	case i.Tool == "crush":
+		// Same line as StartWithMessage and restart, so a first start gets the
+		// env prelude and this session's AGENTDECK_* too.
+		command = i.buildCrushCommand(i.Command)
 	case i.Tool == "muse":
 		command = i.buildMuseCommand(i.Command)
 	case i.Tool == "cursor":
@@ -1863,7 +2053,7 @@ func (i *Instance) Start() (startErr error) {
 		// #1924: leave a reason behind. Without this the session sits on
 		// StatusError with no tmux session and nothing to diagnose from.
 		i.recordPrepareFailure(command, err)
-		return err
+		return i.spawnPromptError(err)
 	}
 	if containerName != "" {
 		i.SandboxContainer = containerName
@@ -1890,19 +2080,39 @@ func (i *Instance) Start() (startErr error) {
 	if err != nil {
 		return err
 	}
+	// Spawn diagnostics keep no part of the command when the session carries
+	// a startup query or a replayed task (spawnDiagnosticCommand).
+	diagnosticCommand := i.spawnDiagnosticCommand(command)
 	i.retireFastDeathWatchers() // #2805
 	i.setInteractiveShellLaunchEnv()
 	if antigravityTmuxFork {
 		i.captureAntigravityForkKnownConversations()
 	}
+	// Command preparation can take time. Recheck the pinned bytes at the
+	// spawn boundary, after scratch setup and any launch wrappers.
+	if plan := i.switchResume.Load(); plan != nil {
+		if plan.beforeSpawn != nil {
+			plan.beforeSpawn()
+		}
+		if !plan.built.Load() {
+			return fmt.Errorf("refusing an unverified launch during account refresh")
+		}
+		if err := plan.verifyLaunch(i); err != nil {
+			return fmt.Errorf("refusing to resume during account refresh: %w", err)
+		}
+	}
 	noteFreshStart(i, time.Now()) // #2954: before the spawn, so the daemon judges its boot
+	i.armTmuxDiagnosticRedaction()
+	i.dropInheritedEnv()
 	if err := i.tmuxSession.Start(command); err != nil {
 		clearFreshStartToken(i.ID)
+		clearUntokenedStart(i.ID)
 		// #1580: persist the tmux-level failure so the preview / session show /
 		// lifecycle log can surface it instead of a bare "error".
-		i.recordTmuxStartFailure(command, err)
-		return fmt.Errorf("failed to start tmux session: %w", err)
+		i.recordTmuxStartFailure(diagnosticCommand, err)
+		return fmt.Errorf("failed to start tmux session: %w", i.spawnPromptError(err))
 	}
+	i.commitLaunchToken()     // the pane is this launch's now (#3603)
 	i.persistLaunchDecision() // the pane spawned: the launch decision is now a fact
 
 	// gen AND the wake channel are both produced here, in the caller, so no
@@ -1915,7 +2125,7 @@ func (i *Instance) Start() (startErr error) {
 	// #1873: record the durable ownership receipt — the pane process's pid
 	// bound to its start identity — before anything can die. This is the only
 	// moment at which the claim is provable.
-	i.claimOwnershipAtSpawn(command, gen, wake)
+	i.claimOwnershipAtSpawn(diagnosticCommand, gen, wake)
 
 	// #1580: watch for a fast death of the initial process (broken command,
 	// bad PATH, immediate non-zero exit). tmux tears the pane down on exit for
@@ -1938,7 +2148,7 @@ func (i *Instance) Start() (startErr error) {
 		// calling goroutine) makes the watcher's writes land in the HOME that
 		// was live when this session started, never whichever HOME happens to
 		// be live when the ticker next fires.
-		i.startFastDeathWatcher(command, gen, wake, i.tmuxSession, i.ID, i.Tool, sessionLog, probeTool, probeMarker)
+		i.startFastDeathWatcher(diagnosticCommand, gen, wake, i.tmuxSession, i.ID, i.Tool, sessionLog, probeTool, probeMarker)
 	}
 
 	// CFG-07: emit a single-shot log line documenting which priority level
@@ -2049,6 +2259,10 @@ func (i *Instance) Start() (startErr error) {
 	return nil
 }
 
+// startMessageSender delivers StartWithMessage's message once the agent is
+// ready. Tests replace it to make the delivery fail.
+var startMessageSender = (*Instance).sendStartMessage
+
 // StartWithMessage starts the session and sends an initial message when ready
 // The message is sent synchronously after detecting the agent's prompt
 // This approach is more reliable than embedding send logic in the tmux command
@@ -2058,6 +2272,10 @@ func (i *Instance) Start() (startErr error) {
 // `launch -m "..."` racing with a poller-triggered Start() must not
 // produce two parallel tmux sessions.
 func (i *Instance) StartWithMessage(message string) (startErr error) {
+	if _, ok := agentpaths.HomeOverride(); ok && (i.IsSSH() || i.IsSandboxed()) {
+		return fmt.Errorf("SSH and sandbox starts are not supported with AGENT_DECK_HOME yet")
+	}
+
 	// Conductor with no explicit message: Start() records its own telemetry
 	// start error, so return before installing the defer below or a failed
 	// start would be recorded twice.
@@ -2065,6 +2283,12 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		return i.Start()
 	}
 	defer func() { i.recordTelemetryStartError(startErr) }()
+	// Every error this start returns may quote the message (or the startup
+	// query): a delivery failure, a wrapper or fork error. Callers log it,
+	// show it and write it to switch journals, so it is a spawn diagnostic
+	// and leaves with the prompt withheld. Deferred after the telemetry
+	// defer, so it runs first and telemetry records the redacted error too.
+	defer func() { startErr = i.spawnPromptError(startErr, message) }()
 	if i.leftQueue() {
 		defer func() {
 			if startErr == nil {
@@ -2082,8 +2306,18 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	}
 	defer release()
 	if spawnedSince(i.ID, beforeLock) {
+		if movedSince(i.ID, beforeLock) {
+			return errInstanceMovedOrRemoved
+		}
 		return nil
 	}
+	if err := i.refuseIfArchivedUnderSpawnLock(); err != nil {
+		return err
+	}
+	// Secret launch env files built for this spawn: removed at once when it
+	// fails, handed to the tmux server for a timed delete when it succeeds
+	// (the spawn lock is held, so no other start of this instance uses them).
+	defer func() { i.finishSecretLaunchEnvFiles(startErr) }()
 	if i.tmuxSession == nil {
 		return fmt.Errorf("tmux session not initialized")
 	}
@@ -2099,6 +2333,9 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	// failure while leaving a running server behind is its own trap.
 	if message != "" {
 		if err := i.PromptDeliveryError(); err != nil {
+			return err
+		}
+		if err := i.deepSeekTaskError(message); err != nil {
 			return err
 		}
 	}
@@ -2151,11 +2388,8 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		// resume/fresh dispatch and run its first-start command verbatim, or
 		// the --resume <parent>/--fork-session flags are silently dropped.
 		if i.IsForkAwaitingStart {
-			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			command = i.consumeClaudeForkStartCommand()
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		// REQ-2 dispatch: resume over mint when a session id is bound. The
@@ -2178,35 +2412,26 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		if i.ClaudeSessionID != "" {
 			command = i.buildClaudeResumeCommand()
 		} else {
-			sessionLog.Info("resume: none reason=fresh_session",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fresh_session"))
+			i.logNoResume("fresh_session")
 			command = i.buildClaudeCommand(i.Command)
 		}
 	case i.Tool == "gemini":
 		command = i.buildGeminiCommand(i.Command)
-	case i.Tool == "antigravity":
+	case nativeAntigravityTool(i.Tool):
 		if i.IsForkAwaitingStart {
-			command = i.antigravityLaunchPrefix() + i.consumeForkStartCommand()
+			command = i.buildAntigravityLaunchCommand(i.consumeForkStartCommand())
 			antigravityTmuxFork = true
 			i.AntigravityStartedAt = time.Now().UnixMilli()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command, promptEmbeddedInCommand = i.buildAntigravityCommandWithPrompt(message)
-		command = i.antigravityLaunchPrefix() + command
+		command = i.buildAntigravityLaunchCommand(command)
 	case i.Tool == "opencode":
 		if i.IsForkAwaitingStart {
 			command = i.buildOpenCodeCommand(i.consumeForkStartCommand())
 			i.OpenCodeStartedAt = time.Now().UnixMilli()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildOpenCodeCommand(i.Command)
@@ -2219,10 +2444,7 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 			// parent it just forked from). The normal path stamps after
 			// buildCodexCommand, which this fork branch skips.
 			i.CodexStartedAt = time.Now().UnixMilli()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command, promptEmbeddedInCommand = i.buildCodexCommandWithPrompt(i.Command, message)
@@ -2230,20 +2452,17 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	case i.Tool == "pi":
 		if i.IsForkAwaitingStart {
 			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildPiCommand(i.Command)
+	case i.Tool == "devin":
+		// Same as Start(): resume the owned conversation or launch fresh.
+		command = i.devinStartCommand()
 	case i.Tool == "omp":
 		if i.IsForkAwaitingStart {
 			command = i.consumeForkStartCommand()
-			sessionLog.Info("resume: none reason=fork_awaiting_start",
-				slog.String("instance_id", i.ID),
-				slog.String("path", i.ProjectPath),
-				slog.String("reason", "fork_awaiting_start"))
+			i.logNoResume("fork_awaiting_start")
 			break
 		}
 		command = i.buildOMPCommand(i.Command)
@@ -2292,10 +2511,10 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		}
 	}
 
-	diagnosticCommand := command
-	if promptEmbeddedInCommand {
-		diagnosticCommand = redactEmbeddedSpawnPrompt(command, message)
-	}
+	// Spawn diagnostics keep no part of the command when the session carries
+	// a message, a startup query or a replayed task (spawnDiagnosticCommand),
+	// whether or not the message is embedded in it.
+	diagnosticCommand := i.spawnDiagnosticCommand(command, message)
 	probeTool, probeMarker := i.spawnToolLookup(command)
 	var containerName string
 	var err error
@@ -2303,8 +2522,8 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	if err != nil {
 		// #1924: leave a reason behind. Without this the session sits on
 		// StatusError with no tmux session and nothing to diagnose from.
-		i.recordPrepareFailure(diagnosticCommand, err)
-		return err
+		i.recordPrepareFailure(diagnosticCommand, err, message)
+		return i.spawnPromptError(err, message)
 	}
 	if containerName != "" {
 		i.SandboxContainer = containerName
@@ -2336,12 +2555,16 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		i.captureAntigravityForkKnownConversations()
 	}
 	noteFreshStart(i, time.Now()) // #2954, sister path to Start()
+	i.armTmuxDiagnosticRedaction(message)
+	i.dropInheritedEnv()
 	if err := i.tmuxSession.Start(command); err != nil {
 		clearFreshStartToken(i.ID)
+		clearUntokenedStart(i.ID)
 		// #1580: persist the tmux-level failure (sister path to Start()).
-		i.recordTmuxStartFailure(diagnosticCommand, err)
-		return fmt.Errorf("failed to start tmux session: %w", err)
+		i.recordTmuxStartFailure(diagnosticCommand, err, message)
+		return fmt.Errorf("failed to start tmux session: %w", i.spawnPromptError(err, message))
 	}
+	i.commitLaunchToken()     // the pane is this launch's now (#3603)
 	i.persistLaunchDecision() // before any message wait (sister path to Start())
 
 	// One generation for this spawn, shared by the ownership claim and the
@@ -2351,13 +2574,13 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 	// #1873: claim the ownership receipt at spawn (sister path to Start()).
 	// The receipt is an on-disk diagnostic like the spawn-failure sidecar, so
 	// it records the prompt-redacted command (#2232), never the raw prompt.
-	i.claimOwnershipAtSpawn(diagnosticCommand, gen, wake)
+	i.claimOwnershipAtSpawn(diagnosticCommand, gen, wake, message)
 
 	// #1580: fast-death watcher (sister path to Start()).
 	if command != "" && !i.expectsFastExit() {
 		// See the matching comment in Start(): resolve the write targets — and
 		// subscribe to the wake — here, not inside the never-joined goroutine.
-		i.startFastDeathWatcher(diagnosticCommand, gen, wake, i.tmuxSession, i.ID, i.Tool, sessionLog, probeTool, probeMarker)
+		i.startFastDeathWatcher(diagnosticCommand, gen, wake, i.tmuxSession, i.ID, i.Tool, sessionLog, probeTool, probeMarker, message)
 	}
 
 	// CFG-07: emit a single-shot log line documenting which priority level
@@ -2450,7 +2673,7 @@ func (i *Instance) StartWithMessage(message string) (startErr error) {
 		}
 	}
 	if message != "" && !promptEmbeddedInCommand {
-		return i.sendMessageWhenReady(message)
+		return i.spawnPromptError(startMessageSender(i, message), message)
 	}
 
 	return nil
@@ -2552,8 +2775,10 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	// two forks per row per 30s pushed whole status passes past the 250 ms
 	// health budget. A recheck of a confirmed ghost stays dead as is; a first
 	// sighting still runs the terminated-pane classification below.
+	// A clean-exit hook record that landed after the error verdict (Claude's
+	// SessionEnd runs in the background, issue #3603) is judged again.
 	if (i.Status == StatusError || i.Status == StatusStopped) && i.tmuxSession.AbsentFromCache() {
-		if !i.lastErrorCheck.IsZero() {
+		if !i.lastErrorCheck.IsZero() && !i.lateCleanExitOnDiskLocked(pass) {
 			i.lastErrorCheck = time.Now()
 			return nil
 		}
@@ -2647,11 +2872,13 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	// COLD LOAD: CLI doesn't run StatusFileWatcher, so hookStatus is always empty.
 	// Read the hook file from disk once to give CLI the same fast path as the TUI.
 	if i.hookStatus == "" && pass.HookStatusTool(i.Tool) {
-		if hs := readHookStatusForPass(i.ID); hs != nil && !(pass.IsCodexCompatible(i.Tool) && i.codexHookFromForeignThread(hs)) && !(pass.IsClaudeCompatible(i.Tool) && i.claudeHookIsForeign(hs)) {
+		if hs := readHookStatusForPass(i.ID); hs != nil && !(pass.IsCodexCompatible(i.Tool) && i.codexHookFromForeignThread(hs)) {
 			i.hookStatus = hs.Status
 			i.hookEvent = hs.Event
 			i.hookLastUpdate = hs.UpdatedAt
+			i.hookReceivedAt, i.hookPriorWaitingAt = hs.ReceivedAt, hs.PriorWaitingAt
 			i.hookSessionID = hs.SessionID
+			i.bumpAckRevisionLocked() // a new hook record: see UpdateHookStatus
 			// #1846: a disk-read hook sample is activity evidence too.
 			// Flushed by this function's persistLastActivity defer.
 			i.noteAgentActivityLocked(hs.UpdatedAt)
@@ -2664,10 +2891,12 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 			// A "waiting" event older than the user's last visit is the turn
 			// they already saw: keep the visit, or every reload undoes it. A
 			// permission prompt or notification still needs an answer, so it
-			// always resets, as UpdateHookStatus treats it.
+			// always resets, as UpdateHookStatus treats it. A restart is
+			// not a turn: only the turn it replaced counts (HookTurnUnseen).
 			needsAnswer := hs.Event == "PermissionRequest" || hs.Event == "Notification"
+			visit, exact := i.lastVisit()
 			if i.tmuxSession != nil && (hs.Status == "running" ||
-				(hs.Status == "waiting" && (needsAnswer || !HookPredatesVisit(hs.UpdatedAt, hs.ReceivedAt, i.acknowledgedAt)))) {
+				(hs.Status == "waiting" && (needsAnswer || HookTurnUnseen(hs, visit, exact)))) {
 				i.tmuxSession.ResetAcknowledged()
 			}
 		}
@@ -2680,14 +2909,16 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		(i.shouldRejectCodexSubagentRebind(i.hookSessionID) ||
 			i.shouldRejectCodexUnbackedTurnEnd(i.hookSessionID, i.hookEvent)) {
 		i.hookStatus, i.hookEvent, i.hookSessionID = "", "", ""
-		i.hookLastUpdate = time.Time{}
+		i.hookLastUpdate, i.hookPriorWaitingAt = time.Time{}, time.Time{}
 	}
 
 	// Issue #2853: the pane exists here, so a "dead" hook (SessionEnd) from
 	// before the newest spawn began is the previous process's exit, not this
 	// one's (HookDeadFromEarlierSpawn).
 	// Read as fresh, it turned every start after a stop into error.
+	// Its carried turn (hookPriorWaitingAt) is kept as ack evidence.
 	if HookDeadFromEarlierSpawn(i.ID, i.hookStatus, i.hookLastUpdate) {
+		i.keepCarriedTurnUnseenLocked()
 		i.hookStatus, i.hookEvent, i.hookSessionID = "", "", ""
 		i.hookLastUpdate = time.Time{}
 	}
@@ -2699,12 +2930,40 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	// HookDeadNotOwnProcess is the same question the web read path asks
 	// (sessionstatus.Derive); the #2853 case is already cleared above.
 	deadFromRestartedAway := HookDeadNotOwnProcess(i.ID, i.hookStatus, i.hookLastUpdate)
+	if deadFromRestartedAway {
+		i.keepCarriedTurnUnseenLocked()
+	}
+
+	// Issue #3603: a /clear or /resume SessionEnd says the process meant to
+	// go on, not that it did. A pane kept by remain-on-exit (sandbox
+	// sessions) still exists after the process died, so the waiting fast
+	// path below would hide the crash: a dead pane is judged first, by its
+	// exit code. The probe runs only while such a record is the newest.
+	if pass.HookStatusTool(i.Tool) && HookConversationSwitch(i.hookStatus, i.hookEvent) && i.tmuxSession != nil {
+		sess, stopRevision := i.tmuxSession, i.stopRevision
+		hookStatus, hookEvent, hookAt := i.hookStatus, i.hookEvent, i.hookLastUpdate
+		i.mu.Unlock()
+		dead := sess.IsPaneDead()
+		i.mu.Lock()
+		// A stop, a restart or a newer hook record while the lock was
+		// dropped: this sample is not about the current process.
+		if i.Status == StatusStopped || i.tmuxSession != sess || i.stopRevision != stopRevision ||
+			i.hookStatus != hookStatus || i.hookEvent != hookEvent || !i.hookLastUpdate.Equal(hookAt) {
+			return nil
+		}
+		if dead {
+			i.applyTerminatedPaneStatusOf(pass, sess)
+			i.refreshAuthHoldOnDeathLocked()
+			return nil
+		}
+	}
 
 	// HOOK FAST PATH: hook-based status for tools that emit lifecycle events.
 	// Freshness is tool- and state-specific (e.g. Codex running vs waiting).
 	// When this path is stale/missing, control naturally falls through to tmux
 	// polling and tool-specific session sync (tmux env/process-files/disk).
-	if pass.HookStatusTool(i.Tool) && i.hookStatus != "" && !deadFromRestartedAway &&
+	// An "exited" record (#3603) never decides a live pane: the pane path does.
+	if pass.HookStatusTool(i.Tool) && i.hookStatus != "" && i.hookStatus != HookStatusExited && !deadFromRestartedAway &&
 		(time.Since(i.hookLastUpdate) < hookFastPathFreshness(pass.IsCodexCompatible(i.Tool), i.hookStatus) ||
 			i.hookHeldByTerminalEventLocked()) {
 		i.hookLagFlipped = false
@@ -2765,8 +3024,8 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 				// older than the user's last visit was already seen, unless
 				// it was marked unread since (another TUI, the CLI or web
 				// clears the mark without this instance's visit time).
-				if i.tmuxSession != nil && i.tmuxSession.IsAcknowledged() &&
-					HookPredatesVisit(i.hookLastUpdate, time.Time{}, i.acknowledgedAt) {
+				if visit, _ := i.lastVisit(); i.tmuxSession != nil && i.tmuxSession.IsAcknowledged() &&
+					HookPredatesVisit(i.hookLastUpdate, time.Time{}, visit) {
 					i.Status = StatusIdle
 				} else {
 					if i.tmuxSession != nil {
@@ -2799,7 +3058,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 				// dialog dismissed with Esc fires no further hook and the stale
 				// event must not hold a running workflow at waiting.
 				var work tmux.BackgroundWork
-				var foregroundBusy bool
+				var foregroundBusy, menuOpen bool
 				if i.tmuxSession != nil && pass.IsClaudeCompatible(i.Tool) &&
 					!blockingHookInGrace(i.hookEvent, i.hookLastUpdate, time.Now()) {
 					hookAt := i.hookLastUpdate
@@ -2807,13 +3066,30 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 					if pane, blocked, busy := i.tmuxSession.BackgroundWorkSince(hookAt); !blocked {
 						foregroundBusy = busy
 						work = i.probeBackgroundWork(pane)
+					} else if i.tmuxSession.IsAcknowledged() {
+						// Only the seen mark can hide a menu: skip the
+						// capture for a pane that reads waiting anyway.
+						menuOpen = i.tmuxSession.GetSubstate() == tmux.SubstateInteractiveMenu
 					}
 					i.mu.Lock()
 					if i.Status == StatusStopped {
 						return nil
 					}
 				}
+				// An Antigravity menu (sign-in, workspace trust) blocks on
+				// the operator: waiting even once seen (#3624). Captured only
+				// when the session would otherwise read idle.
+				agyMenu := false
+				if i.tmuxSession != nil && i.tmuxSession.IsAcknowledged() && pass.IsAntigravityCompatible(i.Tool) {
+					open, stopped := i.antigravityMenuOnScreenLocked(pass)
+					if stopped {
+						return nil
+					}
+					agyMenu = open
+				}
 				switch {
+				case agyMenu:
+					i.Status = StatusWaiting
 				case foregroundBusy:
 					// Stop can arrive before Claude removes its live spinner.
 					// A fresh waiting hook cannot override that frame (#2502).
@@ -2825,6 +3101,10 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 					// Output produced while the work ran is unseen: when it
 					// ends the session is waiting, not idle.
 					i.tmuxSession.ResetAcknowledged()
+				case menuOpen:
+					// An open menu needs an answer: the seen mark never
+					// hides it (a resumed pane can open one with no hook).
+					i.Status = StatusWaiting
 				case i.tmuxSession != nil && i.tmuxSession.IsAcknowledged():
 					// Check acknowledgment: orange (waiting) vs gray (idle).
 					// Acknowledge() is called when user attaches to a session.
@@ -2839,6 +3119,14 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 			i.Status = StatusError
 		}
 		i.applyHookSessionIDLocked()
+		// Fresh hooks must not starve the metadata the pane path syncs: the
+		// latest-prompt preview and Gemini analytics (#3406), Antigravity
+		// conversation discovery (#3416).
+		if syncMetadata && (i.Status == StatusRunning || i.Status == StatusWaiting) {
+			if stopped := i.syncHookFastPathMetadataLocked(pass); stopped {
+				return nil
+			}
+		}
 		// A1: For Hermes, run the gateway reachability check even on the fast path.
 		// Without this, a dead gateway can still report running/waiting for the full
 		// hook freshness window because the check below is skipped.
@@ -2846,7 +3134,8 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		// [hermes].gateway_url in config) still gets gateway-health degradation —
 		// reading config.Hermes.GatewayURL directly would skip the discovery path
 		// via ~/.hermes/gateway_state.json.
-		if i.Tool == "hermes" && (i.Status == StatusRunning || i.Status == StatusWaiting) {
+		// Idle too: a seen turn must not skip the check, a failure wins.
+		if i.Tool == "hermes" && i.Status != StatusStopped && i.Status != StatusError {
 			if gatewayURL := GetHermesGatewayURL(); gatewayURL != "" {
 				if time.Since(i.hermesGatewayCheckedAt) > 30*time.Second {
 					i.mu.Unlock()
@@ -2872,6 +3161,44 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		i.releaseAuthHoldIfHealthyLocked()
 		i.statusSampledLive = true
 		return nil
+	}
+
+	// OpenCode 2: ask the service whether this session is working. A background
+	// shell stays a running job after the turn leaves session.active, which
+	// the pane reads as idle. A miss keeps the event stream and the pane.
+	// The poll itself is gated like OpenCodeSSETarget (local 2.x, and not
+	// disable_sse_status) and reuses its last answer for a few seconds.
+	if i.Tool == "opencode" && i.OpenCodePort == 0 && i.OpenCodeSessionID != "" &&
+		!(i.sseStatus == "running" && time.Since(i.sseLastUpdate) < opencodeSSEFreshnessWindow) &&
+		!i.IsSSH() && !i.IsSandboxed() {
+		sessionID := i.OpenCodeSessionID
+		i.mu.Unlock()
+		poll := i.openCodeAPIStatus(pass, sessionID)
+		i.mu.Lock()
+		// A restart or a rebind can change the bound id while the poll runs.
+		// A running result for the old id must not move the current session.
+		if i.Status == StatusStopped || i.OpenCodeSessionID != sessionID {
+			return nil
+		}
+		// Waiting ends a turn, including one sampled by a poll still in
+		// flight when the event arrived. A background job can outlive it.
+		newerWaiting := i.sseStatus == "waiting" && i.sseLastUpdate.After(poll.at)
+		if poll.job || (poll.turn && !newerWaiting) {
+			if i.Status != StatusRunning && i.tmuxSession != nil {
+				i.tmuxSession.ResetAcknowledged()
+			}
+			i.Status = StatusRunning
+			i.releaseAuthHoldIfHealthyLocked()
+			i.statusSampledLive = true
+			// This branch returns before the metadata refresh below, so a
+			// long job would keep a stale bound id. Same refresh, outside
+			// the lock, then honour a stop that landed during it.
+			i.refreshOpenCodeBindingLocked(syncMetadata)
+			if i.Status == StatusStopped {
+				return nil
+			}
+			return nil
+		}
 	}
 
 	// SSE FAST PATH (issue #1614): OpenCode publishes session.status over its
@@ -2955,6 +3282,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	if status != "inactive" {
 		i.terminatedPaneSubstate = SubstateNone
 		i.terminatedPaneExitCode = nil
+		i.terminatedPaneHadExitCode = false
 	}
 	switch status {
 	case "active":
@@ -2977,6 +3305,12 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 		// even after the user has attached; keep surfacing that as running.
 		if i.Tool == "shell" && i.shellForegroundRunning(pass) {
 			i.Status = StatusRunning
+		} else if open, stopped := i.antigravityMenuOnScreenLocked(pass); stopped {
+			return nil
+		} else if open {
+			// An Antigravity menu (sign-in, workspace trust) blocks on
+			// the operator: waiting even once seen (#3624).
+			i.Status = StatusWaiting
 		} else {
 			i.Status = StatusIdle
 		}
@@ -3120,26 +3454,8 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 	// This path can perform filesystem and tmux env reads while i.mu is held, so
 	// rate-limit it to reduce intermittent render/key handling stalls under load.
 	if syncMetadata && (i.Status == StatusRunning || i.Status == StatusWaiting) {
-		interval := 2 * time.Second
-		// Bootstrap unknown IDs faster for newly-started sessions.
-		switch {
-		case pass.IsClaudeCompatible(i.Tool):
-			if i.ClaudeSessionID == "" {
-				interval = 500 * time.Millisecond
-			}
-		case i.Tool == "gemini":
-			if i.GeminiSessionID == "" {
-				interval = 500 * time.Millisecond
-			}
-		case i.Tool == "antigravity":
-			if i.AntigravitySessionID == "" {
-				interval = 500 * time.Millisecond
-			}
-		case pass.IsCodexCompatible(i.Tool):
-			if i.CodexSessionID == "" {
-				interval = 500 * time.Millisecond
-			}
-		}
+		interval := i.sessionMetaSyncIntervalLocked(pass.IsClaudeCompatible(i.Tool), i.Tool == "gemini",
+			pass.IsAntigravityCompatible(i.Tool), pass.IsCodexCompatible(i.Tool))
 		if i.lastSessionMetaSync.IsZero() || time.Since(i.lastSessionMetaSync) >= interval {
 			i.lastSessionMetaSync = time.Now()
 
@@ -3171,15 +3487,87 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 
 			// Update Antigravity conversation ID tracking outside i.mu so disk
 			// and tmux reads do not stall render-path RLocks.
-			if i.Tool == "antigravity" {
+			if pass.IsAntigravityCompatible(i.Tool) {
 				i.mu.Unlock()
-				i.UpdateAntigravitySession()
+				i.updateAntigravitySession(pass)
+				i.mu.Lock()
+			}
+
+			// Devin writes its sessions row only when the first prompt is
+			// submitted, so retry id capture here until it shows up. SQLite
+			// I/O, so outside i.mu; UpdateDevinSession rate-limits itself.
+			if i.Tool == "devin" && !i.devinSessionRecorded() {
+				i.mu.Unlock()
+				i.UpdateDevinSession()
 				i.mu.Lock()
 			}
 		}
 	}
 
 	return nil
+}
+
+// sessionMetaSyncIntervalLocked is the rate limit of the metadata sync, shared
+// by the pane path and the hook fast path so both poll alike: 500ms while the
+// session ID of the tool's kind is still unknown (to bind a newly started
+// session quickly), 2s otherwise. A tool of more than one kind is rated by the
+// first one in the order Claude, Gemini, Antigravity, Codex. Caller holds i.mu.
+func (i *Instance) sessionMetaSyncIntervalLocked(claude, gemini, antigravity, codex bool) time.Duration {
+	var bound bool
+	switch {
+	case claude:
+		bound = i.ClaudeSessionID != ""
+	case gemini:
+		bound = i.GeminiSessionID != ""
+	case antigravity:
+		bound = i.AntigravitySessionID != ""
+	case codex:
+		bound = i.CodexSessionID != ""
+	default:
+		return 2 * time.Second
+	}
+	if bound {
+		return 2 * time.Second
+	}
+	return 500 * time.Millisecond
+}
+
+// syncHookFastPathMetadataLocked is the metadata sync for a status the hook
+// fast path decided, rate limited like the pane path's sync. The hook already
+// bound the session ID (applyHookSessionIDLocked), so Claude and Gemini only
+// refresh what is read from their transcripts: the latest prompt and Gemini's
+// analytics. Without this a session that keeps emitting hooks kept the
+// preview from before hooks took over (#3406). Antigravity still needs its
+// conversation discovery here (#3416). A tool of more than one kind gets the
+// refresh of each. Caller holds i.mu; it reports true when a concurrent Kill()
+// stopped the session while i.mu was released.
+func (i *Instance) syncHookFastPathMetadataLocked(pass *StatusUpdatePass) (stopped bool) {
+	claude := pass.IsClaudeCompatible(i.Tool)
+	gemini := i.Tool == "gemini"
+	antigravity := pass.IsAntigravityCompatible(i.Tool)
+	if !claude && !gemini && !antigravity {
+		return false
+	}
+	interval := i.sessionMetaSyncIntervalLocked(claude, gemini, antigravity, false)
+	if !i.lastSessionMetaSync.IsZero() && time.Since(i.lastSessionMetaSync) < interval {
+		return false
+	}
+	i.lastSessionMetaSync = time.Now()
+	if claude {
+		i.refreshClaudeLatestPrompt()
+	}
+	if gemini {
+		i.updateGeminiAnalytics()
+		i.updateGeminiLatestPrompt()
+	}
+	// Last, since it releases i.mu.
+	if antigravity {
+		i.mu.Unlock()
+		i.updateAntigravitySession(pass)
+		i.mu.Lock()
+		return i.Status == StatusStopped
+	}
+	return false
 }
 
 // GetAutoNameDescription returns the last captured Claude task description for
@@ -3243,19 +3631,28 @@ func (i *Instance) Preview() (string, error) {
 
 // PreviewFull returns all terminal output
 func (i *Instance) PreviewFull() (string, error) {
+	content, _, err := i.PreviewFullSource()
+	return content, err
+}
+
+// PreviewFullSource is PreviewFull plus where the text came from: fromPane is
+// true only for a live capture of the session's pane. The spawn-failure and
+// auth-hold fallback (#1580) is stored records, not pane output, so a caller
+// that tags links as the pane's own must not tag it.
+func (i *Instance) PreviewFullSource() (content string, fromPane bool, err error) {
 	if i.tmuxSession == nil {
-		return "", fmt.Errorf("tmux session not initialized")
+		return "", false, fmt.Errorf("tmux session not initialized")
 	}
 
-	content, err := i.tmuxSession.CaptureFullHistory()
+	content, err = i.tmuxSession.CaptureFullHistory()
 	if err != nil {
 		// #1580: pane gone — fall back to the recorded spawn failure.
 		if fallback := i.spawnFailurePreview(); fallback != "" {
-			return fallback, nil
+			return fallback, false, nil
 		}
-		return "", err
+		return "", false, err
 	}
-	return content, nil
+	return content, true, nil
 }
 
 // spawnFailurePreview returns the formatted diagnostic for a session whose pane
@@ -3519,18 +3916,31 @@ func (i *Instance) SetOMPOptions(opts *OMPOptions) error {
 // `mcp_servers:` schema (user-scoped, YAML), not Claude's project-scoped
 // .mcp.json — agent-deck does not manage it yet.
 func (i *Instance) GetMCPInfo() *MCPInfo {
+	return i.MCPInfoWith(i.DisplayFieldsThreadSafe())
+}
+
+// MCPInfoWith is GetMCPInfo for the tool, command and project path in f, a
+// copy taken under the session's lock (#3639).
+func (i *Instance) MCPInfoWith(f DisplayFields) *MCPInfo {
 	switch {
-	case IsCodexCompatible(i.Tool):
+	case IsCodexCompatible(f.Tool):
 		if i.isRemoteSession() {
 			return &MCPInfo{}
 		}
-		return GetCodexMCPInfo(i.getCodexHomeDir())
-	case IsClaudeCompatible(i.Tool):
-		return GetMCPInfo(i.ProjectPath)
-	case i.Tool == "gemini":
-		return GetGeminiMCPInfo(i.ProjectPath)
-	case i.Tool == "cursor":
-		return GetCursorMCPInfo(i.ProjectPath)
+		return GetCodexMCPInfo(i.codexHomeForCommand(i.resolveCodexCommand(f.Command)))
+	case IsClaudeCompatible(f.Tool):
+		return GetMCPInfo(f.ProjectPath)
+	case f.Tool == "gemini":
+		return GetGeminiMCPInfo(f.ProjectPath)
+	case f.Tool == "cursor":
+		return GetCursorMCPInfo(f.ProjectPath)
+	case CanonicalToolName(f.Tool) == "opencode":
+		// <project>/opencode.json (local) + ~/.config/opencode/opencode.json
+		// (global), the same files WriteLocalMCPConfig/WriteGlobalMCPConfig
+		// write. Without this, `mcp attached` lists nothing and a global
+		// attach/detach rebuilds the list from empty, dropping catalog
+		// servers already attached (#3457).
+		return GetOpenCodeMCPInfo(f.ProjectPath)
 	default:
 		return nil
 	}
@@ -3540,7 +3950,7 @@ func (i *Instance) GetMCPInfo() *MCPInfo {
 // This should be called when a session starts or restarts, so we can track
 // which MCPs are actually loaded in the running Claude session vs just configured
 func (i *Instance) CaptureLoadedMCPs() {
-	if !IsClaudeCompatible(i.Tool) && !IsCodexCompatible(i.Tool) && i.Tool != "cursor" {
+	if !IsClaudeCompatible(i.Tool) && !IsCodexCompatible(i.Tool) && i.Tool != "cursor" && CanonicalToolName(i.Tool) != "opencode" {
 		i.LoadedMCPNames = nil
 		return
 	}
@@ -3554,28 +3964,195 @@ func (i *Instance) CaptureLoadedMCPs() {
 	i.LoadedMCPNames = mcpInfo.AllNames()
 }
 
+// IsRestartHook reports whether a hook event is the agent (re)starting. It
+// matches only the names written to the hook file: Claude, Gemini and Kimi
+// "SessionStart", Cursor "sessionStart", pi "session_start", and
+// "agentdeck_spawn_seed", the synthetic record agent-deck seeds when it
+// launches or restarts Hermes (which has no launch hook) and Kimi. A
+// "waiting" restart record is no new turn for the user to see.
+func IsRestartHook(event string) bool {
+	switch event {
+	case "SessionStart", "sessionStart", "session_start", "agentdeck_spawn_seed":
+		return true
+	}
+	return false
+}
+
+// RestartPriorWaitingNS is the prior_waiting_ns a restart record writes over
+// the previous record of the same hook file: when that one was a "waiting"
+// turn, the time it was received (ns), or the start of the second after its
+// "ts" when the file predates received_at_ns. A restart over another restart keeps that
+// one's value. The file holds one record, so without this a turn that ended
+// unseen just before a restart would be lost to every reader (HookTurnUnseen).
+// A "dead" record (SessionEnd) passes the value on the same way: the kill of
+// a restart writes one between the turn and the restart record.
+func RestartPriorWaitingNS(prevStatus, prevEvent string, prevTS, prevReceivedNS, prevPriorNS int64) int64 {
+	switch {
+	case IsRestartHook(prevEvent) || prevStatus == "dead" || HookConversationSwitch(prevStatus, prevEvent):
+		// A conversation switch (decoded "waiting" SessionEnd) is no turn:
+		// it passes the turn it replaced on, as "dead" does.
+		return prevPriorNS
+	case prevStatus != "waiting":
+		return 0
+	case prevReceivedNS > 0:
+		return prevReceivedNS
+	case prevTS > 0:
+		// The next second: a visit covers it only at or after the second's
+		// end, at either precision HookPredatesVisit compares at.
+		return time.Unix(prevTS+1, 0).UnixNano()
+	}
+	return 0
+}
+
+// HookTurnUnseen reports whether a "waiting" hook record shows a turn the
+// user has not seen since visit. A restart record is no turn: only the turn
+// it replaced (PriorWaitingAt) counts, or each storage reload would undo the
+// visit (#2950). A "dead" record is read the same way: it is no turn, but it
+// passes on the turn a restart's kill wrote it over. With no visit time a
+// replaced turn is unseen, as a Stop would be. exact is the visit's
+// precision (hookPredatesVisitAt).
+func HookTurnUnseen(hs *HookStatus, visit time.Time, exact bool) bool {
+	if IsRestartHook(hs.Event) || hs.Status == "dead" || HookConversationSwitch(hs.Status, hs.Event) {
+		return !hs.PriorWaitingAt.IsZero() && !hookPredatesVisitAt(time.Time{}, hs.PriorWaitingAt, visit, exact)
+	}
+	return !hookPredatesVisitAt(hs.UpdatedAt, hs.ReceivedAt, visit, exact)
+}
+
+// keepCarriedTurnUnseenLocked clears the seen mark when the "dead" record
+// in memory, which a status path ignores as another process's exit, carries
+// a turn the user has not seen (prior_waiting_ns): the old process's
+// SessionEnd can land after the new SessionStart and replace it. Only a set
+// mark is cleared: every pass reads the record again, and a repeat reset
+// would move waiting_since to now each time. Caller holds i.mu.
+func (i *Instance) keepCarriedTurnUnseenLocked() {
+	if i.tmuxSession != nil && i.tmuxSession.IsAcknowledged() && i.hookSeenMarkHidesTurnLocked(i.lastVisit()) {
+		i.tmuxSession.ResetAcknowledged()
+	}
+}
+
+// seenMarkHidesTurn reports whether a seen mark with visit time visit would
+// hide a turn in hs the user has not seen (HookTurnUnseen). A mark with no
+// visit time (a legacy stored "idle" row) still covers a plain turn, the
+// rule of the first-hook check since #2985, but not one a restart or exit
+// record carries: that one reads unseen, as the cold read shows it.
+func seenMarkHidesTurn(hs *HookStatus, visit time.Time, exact bool) bool {
+	if hs.Status != "waiting" && hs.Status != "dead" {
+		return false
+	}
+	if visit.IsZero() && hs.PriorWaitingAt.IsZero() {
+		return false
+	}
+	return HookTurnUnseen(hs, visit, exact)
+}
+
+// hookSeenMarkHidesTurnLocked is seenMarkHidesTurn for the hook record in
+// memory. An exit from before the newest spawn is dropped from memory
+// (HookDeadFromEarlierSpawn), but the turn it carried stays as evidence
+// until a new record replaces it, so the shared-ack sync cannot hide it
+// again. Caller holds i.mu.
+func (i *Instance) hookSeenMarkHidesTurnLocked(visit time.Time, exact bool) bool {
+	status := i.hookStatus
+	if status == "" && !i.hookPriorWaitingAt.IsZero() {
+		status = "dead"
+	}
+	return seenMarkHidesTurn(&HookStatus{
+		Status: status, Event: i.hookEvent, UpdatedAt: i.hookLastUpdate,
+		ReceivedAt: i.hookReceivedAt, PriorWaitingAt: i.hookPriorWaitingAt,
+	}, visit, exact)
+}
+
+// visitMissesTurnLocked reports whether the hook record held here shows a
+// turn newer than the latest visit once a visit at at (exact: see
+// hookPredatesVisitAt) is noted (noteVisit): a waiting turn its seen
+// mark would hide (seenMarkHidesTurn), or a running turn that started after
+// it. Caller holds i.mu.
+func (i *Instance) visitMissesTurnLocked(at time.Time, exact bool) bool {
+	if last, lastExact := i.lastVisit(); !at.After(last) {
+		at, exact = last, lastExact
+	}
+	if i.hookStatus == "running" {
+		return !at.IsZero() && !hookPredatesVisitAt(i.hookLastUpdate, i.hookReceivedAt, at, exact)
+	}
+	return i.hookSeenMarkHidesTurnLocked(at, exact)
+}
+
+// bumpAckRevisionLocked records an input to the seen mark held in this
+// instance (a hook record, a stop, a spawn seed): a mark or an observed row
+// decided before it decides again (markSeen, ApplyObservedStatusAt). Caller
+// holds i.mu.
+func (i *Instance) bumpAckRevisionLocked() {
+	if i.tmuxSession != nil {
+		i.tmuxSession.BumpAckGeneration()
+	}
+}
+
+// bumpAckLifecycleLocked records a lifecycle input (a confirmed stop or
+// kill): like bumpAckRevisionLocked, but a local visit decided before it is
+// dropped, not retried as it is on a hook record. Caller holds i.mu.
+func (i *Instance) bumpAckLifecycleLocked() {
+	if i.tmuxSession != nil {
+		i.tmuxSession.BumpAckLifecycle()
+	}
+}
+
 // HookPredatesVisit reports whether a hook event happened before the user's
-// last visit. The hook "ts" is whole seconds, so without the handler's
-// received time a Stop in the visit's own second counts as newer: a seen turn
-// shown as new beats a new turn shown as seen.
+// last visit, read from state.db or another host (hookPredatesVisitAt).
 func HookPredatesVisit(updated, received, visit time.Time) bool {
+	return hookPredatesVisitAt(updated, received, visit, false)
+}
+
+// hookPredatesVisitAt reports whether a hook event happened before the
+// user's last visit. The hook "ts" is whole seconds, so without the
+// handler's received time a Stop in the visit's own second counts as newer:
+// a seen turn shown as new beats a new turn shown as seen. A visit read from
+// state.db (acknowledged_at) or from another host has only milliseconds: it
+// covers a Stop in its own millisecond, or a visit just after the Stop would
+// leave it unseen. A visit made in this process (exact) keeps its
+// nanoseconds and is compared exactly.
+func hookPredatesVisitAt(updated, received, visit time.Time, exact bool) bool {
 	if !received.IsZero() {
-		return received.Before(visit)
+		if !exact {
+			return !received.Truncate(time.Millisecond).After(visit)
+		}
+		return !received.After(visit)
 	}
 	return updated.Before(visit.Truncate(time.Second))
+}
+
+// HermesGatewayDown reports whether the last gateway probe of this Hermes
+// session failed (at most one every 30 s, see updateStatus). A later good
+// probe clears it.
+func (i *Instance) HermesGatewayDown() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.Tool == "hermes" && !i.hermesGatewayCheckedAt.IsZero() && !i.hermesGatewayOK
 }
 
 // AcknowledgedAt returns when the user last marked this session seen, as
 // loaded from storage, or zero when unknown.
 func (i *Instance) AcknowledgedAt() time.Time {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.acknowledgedAt
+	at, _ := i.lastVisit()
+	return at
+}
+
+// AcknowledgedVisit returns AcknowledgedAt and, read under the same lock,
+// whether it is a visit made in this process (nanoseconds) rather than one
+// read from state.db or another host (milliseconds). See hookPredatesVisitAt.
+func (i *Instance) AcknowledgedVisit() (at time.Time, exact bool) {
+	return i.lastVisit()
+}
+
+// lastVisit is AcknowledgedVisit. It takes only visitMu, so callers may
+// hold mu.
+func (i *Instance) lastVisit() (time.Time, bool) {
+	i.visitMu.Lock()
+	defer i.visitMu.Unlock()
+	return i.acknowledgedAt, i.acknowledgedAtExact
 }
 
 // ClearAcknowledgedAt drops the visit time once the session is marked unread.
 func (i *Instance) ClearAcknowledgedAt() {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.acknowledgedAt = time.Time{}
+	i.visitMu.Lock()
+	defer i.visitMu.Unlock()
+	i.acknowledgedAt, i.acknowledgedAtExact = time.Time{}, false
 }

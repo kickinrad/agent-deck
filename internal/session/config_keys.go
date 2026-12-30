@@ -55,7 +55,7 @@ var configKeys = []ConfigKey{
 	{Key: "claude.config_dir", Section: "Claude", Label: "Config dir", Help: "Global Claude config directory (CLAUDE_CONFIG_DIR); per-account dirs live under [profiles.<name>.claude]", Type: "string",
 		get: func(c *UserConfig) any { return c.Claude.ConfigDir },
 		set: func(c *UserConfig, v any) { c.Claude.ConfigDir = v.(string) }},
-	{Key: "claude.default_account", Section: "Claude", Label: "Default account", Help: "Account slot new Claude sessions start on (a [profiles.<name>.claude] name; empty = inherit); existing sessions keep theirs", Type: "string",
+	{Key: "claude.default_account", Section: "Claude", Label: "Default account", Help: "New Claude sessions use a named slot, auto for the most remaining quota, or empty to inherit. Existing sessions keep their account.", Type: "string",
 		get: func(c *UserConfig) any { return c.Claude.DefaultAccount },
 		set: func(c *UserConfig, v any) { c.Claude.DefaultAccount = v.(string) }},
 	{Key: "gemini.yolo_mode", Section: "Gemini", Label: "YOLO mode", Help: "Auto-approve all actions", Type: "bool",
@@ -70,7 +70,7 @@ var configKeys = []ConfigKey{
 	{Key: "kimi.permission_mode", Section: "Kimi", Label: "Permission mode", Help: "Kimi default: always-ask, ask-when-needed (--yolo), or never-ask (--auto)", Type: "enum", Values: []string{"always-ask", "ask-when-needed", "never-ask"},
 		get: func(c *UserConfig) any { return c.Kimi.PermissionMode },
 		set: func(c *UserConfig, v any) { c.Kimi.PermissionMode = v.(string) }},
-	{Key: "updates.check_enabled", Section: "Updates", Label: "Check for updates on startup", Help: "Check for a newer agent-deck on startup", Type: "bool",
+	{Key: "updates.check_enabled", Section: "Updates", Label: "Automatic update checks", Help: "Check for and install updates on its own (off: only agent-deck update)", Type: "bool",
 		get: func(c *UserConfig) any { return c.Updates.GetCheckEnabled() },
 		set: func(c *UserConfig, v any) { c.Updates.CheckEnabled = boolRef(v.(bool)) }},
 	{Key: "updates.auto_update", Section: "Updates", Label: "Offer to install on startup", Help: "Offer to install an available update on startup", Type: "bool",
@@ -206,6 +206,12 @@ var configKeys = []ConfigKey{
 	{Key: "launch.context_level", Section: "Sessions", Label: "Context level", Help: "Global default for the identity block launched sessions receive: none, primer or full (inject_identity = false reads as none); group and session overrides win", Type: "enum", Values: []string{ContextLevelNone, ContextLevelPrimer, ContextLevelFull},
 		get: func(c *UserConfig) any { return globalContextLevel(c) },
 		set: func(c *UserConfig, v any) { c.Launch.ContextLevel = v.(string) }},
+	{Key: "launch.identity_append_file", Section: "Sessions", Label: "Identity append file", Help: "Absolute local plain-text file (leading ~/ expanded) appended to the injected identity block of every session (8 KiB cap; missing or relative path warns once and skips)", Type: "string",
+		get: func(c *UserConfig) any { return c.Launch.IdentityAppendFile },
+		set: func(c *UserConfig, v any) { c.Launch.IdentityAppendFile = v.(string) }},
+	{Key: "launch.codex_identity_append", Section: "Sessions", Label: "Codex identity append", Help: "How local and SSH Codex sessions get identity_append_file and instruction-file text: pointer (a line pointing at the owner-only identity file, keeping the text off the command line) or inline (the text in the -c developer_instructions value, visible in ps); applies on the next session start", Type: "enum", Values: []string{CodexIdentityAppendPointer, CodexIdentityAppendInline},
+		get: func(c *UserConfig) any { return c.Launch.GetCodexIdentityAppend() },
+		set: func(c *UserConfig, v any) { c.Launch.CodexIdentityAppend = v.(string) }},
 }
 
 // globalContextLevel is the global layer of EffectiveContextLevel: a valid

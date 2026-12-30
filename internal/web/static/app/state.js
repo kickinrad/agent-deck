@@ -3,7 +3,8 @@
 // Preact components import these and read .value reactively.
 import { signal } from '@preact/signals'
 import { apiFetch } from './api.js'
-import { activeTabSignal } from './uiState.js'
+import { activeTabSignal, remotePendingSignal } from './uiState.js'
+import { normalizeOsc52Mode } from './terminalClipboard.js'
 
 // Session data from SSE snapshot
 export const sessionsSignal = signal([])
@@ -24,6 +25,7 @@ export const selectedIdSignal = signal(null)
 export const selectedGroupSignal = signal(null)
 
 export function selectSession(id) {
+  remotePendingSignal.value = null
   selectedGroupSignal.value = null
   selectedIdSignal.value = id
 }
@@ -38,6 +40,7 @@ export function selectGroup(path) {
 // click while a group is selected used to highlight the tab and show nothing.
 // Opening a tab leaves the group; a selected session stays selected.
 export function openTab(id) {
+  if (id === 'terminal') remotePendingSignal.value = null
   selectedGroupSignal.value = null
   activeTabSignal.value = id
 }
@@ -89,52 +92,6 @@ export { authTokenSignal } from './auth.js'
 // Per-session costs from GET /api/costs/batch (map of sessionId -> costUSD)
 export const sessionCostsSignal = signal({})
 
-// Sidebar open state (for tablet/phone responsive toggle)
-// LAYT-05: explicit localStorage value wins; otherwise default based on viewport
-// (open on tablet/desktop >= 768px, closed on phone < 768px). Prevents the
-// mobile sidebar overlay from covering the terminal on cold load.
-function initialSidebarOpen() {
-  try {
-    const stored = localStorage.getItem('agentdeck.sidebarOpen')
-    if (stored === 'true') return true
-    if (stored === 'false') return false
-  } catch (_) {
-    // localStorage may throw in incognito/privacy modes; fall through to viewport default.
-  }
-  return typeof window !== 'undefined' && window.innerWidth >= 768
-}
-export const sidebarOpenSignal = signal(initialSidebarOpen())
-
-// Sidebar width in pixels, persisted to localStorage. LAYT-01 (BUG #4 + #10).
-// Clamped to [200, 480]; default 280. Mobile overlay ignores this (keeps w-72 = 288px).
-const SIDEBAR_WIDTH_MIN = 200
-const SIDEBAR_WIDTH_MAX = 480
-const SIDEBAR_WIDTH_DEFAULT = 280
-function clampSidebarWidth(n) {
-  if (!Number.isFinite(n)) return SIDEBAR_WIDTH_DEFAULT
-  if (n < SIDEBAR_WIDTH_MIN) return SIDEBAR_WIDTH_MIN
-  if (n > SIDEBAR_WIDTH_MAX) return SIDEBAR_WIDTH_MAX
-  return Math.round(n)
-}
-function initialSidebarWidth() {
-  try {
-    const stored = localStorage.getItem('sidebar-width')
-    if (stored != null) {
-      const n = parseInt(stored, 10)
-      return clampSidebarWidth(n)
-    }
-  } catch (_) {
-    // localStorage may throw in incognito/privacy modes; fall through.
-  }
-  return SIDEBAR_WIDTH_DEFAULT
-}
-export const sidebarWidthSignal = signal(initialSidebarWidth())
-export { SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth }
-
-// Focused session ID for keyboard navigation (NOT array index, stable across SSE updates)
-// Lives in state.js (not SessionList.js) so useKeyboardNav.js can import it without a circular dependency.
-export const focusedIdSignal = signal(null)
-
 // Dialog open/close signals (Phase 4: mutations)
 // Create-session dialog. null = closed; otherwise the group context the
 // dialog seeds itself from:
@@ -179,10 +136,6 @@ export const pushPermissionSignal = signal('default') // Notification.permission
 // Info drawer open/close state (Phase 10: replaces showSettings local state in Topbar)
 export const infoDrawerOpenSignal = signal(false)
 
-// Sidebar search query (Issue A: search/filter)
-export const searchQuerySignal = signal('')
-export const searchVisibleSignal = signal(false)
-
 // Global error toasts (Issue F) and toast history (WEB-P0-4 + POL-7) live
 // in toasts.js (leaf module) so api.js can raise toasts without importing
 // state.js; re-exported here so existing imports keep working.
@@ -200,16 +153,21 @@ export const toastHistoryOpenSignal = signal(false)
 // /api/settings and assigns the real value.
 export const mutationsEnabledSignal = signal(true)
 
+// [web] chat_send: the Chat tab shows its composer only when the server
+// says so. Off until /api/settings answers, like the setting itself.
+export const chatSendSignal = signal(false)
+
+// [web] remote_control: enables remote creation catalogs, remote session
+// controls, and interactive remote SSH-PTY terminals. Defaults to false until
+// /api/settings reports remoteControl: true.
+export const remoteControlEnabledSignal = signal(false)
+
 // show_only_installed_tools filter (issue #1259), hydrated from /api/settings
-// alongside webMutations. toolFilterSignal: the flag is on. visibleToolsSignal:
-// the set of tool names that resolved on PATH; the new-session dialog intersects
-// its static tool list against this when the filter is on. toolFilterFallback:
-// nothing but shell resolved, so the dialog shows all tools plus a hint. Defaults
-// keep the dialog showing every tool until the real values arrive.
-export const toolFilterSignal = signal(false)
-export const visibleToolsSignal = signal([])
+// alongside webMutations. toolFilterFallback: nothing but shell resolved, so
+// the new-session dialog shows all tools plus a hint. The server already
+// filters pickerTools, so the toolFilter / visibleTools / hiddenTools fields
+// of /api/settings need no signal here.
 export const toolFilterFallbackSignal = signal(false)
-export const hiddenToolsSignal = signal([])
 export const pickerToolsSignal = signal([])
 // Per-tool model and effort lists from /api/settings `modelCatalog` (#2388).
 // Empty until hydrated; the dialog then uses its built-in tables.
@@ -223,6 +181,12 @@ export const modelCatalogSignal = signal({})
 // arrives.
 export const trustedDomainsSignal = signal([])
 export const confirmLinkOpenSignal = signal(true)
+// `[web].osc52_clipboard` (WUI-1): "off", "gesture" or "on" for OSC 52
+// clipboard writes from a pane. Starts at the default, gesture, and stays
+// there until GET /api/settings answers: a deck set to "off" therefore gates
+// writes like "gesture" while the page loads, and for the whole page life if
+// that one fetch fails (it never falls back to "on").
+export const osc52ClipboardSignal = signal('gesture')
 // `[web].file_link_roots` (issue #2676): file:// links under these open through
 // GET /api/files. Empty (the default) keeps the copy-path fallback.
 export const fileLinkRootsSignal = signal([])
@@ -265,6 +229,84 @@ export const commandCenterSignal = signal(null)
 // { cost_usd, tokens, cache_hit_rate, events }).
 export const sessionMetricsSignal = signal({})
 
+// Remote fleet snapshot from GET /api/remotes, shared across Sidebar, WorkHead,
+// EmptyStateDashboard, and CreateSessionDialog. Defaults to null until hydrated.
+export const remoteFleetSignal = signal(null)
+
+// Monotonic mutation epoch + short-lived tombstone set so an in-flight
+// GET /api/remotes (or a briefly stale server scanner snapshot) cannot restore
+// a remote session the user just deleted.
+let remoteFleetMutationVersion = 0
+const deletedRemoteSessions = new Map() // `${remoteName}\0${sessionId}` -> expiresAt ms
+const REMOTE_DELETE_TOMBSTONE_MS = 35000
+
+export function remoteFleetVersion() {
+  return remoteFleetMutationVersion
+}
+
+function recomputeRemoteCounts(remotes) {
+  const counts = {
+    remotesOnline: 0, remotesOffline: 0, sessions: 0,
+    running: 0, waiting: 0, idle: 0, error: 0, stopped: 0,
+  }
+  for (const r of remotes || []) {
+    if (!r) continue
+    if (r.online) counts.remotesOnline += 1
+    else counts.remotesOffline += 1
+    for (const s of r.sessions || []) {
+      if (!s || s.archived) continue
+      counts.sessions += 1
+      if (s.status === 'running' || s.status === 'starting') counts.running += 1
+      else if (s.status === 'waiting') counts.waiting += 1
+      else if (s.status === 'idle') counts.idle += 1
+      else if (s.status === 'error') counts.error += 1
+      else if (s.status === 'stopped') counts.stopped += 1
+    }
+  }
+  return counts
+}
+
+export function noteRemoteSessionDeleted(remoteName, sessionId) {
+  remoteFleetMutationVersion += 1
+  deletedRemoteSessions.set(`${remoteName}\0${sessionId}`, Date.now() + REMOTE_DELETE_TOMBSTONE_MS)
+  const cur = remoteFleetSignal.peek()
+  if (!cur || !Array.isArray(cur.remotes)) return
+  const remotes = cur.remotes.map(r => r.name === remoteName
+    ? { ...r, sessions: (r.sessions || []).filter(s => s.id !== sessionId) }
+    : r)
+  remoteFleetSignal.value = {
+    ...cur,
+    remotes,
+    counts: recomputeRemoteCounts(remotes),
+  }
+}
+
+export function applyRemoteFleetSnapshot(data, requestVersion = null) {
+  if (!data) return null
+  if (requestVersion !== null && requestVersion !== remoteFleetMutationVersion) {
+    return null
+  }
+  const now = Date.now()
+  for (const [k, exp] of deletedRemoteSessions) {
+    if (exp <= now) deletedRemoteSessions.delete(k)
+  }
+  if (deletedRemoteSessions.size === 0 || !Array.isArray(data.remotes)) {
+    remoteFleetSignal.value = data
+    return data
+  }
+  let changed = false
+  const remotes = data.remotes.map(r => {
+    if (!r || !Array.isArray(r.sessions)) return r
+    const kept = r.sessions.filter(s => !deletedRemoteSessions.has(`${r.name}\0${s?.id}`))
+    if (kept.length === r.sessions.length) return r
+    changed = true
+    return { ...r, sessions: kept }
+  })
+  const filtered = changed ? { ...data, remotes, counts: recomputeRemoteCounts(remotes) } : data
+  remoteFleetSignal.value = filtered
+  return filtered
+}
+
 // Monotonic request token. Six call sites now reach this, one of them driven
 // by the menu SSE stream, so overlapping requests are routine -- and without a
 // guard an older response completing last would overwrite a newer archived
@@ -290,17 +332,14 @@ export function applySettings(data) {
   if (typeof data.webMutations === 'boolean') {
     mutationsEnabledSignal.value = data.webMutations
   }
-  if (typeof data.toolFilter === 'boolean') {
-    toolFilterSignal.value = data.toolFilter
+  // A read-only server refuses every write, whatever webMutations says.
+  if (data.readOnly === true) {
+    mutationsEnabledSignal.value = false
   }
-  if (Array.isArray(data.visibleTools)) {
-    visibleToolsSignal.value = data.visibleTools
-  }
+  chatSendSignal.value = data.chatSend === true
+  remoteControlEnabledSignal.value = data.remoteControl === true
   if (typeof data.toolFilterFallback === 'boolean') {
     toolFilterFallbackSignal.value = data.toolFilterFallback
-  }
-  if (Array.isArray(data.hiddenTools)) {
-    hiddenToolsSignal.value = data.hiddenTools
   }
   if (Array.isArray(data.pickerTools) && data.pickerTools.length > 0) {
     pickerToolsSignal.value = data.pickerTools
@@ -314,6 +353,9 @@ export function applySettings(data) {
   }
   if (typeof data.confirmLinkOpen === 'boolean') {
     confirmLinkOpenSignal.value = data.confirmLinkOpen
+  }
+  if (typeof data.osc52Clipboard === 'string') {
+    osc52ClipboardSignal.value = normalizeOsc52Mode(data.osc52Clipboard)
   }
   if (Array.isArray(data.fileLinkRoots)) {
     fileLinkRootsSignal.value = data.fileLinkRoots

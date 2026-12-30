@@ -17,6 +17,41 @@ import (
 
 const AppDirName = "agent-deck"
 
+// HomeEnv names the single-directory override. When it holds an absolute
+// path, that directory is agent-deck's config, data and cache dir and its
+// legacy dir: every resolver in this package returns it, and neither the XDG
+// base dirs nor ~/.agent-deck are consulted. It lets two decks on one machine
+// keep fully separate state without overriding XDG_*, which agent-deck's tmux
+// server would hand to every pane. The layout inside it is the flat legacy
+// layout (config.toml, profiles/, hooks/, ... side by side); the file names
+// of the three categories never collide (see migrationItems).
+const HomeEnv = "AGENT_DECK_HOME"
+
+// HomeOverride returns the cleaned $AGENT_DECK_HOME and true when it is set
+// to an absolute path. Startup rejects a relative path before dispatch.
+func HomeOverride() (string, bool) {
+	value := os.Getenv(HomeEnv)
+	if value == "" || !filepath.IsAbs(value) {
+		return "", false
+	}
+	return filepath.Clean(value), true
+}
+
+// homeOverrideDir is HomeOverride with the test-time real-home guard applied.
+func homeOverrideDir() (string, bool, error) {
+	dir, ok := HomeOverride()
+	if !ok {
+		if os.Getenv(HomeEnv) != "" {
+			return "", true, fmt.Errorf("%s must be absolute", HomeEnv)
+		}
+		return "", false, nil
+	}
+	if err := ensureSafeForTest(dir); err != nil {
+		return "", true, err
+	}
+	return dir, true, nil
+}
+
 // S4 data-loss safeguard (2026-06-04 incident).
 //
 // Path resolution uses $HOME and XDG_* env vars. Under go test, a package that
@@ -31,24 +66,6 @@ var (
 	unsafeTestPathWarnMu   sync.Mutex
 	unsafeTestPathWarnSink io.Writer = os.Stderr
 )
-
-func setUnsafeTestPathWarnSink(w io.Writer) func() {
-	unsafeTestPathWarnMu.Lock()
-	prev := unsafeTestPathWarnSink
-	unsafeTestPathWarnSink = w
-	unsafeTestPathWarnMu.Unlock()
-	return func() {
-		unsafeTestPathWarnMu.Lock()
-		unsafeTestPathWarnSink = prev
-		unsafeTestPathWarnMu.Unlock()
-	}
-}
-
-func resetUnsafeTestPathWarnOnce() {
-	unsafeTestPathWarnMu.Lock()
-	unsafeTestPathWarnOnce = sync.Once{}
-	unsafeTestPathWarnMu.Unlock()
-}
 
 func homeDir() (string, error) {
 	home, err := os.UserHomeDir()
@@ -161,6 +178,17 @@ func ensureSafeForTest(resolved string) error {
 }
 
 func LegacyDir() (string, error) {
+	if dir, ok, err := homeOverrideDir(); ok {
+		return dir, err
+	}
+	return HomeLegacyDir()
+}
+
+// HomeLegacyDir is ~/.agent-deck whatever AGENT_DECK_HOME says: the legacy
+// root of the deck that runs without the override. Only for telling that
+// deck's files apart (dir-local config discovery); resolve paths with
+// LegacyDir.
+func HomeLegacyDir() (string, error) {
 	home, err := homeDir()
 	if err != nil {
 		return "", err
@@ -173,6 +201,13 @@ func LegacyDir() (string, error) {
 }
 
 func xdgDir(envName string, fallbackParts ...string) (string, error) {
+	if dir, ok, err := homeOverrideDir(); ok {
+		return dir, err
+	}
+	return ordinaryXDG(envName, fallbackParts...)
+}
+
+func ordinaryXDG(envName string, fallbackParts ...string) (string, error) {
 	if value := strings.TrimSpace(os.Getenv(envName)); value != "" {
 		if filepath.IsAbs(value) {
 			dir := filepath.Join(value, AppDirName)
@@ -226,6 +261,34 @@ func cleanLocal(name string) (string, error) {
 		return "", fmt.Errorf("path must be local: %q", name)
 	}
 	return cleaned, nil
+}
+
+// EffectiveConfigPathIn is EffectiveConfigPath for a process started with
+// XDG_CONFIG_HOME set to configHome ("" or a relative value counts as
+// unset, as xdgDir does) and HOME set to home, such as the update timer's
+// run: the XDG path when it exists, else the legacy one when that exists,
+// else the XDG path.
+func EffectiveConfigPathIn(name, configHome, home string) (string, error) {
+	base := filepath.Base(name)
+	dir := filepath.Join(home, ".config", AppDirName)
+	if v := strings.TrimSpace(configHome); v != "" && filepath.IsAbs(v) {
+		dir = filepath.Join(v, AppDirName)
+	}
+	xdgPath := filepath.Join(dir, base)
+	legacyPath := filepath.Join(home, ".agent-deck", base)
+	for _, p := range []string{xdgPath, legacyPath} {
+		if err := ensureSafeForTest(p); err != nil {
+			return "", err
+		}
+		ok, err := statExists(p)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return p, nil
+		}
+	}
+	return xdgPath, nil
 }
 
 func EffectiveConfigPath(name string) (string, error) {

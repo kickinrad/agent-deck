@@ -231,54 +231,6 @@ func TestNormalizeArgsIntegration(t *testing.T) {
 	}
 }
 
-func TestReorderArgsForFlagParsing_CmdAndGroup(t *testing.T) {
-	tests := []struct {
-		name     string
-		args     []string
-		expected []string
-	}{
-		{
-			name:     "flags already before positional",
-			args:     []string{"-c", "claude", "-g", "mygroup", "."},
-			expected: []string{"-c", "claude", "-g", "mygroup", "."},
-		},
-		{
-			name:     "path before flags gets moved to end",
-			args:     []string{".", "-c", "claude", "-g", "mygroup"},
-			expected: []string{"-c", "claude", "-g", "mygroup", "."},
-		},
-		{
-			name:     "mixed flags with --no-parent",
-			args:     []string{"-g", "mygroup", "-c", "claude", "--no-parent", "."},
-			expected: []string{"-g", "mygroup", "-c", "claude", "--no-parent", "."},
-		},
-		{
-			name:     "equals syntax for -c flag",
-			args:     []string{"-c=claude", "-g", "work", "."},
-			expected: []string{"-c=claude", "-g", "work", "."},
-		},
-		{
-			name:     "model flag keeps its value",
-			args:     []string{"-c", "codex", "--model", "gpt-5.5", "."},
-			expected: []string{"-c", "codex", "--model", "gpt-5.5", "."},
-		},
-		{
-			name:     "path before model flag gets moved to end",
-			args:     []string{".", "-c", "codex", "--model", "gpt-5.5"},
-			expected: []string{"-c", "codex", "--model", "gpt-5.5", "."},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := reorderArgsForFlagParsing(tt.args)
-			if !reflect.DeepEqual(result, tt.expected) {
-				t.Errorf("reorderArgsForFlagParsing(%v) = %v, want %v", tt.args, result, tt.expected)
-			}
-		})
-	}
-}
-
 func TestResolveSessionCommand(t *testing.T) {
 	tests := []struct {
 		name                      string
@@ -737,6 +689,17 @@ func TestErrorWithData_PreservesLargeExtraPayload(t *testing.T) {
 	}
 }
 
+// --json output is one indented document and one newline. Control characters
+// in a value stay escaped, so a session title cannot add lines to it.
+func TestPrintJSON_ExactBytes(t *testing.T) {
+	got := captureStdout(t, func() {
+		NewCLIOutput(true, false).Success("", map[string]string{"title": "a\r\nb\x1b[31m<c>"})
+	})
+	if want := "{\n  \"title\": \"a\\r\\nb\\u001b[31m\\u003cc\\u003e\"\n}\n"; got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+}
+
 // CodeQL go/index-out-of-bounds: a short mcp-proxy argument list must not
 // reach args[1].
 func TestMCPProxySocketArg_ShortArgsDoNotPanic(t *testing.T) {
@@ -747,5 +710,39 @@ func TestMCPProxySocketArg_ShortArgsDoNotPanic(t *testing.T) {
 	}
 	if got, ok := mcpProxySocketArg([]string{"mcp-proxy", "/tmp/s.sock"}); !ok || got != "/tmp/s.sock" {
 		t.Errorf("mcpProxySocketArg = %q, %v; want /tmp/s.sock, true", got, ok)
+	}
+}
+
+// Rewritten from the tests of the removed reorderArgsForFlagParsing: the
+// same argument shapes, checked against the production `add` flag set and
+// normalizeCreationArgs.
+func TestNormalizeCreationArgs_CmdAndGroup(t *testing.T) {
+	tests := []struct {
+		name              string
+		args              []string
+		cmd, group, model string
+		noParent          bool
+	}{
+		{"flags already before positional", []string{"-c", "claude", "-g", "mygroup", "."}, "claude", "mygroup", "", false},
+		{"path before flags", []string{".", "-c", "claude", "-g", "mygroup"}, "claude", "mygroup", "", false},
+		{"mixed flags with --no-parent", []string{"-g", "mygroup", "-c", "claude", "--no-parent", "."}, "claude", "mygroup", "", true},
+		{"equals syntax for -c flag", []string{"-c=claude", "-g", "work", "."}, "claude", "work", "", false},
+		{"model flag keeps its value", []string{"-c", "codex", "--model", "gpt-5.5", "."}, "codex", "", "gpt-5.5", false},
+		{"path before model flag", []string{".", "-c", "codex", "--model", "gpt-5.5"}, "codex", "", "gpt-5.5", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := parseCreationArgsForTest(t, "add", tt.args)
+			get := func(name string) string { return fs.Lookup(name).Value.String() }
+			if get("c") != tt.cmd || get("g") != tt.group || get("model") != tt.model {
+				t.Errorf("parsed c=%q g=%q model=%q, want c=%q g=%q model=%q", get("c"), get("g"), get("model"), tt.cmd, tt.group, tt.model)
+			}
+			if got := get("no-parent") == "true"; got != tt.noParent {
+				t.Errorf("no-parent=%v, want %v", got, tt.noParent)
+			}
+			if fs.NArg() != 1 || fs.Arg(0) != "." {
+				t.Errorf("positional args=%v, want [.]", fs.Args())
+			}
+		})
 	}
 }

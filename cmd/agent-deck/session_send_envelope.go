@@ -22,13 +22,13 @@ type sendTagInputs struct {
 }
 
 // tagSendMessage prepends the sender envelope to ordinary agent-to-agent
-// messages. Claude-to-Claude sends retain automatic reply routing; Pi sends
+// messages. Claude sends to Claude or Codex route replies automatically. Pi sends
 // carry source attribution so the receiver can explicitly send a result back.
 // The tag is applied before transport and length guards.
 //
-// Human shells, opt-outs, drafts, self-sends, commands, heartbeats and messages
-// already carrying an envelope are unchanged. Pi attribution is restricted to
-// Pi and Claude-compatible targets: never type an envelope into a shell.
+// Human shells, opt-outs, drafts, self-sends, commands, heartbeats are unchanged.
+// Codex must see the actual caller first even when the body quotes another
+// envelope. A queue worker delivers the already tagged message with enabled=false.
 func tagSendMessage(message string, in sendTagInputs) (string, bool) {
 	sender := strings.TrimSpace(in.senderID)
 	switch {
@@ -36,8 +36,14 @@ func tagSendMessage(message string, in sendTagInputs) (string, bool) {
 		!supportsSendAttribution(in.senderTool, in.targetTool),
 		isBareSlashCommand(message),
 		in.targetTool == "pi" && strings.HasPrefix(strings.TrimSpace(message), "!"),
-		session.IsConductorHeartbeatMessage(message),
-		session.HasSendEnvelope(message):
+		session.IsConductorHeartbeatMessage(message):
+		return message, false
+	}
+	if session.IsCodexCompatible(in.targetTool) {
+		if !validCodexSender(sender) {
+			return message, false
+		}
+	} else if session.HasSendEnvelope(message) {
 		return message, false
 	}
 	return session.SendEnvelope(sender) + "\n" + message, true
@@ -50,7 +56,7 @@ func supportsSendAttribution(senderTool, targetTool string) bool {
 	if senderTool == "pi" {
 		return targetTool == "pi" || session.IsClaudeCompatible(targetTool)
 	}
-	return session.IsClaudeCompatible(senderTool) && session.IsClaudeCompatible(targetTool)
+	return session.IsClaudeCompatible(senderTool) && (session.IsClaudeCompatible(targetTool) || session.IsCodexCompatible(targetTool))
 }
 
 // sendTagsEnabled resolves [send] tag_sends for one send; an unreadable
@@ -111,7 +117,24 @@ func ledgerDeliveryReason(sendErr error) string {
 // send: not a machine wake line (the daemon's nudges carry
 // session.MachineSendEnv, and are wake records already).
 func ledgerSendAllowed() bool {
-	return os.Getenv(session.MachineSendEnv) != "1"
+	return !machineWakeSend()
+}
+
+// unattendedSend reports whether this `session send` is one agent-deck runs
+// on a timer with nobody watching (the conductor heartbeat, the bridge
+// heartbeat, a standing order; session.UnattendedSendEnv). Its
+// --require-input-prompt guard covers only the typed leg, as a wake's does:
+// with send_transport = "auto" it takes the messaging socket, which joins
+// Claude's own queue and never reaches the input box or a dialog. Unlike a
+// wake it is still recorded as a send.
+func unattendedSend() bool {
+	return os.Getenv(session.UnattendedSendEnv) == "1"
+}
+
+// machineWakeSend reports whether this `session send` is a wake line
+// agent-deck itself runs (the daemon's nudges carry session.MachineSendEnv).
+func machineWakeSend() bool {
+	return os.Getenv(session.MachineSendEnv) == "1"
 }
 
 // launchKickoffTagInputs is what tagLaunchKickoff decides on.
@@ -142,7 +165,8 @@ type launchKickoffTagInputs struct {
 // every other exclusion is tagSendMessage's.
 func tagLaunchKickoff(message string, in launchKickoffTagInputs) (string, bool) {
 	sender := strings.TrimSpace(in.senderID)
-	if strings.TrimSpace(message) == "" || in.parent == nil || sender == "" || sender != in.parent.ID || !in.childReportsTurns || !session.IsClaudeCompatible(in.parent.Tool) {
+	if strings.TrimSpace(message) == "" || in.parent == nil || sender == "" || sender != in.parent.ID || !in.childReportsTurns ||
+		!session.IsClaudeCompatible(in.parent.Tool) || !session.IsClaudeCompatible(in.childTool) {
 		return message, false
 	}
 	return tagSendMessage(message, sendTagInputs{

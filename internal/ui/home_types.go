@@ -22,18 +22,35 @@ type deletedSessionEntry struct {
 }
 
 // Messages
+type initialCostTotals struct {
+	today     int64
+	yesterday int64
+	week      int64
+	lastWeek  int64
+	thisMonth int64
+	lastMonth int64
+	projected int64
+}
+
 type loadSessionsMsg struct {
-	loadSequence      uint64
-	loadWatcher       *StorageWatcher
-	watcherTicket     *storageLoadTicket
-	persistedSnapshot *statedb.RegistrySnapshotResult
-	instances         []*session.Instance
-	groups            []*session.GroupData
-	err               error
-	restoreState      *reloadState // Optional state to restore after reload
-	poolProxies       int          // Number of socket proxies started
-	poolError         error        // Pool initialization error
-	loadMtime         time.Time    // File mtime at load time (for external change detection)
+	loadSequence          uint64
+	loadWatcher           *StorageWatcher
+	watcherTicket         *storageLoadTicket
+	persistedSnapshot     *statedb.RegistrySnapshotResult
+	instances             []*session.Instance
+	groups                []*session.GroupData
+	err                   error
+	restoreState          *reloadState // Optional state to restore after reload
+	poolProxies           int          // Number of socket proxies started
+	poolError             error        // Pool initialization error
+	loadMtime             time.Time    // File mtime at load time (for external change detection)
+	initialCosts          *initialCostTotals
+	initialPreviewKey     string
+	initialPreviewContent string
+	initialPreviewPane    bool
+	initialPreviewErr     error
+	initialPreviewFetched bool
+	initialTriggers       *triggersPolledMsg
 }
 
 type sessionCreatedMsg struct {
@@ -89,6 +106,7 @@ type (
 type previewFetchedMsg struct {
 	previewKey string // cache key: sessionID or sessionID:windowIndex
 	content    string
+	fromPane   bool // true only for a live pane capture (not a stored fallback record)
 	err        error
 	started    time.Time // tui.preview stamp; zero unless timings are on
 }
@@ -135,6 +153,12 @@ type analyticsFetchedMsg struct {
 	err             error
 }
 
+// WebNoticeMsg is a notice from the web server for the footer (sent from
+// main.go via p.Send()), such as a failed-auth lock starting.
+type WebNoticeMsg struct {
+	Text string
+}
+
 // MaintenanceCompleteMsg is the exported type for sending from main.go via p.Send()
 type MaintenanceCompleteMsg struct {
 	Result session.MaintenanceResult
@@ -154,6 +178,78 @@ type remoteMoveResultMsg struct {
 	sessionID  string
 	groupPath  string
 	err        error
+}
+
+// sessionMoveDirection is which side of the local/remote boundary a session
+// move is crossing.
+type sessionMoveDirection int
+
+const (
+	moveSessionToRemote sessionMoveDirection = iota
+	moveSessionFromRemote
+)
+
+// sessionMoveIntent captures the selected session and destination while the
+// Shift+M move flow probes the source, asks about cancelling an active turn
+// or shell command, and runs the transfer.
+type sessionMoveIntent struct {
+	direction       sessionMoveDirection
+	remoteName      string
+	localSessionID  string
+	remoteSessionID string
+	title           string
+}
+
+func (m sessionMoveIntent) fromLabel() string {
+	if m.direction == moveSessionFromRemote {
+		return "remote " + m.remoteName
+	}
+	return "local"
+}
+
+func (m sessionMoveIntent) toLabel() string {
+	if m.direction == moveSessionToRemote {
+		return "remote " + m.remoteName
+	}
+	return "local"
+}
+
+func (m sessionMoveIntent) key() string {
+	if m.direction == moveSessionFromRemote {
+		return "from:" + m.remoteName + ":" + m.remoteSessionID
+	}
+	// Local moves are keyed by the source only: two moves of the same local
+	// session to different remotes must not run concurrently.
+	return "local:" + m.localSessionID
+}
+
+func (m sessionMoveIntent) same(other sessionMoveIntent) bool {
+	return m.direction == other.direction &&
+		m.remoteName == other.remoteName &&
+		m.localSessionID == other.localSessionID &&
+		m.remoteSessionID == other.remoteSessionID
+}
+
+type sessionMoveProbeMsg struct {
+	intent sessionMoveIntent
+	info   session.SessionTransferInfo
+	err    error
+}
+
+type sessionMoveResultMsg struct {
+	intent        sessionMoveIntent
+	result        *session.SessionTransferResult
+	err           error
+	notRegistered bool
+}
+
+// deferredMovePrompt is a busy confirmation or move warning that arrived while
+// another confirmation was open; it is presented after that dialog closes.
+type deferredMovePrompt struct {
+	kind    string // "busy" or "notice"
+	intent  sessionMoveIntent
+	info    session.SessionTransferInfo
+	message string
 }
 
 // remoteGroupResultMsg reports the outcome of an SSH-routed "create group"

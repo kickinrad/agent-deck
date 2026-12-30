@@ -1,9 +1,9 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
@@ -21,9 +21,14 @@ import (
 // message's real line count before it is safe to call this a success.
 type promptConsumeOutcome int
 
+// launchNoWaitInputWait bounds how long `launch -m --no-wait` waits for the
+// input gate to see the new agent's composer before it types the prompt.
+// It returns as soon as the composer shows; the gate refuses after it.
+const launchNoWaitInputWait = 30 * time.Second
+
 const (
 	// promptNotConsumed: the composer still shows unsent/foreign content, or
-	// never rendered at all. Caller may retry.
+	// never rendered at all.
 	promptNotConsumed promptConsumeOutcome = iota
 	// promptConsumed: composer is clear and, for a multi-line message, its
 	// paste marker declares at least as many lines as the message has.
@@ -38,59 +43,30 @@ const (
 	promptUnknown
 )
 
-// verifyPromptConsumedAfterLaunch observes whether claude actually consumed
-// the -m prompt after `agent-deck launch -m "..." --no-wait`.
-//
-// Bug (v1.7.64): the initial tmux send-keys + Enter occasionally races
-// claude's welcome-screen Enter handler, leaving the prompt typed in the
-// composer but never submitted. Session then sits in "waiting" forever. The
-// pre-existing launch path only granted 1.2s of verification (8×150ms),
-// which is far too short to observe and recover from that race on cold
-// starts with MCPs.
-//
-// Semantics:
-//  1. Poll the pane for up to maxWait. "Consumed" = composer rendered AND
-//     the message text is no longer visible in the input line.
-//  2. If still unconsumed, retry send-keys exactly once.
-//  3. Poll again for up to maxWait.
-//  4. If still unconsumed, emit a warning to `warn` and return.
-//
-// Never returns an error — this is best-effort verification layered on top
-// of the existing --no-wait contract.
-func verifyPromptConsumedAfterLaunch(
-	target sendRetryTarget,
-	message string,
-	maxWait, pollInterval time.Duration,
-	warn io.Writer,
-) {
-	verifyPromptConsumedAfterLaunchAttributed(target, "claude", message, false, maxWait, pollInterval, warn)
-}
-
 // launchPromptCheckApplies reports whether `launch --no-wait -m` runs the
 // prompt-consumed check for tool. The check reads the composer line that
-// send.CurrentComposerPrompt recognises: Claude's, and Codex's "›" cell, for
-// which it recovers a swallowed first Enter the same way. Those tools keep
-// it. A plain shell, Gemini, OpenCode, Pi or another custom CLI draws no such
-// line, so the check could only wait out both windows, type the message a
-// second time and warn about claude; their launch message is verified by the
-// arrival check of the initial send alone.
+// send.CurrentComposerPrompt recognises: Claude's, and Codex's "›" cell. A
+// plain shell, Gemini, OpenCode, Pi or another custom CLI draws no such line;
+// their launch message is verified by the arrival check of the initial send
+// alone.
 func launchPromptCheckApplies(tool string) bool {
 	return session.UsesClaudeDeliveryVerify(tool) || session.IsCodexCompatible(tool)
 }
 
 // launchPromptSendOptions is the sendRetryOptions of the `launch -m …
-// --no-wait` initial send. Its pre-send provenance comes from one capture
-// taken before typing (send.ProbeComposerBeforeSend), the probe the waited
-// launch path runs too: a composer free of a paste marker, and whether a
-// Claude prompt suggestion is shown, so the submit confirms our typed text
-// replaced it before pressing Enter. The same capture says whether the
-// composer was empty (send.ProbeComposer), the provenance that lets a send
-// that typed and could not submit report its leftover as verified.
+// --no-wait` initial send. Its pre-send provenance comes from one capture taken
+// before typing (send.ProbeComposer), the probe the waited launch path runs
+// too: a composer free of a paste marker, and whether a Claude prompt
+// suggestion is shown, so the submit confirms our typed text replaced it before
+// pressing Enter. The same capture says whether the composer was empty
+// (send.ProbeComposer), the provenance that lets a send that typed and could
+// not submit report its leftover as verified.
 func launchPromptSendOptions(target sendRetryTarget, tool string) sendRetryOptions {
 	probe := send.ProbeComposer(target.CapturePaneFresh, session.UsesClaudeDeliveryVerify(tool))
 	return sendRetryOptions{
 		maxRetries:                  8,
 		checkDelay:                  150 * time.Millisecond,
+		boxLook:                     5 * time.Second,
 		tool:                        tool,
 		composerPasteFreeBeforeSend: probe.PasteMarkerFree,
 		suggestionShownBeforeSend:   probe.SuggestionShown,
@@ -99,104 +75,70 @@ func launchPromptSendOptions(target sendRetryTarget, tool string) sendRetryOptio
 	}
 }
 
-// verifyPromptConsumedAfterLaunchAttributed is verifyPromptConsumedAfterLaunch
-// with the #1777 provenance made explicit. ownPasteMarker carries the caller's
-// pre-send observation that the composer held no "[Pasted text …]" marker
-// (launchPromptSendOptions, captured before the initial send): a marker seen
-// now can then only be the collapsed rendering of our own prompt. tool gates
-// the Claude prompt-suggestion rule of the retry, as on every other submit.
-//
-// This matters because the transport frames every multi-line body as a
-// bracketed paste (issue #1855), so Claude collapsing the launch prompt behind
-// a paste marker is the NORMAL outcome for a multi-line `launch -m`, not a
-// rare foreign-paste event. Without the provenance, the attribution gate reads
-// our own marker as a foreign draft and permanently withholds the one recovery
-// retry this function exists to make — the v1.7.64 swallowed-Enter race would
-// leave every multi-line prompt sitting unsubmitted.
-func verifyPromptConsumedAfterLaunchAttributed(
-	target sendRetryTarget,
-	tool string,
-	message string,
-	ownPasteMarker bool,
-	maxWait, pollInterval time.Duration,
-	warn io.Writer,
-) {
+// sendLaunchPromptNoWait types the `launch -m --no-wait` prompt. Every key
+// goes through the input gate (send.Gated): one pinned pane, judged
+// immediately before each batch. No readiness wait ran, so it first waits,
+// up to inputWait, for the gate to see the agent's composer: a blank or
+// booting pane, or a startup dialog, gets no keys (PR #3619). It returns the
+// gated target and the options, which the verify pass reuses.
+func sendLaunchPromptNoWait(target sendRetryTarget, tool, message string, inputWait time.Duration) (sendRetryTarget, sendRetryOptions, error) {
+	gated := session.GatedPane(target, tool)
+	gated.AwaitInput(inputWait, 200*time.Millisecond)
+	opts := launchPromptSendOptions(gated, tool)
+	_, err := sendWithRetryTarget(gated, message, skipClaudeDeliveryVerify(tool), opts)
+	return gated, opts, err
+}
+
+// launchPromptNotConfirmed: the prompt got its Enter and nothing shows that the
+// agent took it.
+const launchPromptNotConfirmed = "warning: launch prompt: Enter was pressed, but the message is not confirmed. Look at the session before you send it again"
+
+// addMessageWarningJSON puts a warning of `launch -m` or `session start -m` into
+// their --json output, and, as message_delivery, what it says about the message, in
+// the words of `session send`. It reports false when the message is not confirmed.
+func addMessageWarningJSON(data map[string]interface{}, warning string) (confirmed bool) {
+	warning = strings.TrimSpace(warning)
+	if warning != "" {
+		data["warning"] = warning
+	}
+	switch {
+	case strings.Contains(warning, "not submitted"):
+		data["message_delivery"] = deliveryTypedNotSubmitted
+	case strings.Contains(warning, "Enter was pressed"), strings.Contains(warning, "prompt truncated"):
+		data["message_delivery"] = deliveryUnverified
+	default:
+		return true
+	}
+	return false
+}
+
+// verifyPromptConsumedAfterLaunch looks, for up to maxWait, whether the launch
+// prompt was consumed, and warns when that did not show. It presses no key: the
+// prompt got its one Enter from sendLaunchPromptNoWait.
+func verifyPromptConsumedAfterLaunch(target sendRetryTarget, message string, maxWait, pollInterval time.Duration, warn io.Writer) {
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
-	case promptConsumed:
-		return
 	case promptTruncated:
 		warnTruncated(warn)
-		return
 	case promptUnknown:
 		warnUnknown(warn)
-		return
-	}
-	// The retry types the message and presses Enter, so it submits whatever
-	// the composer holds at that moment. If that is content agent-deck cannot
-	// attribute — a materialized autosuggestion, an operator draft — the
-	// retry would submit it with our prompt appended (#1777). Withhold it and
-	// let the warning below surface the unconsumed prompt instead.
-	attrib := send.EnterAttribution{Message: message, OwnPasteMarker: ownPasteMarker}
-	capture := send.CaptureOutcome(target.CapturePaneFresh())
-	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
-		if warn != nil {
-			fmt.Fprintln(warn, "warning: launch prompt not consumed and the composer holds unattributable content; skipping the retry so nothing unauthored is submitted")
-		}
-		return
-	}
-	if ownPasteMarker && capture.OK && send.ComposerHoldsPasteMarker(capture.Raw, tmux.StripANSI) {
-		// The composer holds our own collapsed paste marker: the body already
-		// arrived and only the Enter was lost. A bare Enter is the whole
-		// recovery — retyping the message would append a second copy of the
-		// prompt behind the marker and submit both.
-		_ = target.SendEnter()
-	} else {
-		// Typing replaces a prompt suggestion; with one shown, Enter follows
-		// only once the composer holds our message instead of it. The
-		// capture above is the composer-empty provenance: if the submit is
-		// refused after typing, the warning says what the input box holds.
-		// Nothing is ever deleted.
-		probe := send.ProbeComposer(func() (string, error) {
-			if !capture.OK {
-				return "", fmt.Errorf("capture before the launch prompt retry: %w", capture.Err)
-			}
-			return capture.Raw, nil
-		}, session.UsesClaudeDeliveryVerify(tool))
-		_, err := send.TypeAndSubmitReport(target, message, 0, probe.SuggestionShown, probe.ComposerEmpty, probe.FullBody)
-		// The retry's own verdict says what it left in the input box, so
-		// it is reported here, not polled.
-		var notSubmitted *send.NotSubmittedError
-		if errors.As(err, &notSubmitted) {
-			if warn != nil {
-				fmt.Fprintf(warn, "warning: launch prompt may not have been consumed by claude after retry: the retry was not submitted (%v); %s\n", notSubmitted.Cause, notSubmitted.Observed.Describe())
-			}
-			return
-		}
-		if err != nil {
-			residue := send.ObserveComposer(target, message, "", probe.FullBody, tmux.StripANSI, probe.ComposerEmpty)
-			if residue.State == send.ComposerLeft {
-				residue.Verified = false
-				residue.Reason = "the retry failed after typing may have begun"
-			}
-			if warn != nil {
-				fmt.Fprintf(warn, "warning: launch prompt may not have been consumed by claude after retry: the retry failed to send (%v); %s\n", err, residue.Describe())
-			}
-			return
+	case promptNotConsumed:
+		raw, err := target.CapturePaneFresh()
+		switch {
+		case warn == nil:
+		case !gatePressedEnter(target):
+			fmt.Fprintln(warn, "warning: launch prompt not submitted: no Enter was pressed for it. Look at the session before you send it again")
+		case err == nil && (send.ComposerHoldsUnsentMessage(raw, message, tmux.StripANSI) || send.ComposerHoldsPasteMarker(raw, tmux.StripANSI) || stillInBox(target, tmux.StripANSI(raw), message)):
+			fmt.Fprintf(warn, "warning: launch prompt: %v\n", errEnterNotConfirmed)
+		default:
+			fmt.Fprintln(warn, launchPromptNotConfirmed)
 		}
 	}
-	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
-	case promptConsumed:
-		return
-	case promptTruncated:
-		warnTruncated(warn)
-		return
-	case promptUnknown:
-		warnUnknown(warn)
-		return
-	}
-	if warn != nil {
-		fmt.Fprintln(warn, "warning: launch prompt may not have been consumed by claude after retry; session may still be on the welcome screen")
-	}
+}
+
+// stillInBox reports the message in the input box of target's program.
+func stillInBox(target sendRetryTarget, content, message string) bool {
+	gate := inputGateOf(target)
+	return gate != nil && send.BoxStillHolds(gate.Tool(), content, message)
 }
 
 // warnTruncated reports issue #2079's truncated-paste outcome: the composer
@@ -214,7 +156,7 @@ func warnTruncated(warn io.Writer) {
 // message that expects one. Must never be reported as success.
 func warnUnknown(warn io.Writer) {
 	if warn != nil {
-		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: composer appears clear but no paste marker was visible to confirm the message arrived intact")
+		fmt.Fprintln(warn, "warning: launch prompt: Enter was pressed, but the message is not confirmed: the input box is clear, but no paste marker showed that it arrived whole. Look at the session before you send it again")
 	}
 }
 
@@ -260,7 +202,7 @@ func pollPromptConsumed(target sendRetryTarget, message string, maxWait, pollInt
 	for {
 		if raw, err := target.CapturePaneFresh(); err == nil {
 			content := tmux.StripANSI(raw)
-			if send.HasCurrentComposerPrompt(content) && !send.ComposerHasDraft(raw, tmux.StripANSI) {
+			if send.HasCurrentComposerPrompt(content) && !send.ComposerHasDraft(raw, tmux.StripANSI) && !stillInBox(target, content, message) {
 				if expectedBreaks == 0 {
 					return promptConsumed
 				}

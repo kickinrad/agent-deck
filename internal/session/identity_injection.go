@@ -21,7 +21,10 @@
 //	codex   -c developer_instructions="<block as a TOML basic string>"
 //	        (an operator's configured developer_instructions is merged in
 //	        first; model_instructions_file would REPLACE the base prompt and
-//	        is deliberately not used)
+//	        is deliberately not used). Locally, identity_append_file and
+//	        instruction-file text stay off the command line by default: the
+//	        value carries a line pointing at the 0600 file instead
+//	        ([launch] codex_identity_append, codexPointerBlock)
 //	pi      --append-system-prompt <file>
 //	gemini  --include-directories <dir>   (the dir holds GEMINI.md; loaded
 //	        as hierarchical project memory alongside the project's own)
@@ -61,6 +64,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
+	"unicode/utf8"
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/BurntSushi/toml"
@@ -94,6 +100,213 @@ func fanoutHintEnabled() bool {
 // per step", which compounds at every level.
 func (i *Instance) fanoutHintApplies() bool {
 	return i != nil && IsClaudeCompatible(i.Tool) && fanoutHintEnabled()
+}
+
+const (
+	// identityAppendMaxBytes caps [launch] identity_append_file content read
+	// into the identity block. Larger files are truncated cleanly at a UTF-8
+	// boundary with identityAppendTruncatedNote appended.
+	identityAppendMaxBytes      = 8 << 10
+	identityAppendTruncatedNote = "[truncated: identity_append_file exceeded 8 KiB limit]\n"
+)
+
+var (
+	identityAppendWarnedMu sync.Mutex
+	identityAppendWarned   = map[string]struct{}{}
+)
+
+func identityAppendConfigured() bool {
+	cfg, _ := LoadUserConfig()
+	return cfg != nil && strings.TrimSpace(cfg.Launch.IdentityAppendFile) != ""
+}
+
+func warnIdentityAppendOnce(path, reason string) {
+	identityAppendWarnedMu.Lock()
+	if _, already := identityAppendWarned[path]; already {
+		identityAppendWarnedMu.Unlock()
+		return
+	}
+	identityAppendWarned[path] = struct{}{}
+	identityAppendWarnedMu.Unlock()
+	sessionLog.Warn("identity_append_file_unreadable",
+		slog.String("path", path),
+		slog.String("error", reason))
+}
+
+func clearIdentityAppendWarned(path string) {
+	identityAppendWarnedMu.Lock()
+	delete(identityAppendWarned, path)
+	identityAppendWarnedMu.Unlock()
+}
+
+// trimIncompleteTrailingUTF8 trims an incomplete UTF-8 rune split by a fixed
+// byte cap, without hiding genuine invalid UTF-8 bytes earlier in b.
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	// Walk back at most utf8.UTFMax-1 continuation bytes (10xxxxxx) to find
+	// the leading byte of the trailing sequence.
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && (b[start]&0xc0) == 0x80 {
+		start--
+	}
+	if !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
+}
+
+// expandIdentityAppendPath expands a leading "~" / "~/" prefix and verifies
+// that the resulting path is absolute and free of control characters. Relative
+// paths and environment-variable references are rejected so the file read never
+// depends on the launching process's working directory or ambient environment.
+func expandIdentityAppendPath(raw string) (string, error) {
+	if strings.ContainsFunc(raw, isInstructionsControlRune) {
+		return "", fmt.Errorf("path contains control characters")
+	}
+	p := raw
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve home directory")
+		}
+		if p == "~" {
+			p = home
+		} else {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("path must be absolute (or start with ~/)")
+	}
+	return filepath.Clean(p), nil
+}
+
+// readIdentityAppendFile reads [launch] identity_append_file from the local
+// host (absolute path or ~/... only), enforcing the 8 KiB cap and plain-text
+// sanitization. Missing, relative, non-regular, or unreadable files warn once
+// per path and return ok=false so launches never fail.
+func readIdentityAppendFile() (text, path string, ok bool) {
+	cfg, _ := LoadUserConfig()
+	if cfg == nil {
+		return "", "", false
+	}
+	raw := strings.TrimSpace(cfg.Launch.IdentityAppendFile)
+	if raw == "" {
+		return "", "", false
+	}
+	expanded, err := expandIdentityAppendPath(raw)
+	if err != nil {
+		warnIdentityAppendOnce(raw, err.Error())
+		return "", "", false
+	}
+	path = expanded
+	st, err := os.Stat(path)
+	if err != nil {
+		warnIdentityAppendOnce(path, instructionsOpenReason(err))
+		return "", "", false
+	}
+	if !st.Mode().IsRegular() {
+		warnIdentityAppendOnce(path, "not a regular file")
+		return "", "", false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- operator-configured absolute local path, read only
+	if err != nil {
+		warnIdentityAppendOnce(path, instructionsOpenReason(err))
+		return "", "", false
+	}
+	defer f.Close()
+	if st, err = f.Stat(); err != nil {
+		warnIdentityAppendOnce(path, "cannot stat the file")
+		return "", "", false
+	}
+	if !st.Mode().IsRegular() {
+		warnIdentityAppendOnce(path, "not a regular file")
+		return "", "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, identityAppendMaxBytes+1))
+	if err != nil {
+		warnIdentityAppendOnce(path, "read failed")
+		return "", "", false
+	}
+	truncated := len(data) > identityAppendMaxBytes
+	if truncated {
+		data = trimIncompleteTrailingUTF8(data[:identityAppendMaxBytes])
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		warnIdentityAppendOnce(path, "not UTF-8 text")
+		return "", "", false
+	}
+	clearIdentityAppendWarned(path)
+	text = sanitizeInstructionsText(string(data))
+	if strings.TrimSpace(text) == "" && !truncated {
+		return "", path, false
+	}
+	if truncated {
+		text += identityAppendTruncatedNote
+	}
+	return text, path, true
+}
+
+func identityAppendText() string {
+	text, _, ok := readIdentityAppendFile()
+	if !ok {
+		return ""
+	}
+	return text
+}
+
+// fitIdentityAppendForBudget appends identity_append_file content onto base
+// while respecting inline launch budgets (SSH, sandbox, local Codex). When the
+// full file would push base + append over the inline cap, the appended text is
+// trimmed cleanly at a UTF-8 boundary (or replaced with a one-line omission
+// note) and logged as a warning, so the base identity block is never silently
+// dropped.
+func fitIdentityAppendForBudget(base, appendText, path string, budget identityBudget, existing, instanceID string) string {
+	full := base + "\n" + appendText
+	if budget == budgetFile || budget.fits(full, existing) {
+		return full
+	}
+	note := fmt.Sprintf("[truncated: identity_append_file trimmed to fit inline launch budget; full file on controller host: %s]\n", identityField(path))
+	// Binary search for the longest UTF-8-safe prefix of appendText that fits
+	// alongside base and the inline truncation note.
+	lo, hi := 0, len(appendText)
+	best := ""
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		prefix := string(trimIncompleteTrailingUTF8([]byte(appendText[:mid])))
+		trimmed := strings.TrimRight(prefix, "\n")
+		var candidate string
+		if trimmed == "" {
+			candidate = base + "\n" + note
+		} else {
+			candidate = base + "\n" + trimmed + "\n" + note
+		}
+		if budget.fits(candidate, existing) {
+			best = candidate
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best != "" {
+		sessionLog.Warn("identity_append_file_inline_truncated",
+			slog.String("instance_id", instanceID),
+			slog.String("path", path),
+			slog.Int("original_bytes", len(appendText)))
+		return best
+	}
+	omitted := fmt.Sprintf("[omitted: identity_append_file exceeded inline launch budget; read %s on controller host]\n", identityField(path))
+	sessionLog.Warn("identity_append_file_inline_omitted",
+		slog.String("instance_id", instanceID),
+		slog.String("path", path),
+		slog.Int("original_bytes", len(appendText)))
+	if budget.fits(base+"\n"+omitted, existing) {
+		return base + "\n" + omitted
+	}
+	return base
 }
 
 // identityPrecedenceNote ends every identity block that carries guidance
@@ -230,13 +443,20 @@ const identityInlineMaxBytes = 8 << 10
 // ok=false when injection is off or the encoded block alone exceeds
 // identityInlineMaxBytes. It writes nothing.
 func (i *Instance) identityRemoteText() (string, bool) {
-	if !i.identityInjectionEnabled() {
+	if !i.identityInjectionEnabled() || i.RemoteCodexIdentityFile() {
 		return "", false
 	}
 	// Instruction files (#3206) are fitted into the inline budget here, file
 	// by file; without them this is BuildContextPromptForLevel(level).
 	level, _ := i.EffectiveContextLevel()
-	text, _ := i.contextBlock(level, i.spawnBudget(), i.codexBudgetExisting())
+	var text string
+	if i.identityRunsElsewhere() && IsCodexCompatible(i.Tool) && !i.inlineSSHIdentity() {
+		// In private mode never re-read operator files here. An unreadable
+		// append file could become readable between the check and render.
+		text = i.buildBaseContextPromptForLevel(level)
+	} else {
+		text, _ = i.contextBlock(level, i.spawnBudget(), i.codexBudgetExisting())
+	}
 	if n := len(identityPrintfArg(text)); n > identityInlineMaxBytes {
 		sessionLog.Warn("identity_remote_block_too_large",
 			slog.String("instance_id", i.ID),
@@ -382,6 +602,14 @@ func (i *Instance) IdentityFilePath() (string, error) {
 // (LOCKED DECISION 3: under ~40 lines) — it is a pointer to the CLI, not a
 // manual; the agent-deck skill and `agent-deck --help` carry the rest.
 func (i *Instance) BuildIdentityPrompt() string {
+	base := i.buildBaseIdentityPrompt()
+	if extra := identityAppendText(); extra != "" {
+		return base + "\n" + extra
+	}
+	return base
+}
+
+func (i *Instance) buildBaseIdentityPrompt() string {
 	profile := sessionProfileEnvValue()
 	if strings.TrimSpace(profile) == "" {
 		profile = DefaultProfile
@@ -490,6 +718,14 @@ func (i *Instance) IdentityCarriesSentinel() bool {
 // the harness to know who it is without spending the full ~40-line budget
 // on it. Pure, like BuildIdentityPrompt, and never longer than it.
 func (i *Instance) BuildPrimerPrompt() string {
+	base := i.buildBasePrimerPrompt()
+	if extra := identityAppendText(); extra != "" {
+		return base + "\n" + extra
+	}
+	return base
+}
+
+func (i *Instance) buildBasePrimerPrompt() string {
 	var b strings.Builder
 	b.WriteString("# agent-deck session (primer)\n")
 	b.WriteString("You are running inside agent-deck, a terminal session manager for AI coding agents.\n")
@@ -507,6 +743,15 @@ func (i *Instance) BuildPrimerPrompt() string {
 	b.WriteString("Run `agent-deck session current --json` for the full record and CLI reference.\n")
 	fmt.Fprintf(&b, "It is at $%s and is regenerated on every start/restart.\n", IdentityFileEnv)
 	return b.String()
+}
+
+func (i *Instance) buildBaseContextPromptForLevel(level string) string {
+	switch level {
+	case ContextLevelPrimer:
+		return i.buildBasePrimerPrompt()
+	default:
+		return i.buildBaseIdentityPrompt()
+	}
 }
 
 // BuildContextPromptForLevel renders the block for the given resolved
@@ -670,11 +915,12 @@ func (i *Instance) ensureIdentityFile() (dir, file string, ok bool) {
 			names = append(names, filepath.Join(copilotIdentitySubdir, copilotIdentityFileName))
 		}
 	}
-	// With instruction files (#3206) the block carries their text, so the
-	// copies are owner-only and never more readable than a private source
-	// file; without them the mode is 0644 as before.
+	// With instruction files (#3206) or [launch] identity_append_file the block
+	// carries user-supplied file text, so the copies are owner-only and never
+	// more readable than a private source file; without them the mode is 0644
+	// as before.
 	perm := os.FileMode(0o644)
-	if len(i.InstructionsFiles) > 0 {
+	if len(i.InstructionsFiles) > 0 || identityAppendConfigured() {
 		perm = 0o600
 	}
 	for _, name := range names {
@@ -699,6 +945,9 @@ func (i *Instance) ensureIdentityFile() (dir, file string, ok bool) {
 // piece every tool gets, including custom `--cmd` commands. For SSH and
 // sandboxed spawns it writes the file where the harness runs first.
 func (i *Instance) identityEnvExport() string {
+	if i.RemoteCodexIdentityFile() {
+		return i.remoteCodexExport()
+	}
 	if i.identityRunsElsewhere() {
 		text, ok := i.identityRemoteText()
 		if !ok {
@@ -736,18 +985,53 @@ func (i *Instance) claudeIdentityFlag() string {
 	return "--append-system-prompt-file " + shellescape.Quote(file)
 }
 
-// codexIdentityFlag returns the codex `-c developer_instructions=...`
-// override (leading space) or "". codexIdentityOverride documents the value.
-func (i *Instance) codexIdentityFlag(codexHome, projectPath string) string {
-	value, ok := i.codexIdentityOverride(codexHome, projectPath)
-	if !ok {
-		return ""
+const (
+	codexOverrideRead = "if ! IFS= read -r _ad_codex_override < "
+	codexWriteFailure = "{ echo 'agent-deck: cannot write Codex instructions file' >&2; exit 1; }"
+)
+
+// withLaunchIdentity keeps the read after all env layers (including one-shot
+// secret loads) and before the final NAME=value assignments. An init script
+// may contain semicolons, so a failed read must explicitly stop the shell.
+// Tracing (set -x) is switched off directly before the read so instruction
+// text is never echoed to stderr or the pane.
+func (i *Instance) withLaunchIdentity(tool, codexHome, prelude, command, suffix string) string {
+	args := i.identityNativeArgs(tool, codexHome)
+	inline := prelude + command
+	for _, arg := range args {
+		inline += " " + shellescape.Quote(arg)
 	}
-	return " -c " + shellescape.Quote(value)
+	inline += suffix
+	if tool != "codex" {
+		return inline
+	}
+	i.codexLaunch = codexLaunchState{}
+	if i.identityRunsElsewhere() {
+		return inline
+	}
+	if len(args) != 2 || args[0] != "-c" || i.codexLaunchFits(inline) {
+		pruneLaunchEnvKind(i.ID, launchEnvKindCodex)
+		i.codexLaunch = codexLaunchState{prelude: prelude, raw: inline}
+		return inline
+	}
+
+	path, err := writeLaunchEnvFile(i.ID, launchEnvKindCodex, args[1])
+	if err != nil {
+		sessionLog.Warn("codex_override_stage_failed", slog.Int("bytes", len(args[1])), slog.Any("error", err))
+		staged := prelude + codexWriteFailure + " && " + command + suffix
+		i.codexLaunch = codexLaunchState{prelude: prelude, raw: staged}
+		return staged
+	}
+	// The TOML override is one line. Read it as data, never source it.
+	read := `{ set +x; } 2>/dev/null && ` + codexOverrideRead + shellescape.Quote(path) +
+		` || [ -z "$_ad_codex_override" ]; then echo 'agent-deck: Codex instructions file missing, unreadable or empty' >&2; exit 1; fi && `
+	staged := prelude + read + command + ` -c "$_ad_codex_override"` + suffix
+	i.codexLaunch = codexLaunchState{prelude: prelude, raw: staged}
+	return staged
 }
 
 // codexIdentityOverride builds the `developer_instructions=<toml string>`
-// config override for codex. The block is inlined as a TOML basic string
+// config override for codex. The block is encoded as a TOML basic string
 // (every byte escaped losslessly; see tomlBasicString), never read through a
 // shell pipeline, so titles or paths containing quotes, backticks or newlines
 // cannot terminate the literal or reach the shell unquoted.
@@ -766,8 +1050,14 @@ func (i *Instance) codexIdentityFlag(codexHome, projectPath string) string {
 // documentation/HARNESS_IDENTITY.md; opt out per session with --no-identity).
 // A sandbox mounts this host's codex home, so it merges as a local spawn does.
 func (i *Instance) codexIdentityOverride(codexHome, projectPath string) (string, bool) {
-	var merged, text string
-	if i.identityRunsElsewhere() {
+	var merged, text, file string
+	if i.RemoteCodexIdentityFile() {
+		level, _ := i.EffectiveContextLevel()
+		merged = i.buildBaseContextPromptForLevel(level) + codexIdentityPointerLine("the file named by $"+IdentityFileEnv)
+		if i.IsSSH() {
+			return i.codexRemoteOverrideWithinBudget("", merged)
+		}
+	} else if i.identityRunsElsewhere() {
 		var ok bool
 		text, ok = i.identityRemoteText()
 		if !ok {
@@ -778,7 +1068,8 @@ func (i *Instance) codexIdentityOverride(codexHome, projectPath string) (string,
 			return i.codexRemoteOverrideWithinBudget(text, merged)
 		}
 	} else {
-		_, file, ok := i.ensureIdentityFile()
+		var ok bool
+		_, file, ok = i.ensureIdentityFile()
 		if !ok {
 			return "", false
 		}
@@ -797,14 +1088,21 @@ func (i *Instance) codexIdentityOverride(codexHome, projectPath string) (string,
 	if !found {
 		existing = ""
 	}
-	if !i.identityRunsElsewhere() && len(i.InstructionsFiles) > 0 {
-		// The file carries every instruction file in full; the inline
-		// override fits them into codex's budget together with the
-		// configured developer_instructions it is merged with, a pointer
-		// line standing in for each one that does not fit (#3206; #3215
-		// review R-2).
+	if !i.identityRunsElsewhere() && (len(i.InstructionsFiles) > 0 || identityAppendConfigured()) {
 		level, _ := i.EffectiveContextLevel()
-		merged, _ = i.contextBlock(level, budgetCodexLocal, existing)
+		if codexIdentityAppendMode() == CodexIdentityAppendPointer {
+			// The file (0600) carries identity_append_file and instruction
+			// files in full. Their text stays off the command line, where
+			// ps and /proc/<pid>/cmdline would show it to every user of the
+			// host: the override is the base block plus a line pointing at
+			// the file.
+			merged = i.codexPointerBlock(level, file, merged)
+		} else {
+			// The inline override fits them into codex's budget together
+			// with the configured developer_instructions it is merged with
+			// (#3206; #3215 review R-2).
+			merged, _ = i.contextBlock(level, budgetCodexLocal, existing)
+		}
 	}
 	if existing != "" {
 		merged = existing + "\n\n" + merged
@@ -815,6 +1113,41 @@ func (i *Instance) codexIdentityOverride(codexHome, projectPath string) (string,
 		return i.codexRemoteOverrideWithinBudget(text, merged)
 	}
 	return "developer_instructions=" + identityTOMLString(merged), true
+}
+
+// codexIdentityAppendMode is [launch] codex_identity_append, resolved:
+// CodexIdentityAppendPointer unless the operator chose inline.
+func codexIdentityAppendMode() string {
+	cfg, _ := LoadUserConfig()
+	if cfg == nil {
+		return CodexIdentityAppendPointer
+	}
+	return cfg.Launch.GetCodexIdentityAppend()
+}
+
+// codexIdentityPointerLine is the line that stands in, in a local codex's
+// inline override, for the identity_append_file and instruction-file text
+// the identity file holds.
+func codexIdentityPointerLine(file string) string {
+	return "\n## Operator instructions\n" +
+		"Your operator's standing instructions for this session (identity_append_file and/or session instruction files) are kept off the command line. " +
+		"Read " + identityField(file) + " (owner-only, rewritten at every start/restart) before you start work, and follow it as part of these instructions.\n"
+}
+
+// codexPointerBlock is the local codex override's block in pointer mode:
+// the base block at level plus codexIdentityPointerLine. fileText is what the
+// identity file holds; when it is only the base block (the append file is
+// unreadable and there are no instruction files) there is nothing to point
+// at and the base block is returned alone. The pointer is never dropped to
+// save room next to a large configured developer_instructions: the session
+// would then run without knowing it has operator instructions, and the few
+// hundred bytes fit in what identityInlineMaxBytes leaves of tmux's limit.
+func (i *Instance) codexPointerBlock(level, file, fileText string) string {
+	base := i.buildBaseContextPromptForLevel(level)
+	if fileText == base {
+		return base
+	}
+	return base + codexIdentityPointerLine(file)
 }
 
 // codexRemoteOverrideWithinBudget returns the override for an SSH/sandboxed

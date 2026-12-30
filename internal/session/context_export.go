@@ -16,9 +16,10 @@ import (
 )
 
 // ContextExportOptions bounds a read-only context export. SessionID may be
-// supplied for Pi; when empty, ExportContext reads the exact ID from Pi's
-// instance-scoped session header. A zero MaxBytes uses DefaultHandoffMaxChars
-// (a byte budget, despite the historical field name).
+// supplied for Pi or checked against Antigravity's bound conversation.
+// An empty Pi ID is resolved from the instance-scoped session header.
+// A zero MaxBytes uses DefaultHandoffMaxChars (a byte budget, despite the
+// historical field name).
 type ContextExportOptions struct {
 	SessionID string
 	MaxBytes  int
@@ -51,8 +52,8 @@ type ContextArtifact struct {
 	Truncated     bool   `json:"truncated"`
 }
 
-// ContextManifest is the common, serializable contract for Claude, Codex and
-// Pi read-only exports. A native export retains the source artifact format;
+// ContextManifest is the common, serializable contract for read-only
+// context exports. A native export retains the source artifact format;
 // callers performing a cross-harness handoff must label it transferred rather
 // than presenting it as native resume.
 type ContextManifest struct {
@@ -73,35 +74,6 @@ type ContextExport struct {
 	// cross-harness adapter. It is intentionally private so native callers
 	// cannot relabel a raw export without projection/preflight.
 	portable bool
-}
-
-// MarkContextTransferred returns a copy labelled for cross-harness delivery.
-// It never changes the source export or writes a target artifact. The explicit
-// label prevents a prompt/context handoff from being represented as native
-// resume continuity.
-func MarkContextTransferred(export *ContextExport, targetTool string) (*ContextExport, error) {
-	if export == nil {
-		return nil, fmt.Errorf("context export is nil")
-	}
-	targetTool = strings.TrimSpace(targetTool)
-	if targetTool == "" {
-		return nil, fmt.Errorf("target tool is empty")
-	}
-	copyExport := *export
-	copyExport.Manifest = export.Manifest
-	copyExport.Manifest.TargetTool = targetTool
-	copyExport.Manifest.Continuity = "transferred"
-	copyExport.Manifest.LossDisclosure = append([]string(nil), export.Manifest.LossDisclosure...)
-	copyExport.Manifest.LossDisclosure = append(copyExport.Manifest.LossDisclosure,
-		fmt.Sprintf("cross-harness transfer to %s is context-only; native session state is not resumed", targetTool))
-	copyExport.Payload = append([]byte(nil), export.Payload...)
-	return &copyExport, nil
-}
-
-// ExportContext dispatches to an exact-ID, read-only adapter. It never scans
-// for the newest file: an absent or colliding ID is an error.
-func ExportContext(inst *Instance, opts ContextExportOptions) (*ContextExport, error) {
-	return exportContext(inst, opts, false)
 }
 
 // ExportPortableContext is the cross-harness-only export adapter. Unlike the
@@ -131,6 +103,8 @@ func exportContext(inst *Instance, opts ContextExportOptions, portable bool) (*C
 			}
 		}
 		return exportPiContext(inst, sessionID, opts.MaxBytes, portable)
+	case inst.Tool == "antigravity" || inst.Tool == "agy":
+		return exportAntigravityContext(inst, opts.SessionID, opts.MaxBytes, portable)
 	default:
 		return nil, fmt.Errorf("context export is unsupported for tool %q", inst.Tool)
 	}
@@ -198,14 +172,6 @@ func exportCodexContext(inst *Instance, maxBytes int, portable bool) (*ContextEx
 	}, "codex-rollout-jsonl", "native", maxBytes, inst.CodexSessionID, portable)
 }
 
-// ExportPiContext exports the persisted exact Pi document, or one uniquely
-// validated document in inst.ID's private directory, and requires its header
-// ID to equal sessionID. Pi's branch-aware JSONL format is retained as source
-// bytes; the adapter does not select a newest file or infer identity from mtime.
-func ExportPiContext(inst *Instance, sessionID string, maxBytes int) (*ContextExport, error) {
-	return exportPiContext(inst, sessionID, maxBytes, false)
-}
-
 func exportPiContext(inst *Instance, sessionID string, maxBytes int, portable bool) (*ContextExport, error) {
 	if inst == nil || inst.Tool != "pi" {
 		return nil, fmt.Errorf("Pi context export requires a Pi session")
@@ -228,45 +194,6 @@ func exportPiContext(inst *Instance, sessionID string, maxBytes int, portable bo
 	return exportContextArtifact(path, ContextSourceIdentity{
 		InstanceID: inst.ID, Tool: inst.Tool, SessionID: sessionID, Account: inst.Account, ProjectPath: inst.ProjectPath, WorkingDir: inst.EffectiveWorkingDir(), Title: inst.Title, GroupPath: inst.GroupPath,
 	}, "pi-session-jsonl", "native", maxBytes, sessionID, portable)
-}
-
-// canonicalClaudeExactTranscriptPath returns the one account-bound location
-// which may prove a Claude session's source bytes. In particular, an exact
-// native ID is not globally unique across accounts: a prior migration can
-// legitimately leave the same ID in both homes. Looking in every configured
-// home would therefore make retries ambiguous, or worse, let a missing source
-// account borrow another account's transcript.
-//
-// Claude keys its project directory from the actual launch cwd. For multi-repo
-// sessions that is EffectiveWorkingDir, not the display ProjectPath. Do not
-// fall back to ProjectPath when they differ: that would turn a neighbouring
-// project's exact-ID artifact into source evidence. All existing path
-// components are also required to be real directories/files; a symlinked
-// account/project/artifact path is refused rather than followed.
-func canonicalClaudeExactTranscriptPath(inst *Instance) (string, error) {
-	if inst == nil {
-		return "", fmt.Errorf("Claude source instance is nil")
-	}
-	if err := validateExactSessionID(inst.ClaudeSessionID); err != nil {
-		return "", fmt.Errorf("invalid Claude source identity: %w", err)
-	}
-	dir, err := switchSourceClaudeDir(nil, inst)
-	if err != nil {
-		return "", err
-	}
-	workingDir := strings.TrimSpace(inst.EffectiveWorkingDir())
-	if workingDir == "" {
-		return "", fmt.Errorf("source Claude effective working directory is empty")
-	}
-	encoded := ConvertToClaudeDirName(workingDir)
-	if encoded == "" {
-		encoded = "-"
-	}
-	path := filepath.Join(dir, "projects", encoded, inst.ClaudeSessionID+".jsonl")
-	if err := ensureNoSymlinkPath(path); err != nil {
-		return "", fmt.Errorf("unsafe exact Claude source path: %w", err)
-	}
-	return path, nil
 }
 
 // claudeExactTranscriptCopies lists every on-disk copy of inst's exact

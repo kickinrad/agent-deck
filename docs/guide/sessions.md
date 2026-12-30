@@ -2,6 +2,19 @@
 
 [Back to the README](../../README.md) . [Guide index](README.md)
 
+## Use a separate local deck
+
+```sh
+export AGENT_DECK_HOME="$HOME/my-deck"
+agent-deck
+```
+
+On Linux and macOS, use an absolute path outside the ordinary deck directories. A normal start can create the final directory with mode 0700 if its parent exists. An existing directory may be a symlink. You must own the resolved directory and only you may have write permission. Keep the parent private because someone who can replace the directory can redirect the deck. Check inherited ACLs yourself because Agent Deck checks only ownership and mode bits on the resolved directory.
+
+The directory holds config, data and caches together. Starting panes in a separate deck requires tmux 3.2 or newer, including any configured binary. Listing sessions, reading output and stopping sessions work without a version check. Local panes use a dedicated tmux socket and keep their usual XDG settings. Leave the socket name unset and omit remote entries from the separate config. Remote commands and mixed local and remote views are unavailable. Use `agents --no-remote` for the local view. Service mode, hosted dashboards, updates, migration, uninstall, SSH and sandbox launches are unavailable in this mode. Install and repair shared provider hooks from the ordinary deck. Automatic maintenance is disabled even if enabled in the config. In particular, a separate deck never sweeps stopped Docker containers or their seed directories. To return to the ordinary deck, run `unset AGENT_DECK_HOME` before the next start. An empty value has the same effect.
+
+Avoid starting a shared tmux server by hand with `AGENT_DECK_HOME` exported. Ordinary panes can inherit it if tmux is too old or the environment check fails or times out.
+
 ## Features
 
 ### MCP Manager
@@ -180,6 +193,17 @@ Smart polling detects what every agent is doing right now:
 | **Idle** | `○` gray | Ready for commands |
 | **Error** | `✕` red | Something went wrong |
 
+Opening a waiting session marks it seen and turns it idle (gray) until the agent finishes its next turn. That counts in the TUI (attach, embedded focus, the notification bar) and in the web UI (keeping the session's terminal or chat open for a second; selecting it on another tab or moving past it does not count, and a `--read-only` server, or one with `[web] mutations_enabled = false`, never marks it).
+
+### When a message is refused because the agent has ended
+
+A pane can stay open after its agent has ended, for example with `[shell] exit_to_shell = true`. Agent Deck then refuses messages to that session instead of typing them into the shell. `agent-deck doctor` lists the sessions that take no messages now, and why.
+
+- **To send again:** restart the session (`agent-deck session restart <id>`), or start the agent in that shell by its own name.
+- **The agent runs, but under a name Agent Deck does not know:** restart the session, or add a `[tools.NAME]` entry with its `command` to config.toml, and `compatible_with = "claude"` (or `"codex"`) if it wraps one of them.
+- **The agent runs in a container or on another host, started by hand:** it is recognized when the command names it plainly, as in `docker exec -it web claude`. The name of a container, pod or host does not count.
+- **Your own startup file or launcher script:** end it with the agent, and start nothing after it. Agent Deck cannot always tell a program started there from the agent.
+
 ### Notification Bar
 
 Waiting sessions appear right in your tmux status bar. Press `Ctrl+b`, release, then press `1`–`6` to jump directly to them.
@@ -190,9 +214,23 @@ Waiting sessions appear right in your tmux status bar. Press `Ctrl+b`, release, 
 
 By default the session that started waiting most recently is `[1]`. To order the bar by the session you used most recently instead, like Alt+Tab, set `sort = "last_accessed"` under `[notifications]` in `config.toml` (default: `"waiting"`). Only visits through the agent-deck TUI count: attaching from its session list and jumping with the bar's `Ctrl+b` number keys. Attaching with the `agent-deck` CLI or the web UI does not change the order. `minimal = true` ignores `sort`.
 
+### Show a session in the terminal you are reading
+
+An agent in session A can bring session B up where you read A, and move no other terminal:
+
+```bash
+agent-deck switch B --viewer            # the terminal viewing the calling session
+agent-deck switch B --viewer-of A       # the terminal viewing A
+agent-deck session focus B --attach     # the same; with no viewer the TUI opens B
+```
+
+The most recently active terminal viewing A moves; with none, nothing moves (`switch` exits 4, status `no_viewer`; `session focus --attach` leaves B for the TUI to open on its next refresh). On the same tmux server the client switches like a `Ctrl+b` jump. On another server the agent-deck TUI reattaches to B itself, and a plain terminal is replaced by an attach of B. Only terminals of your own user move, and only to sessions of your profile. `session focus --attach --all-clients` keeps the old behaviour (every terminal on B's tmux server switches). Details: [docs/switch.md](../switch.md).
+
 ## Forking sessions
 
 Press `f` to **quick-fork** the selected session, or `Shift+F` for the fork **dialog** (customize title, group, branch, and toggles). A fork inherits the parent's conversation context through each tool's native fork — supported for **Claude, OpenCode, Pi, Codex, Oh My Pi, and Antigravity** (and Codex-compatible custom tools) across the TUI, CLI (`agent-deck session fork <id>`), and Web UI.
+
+A fork remembers the session it came from. It stays where forks go (no extra nesting level), and its row carries a small `⑂`. Its preview header reads `⑂ fork of <origin title>`, with the title looked up live, so renaming the origin updates it and a removed origin shows as `fork of (deleted)`. On a remote, the active view loads active sessions only, so an origin it has not loaded (an archived one, for example) shows by its short id; it reads `(deleted)` only when the full list, archived sessions included, lacks it. If the origin is switched to another harness, the fork follows the session that replaced it. Select a fork and its origin's row shows a highlighted `⑂`; select the origin and its forks' `⑂` lights up. Sorting, filtering and groups are unchanged. `list --json`, `session show --json` and `session fork --json` report the origin's id as `forked_from`. Sessions forked before this existed have no recorded origin.
 
 Quick fork (`f`) is **comprehensive by default**: it creates a new git worktree + branch, carries the parent's uncommitted working-tree state, matches the parent's Docker isolation, and inherits the parent's Claude launch options. The `Shift+F` dialog opens pre-seeded from the same defaults ("comprehensive, tweak down"). Jujutsu (jj) repos are supported too — the fork materializes the parent's working state into a new jj workspace.
 
@@ -280,7 +318,9 @@ Precedence at session creation: `--tmux-socket` flag > `[tmux].socket_name` > em
 
 Found a bug or have an idea? Send feedback without leaving your terminal. Press `Ctrl+E` in the TUI to open the FeedbackDialog, or run `agent-deck feedback` from the shell to submit a rating and a short note.
 
-Feedback posts to a public GitHub Discussion at [Feedback Hub](https://github.com/asheshgoplani/agent-deck/discussions/600) so other users can read along, comment, and upvote. The CLI submit path uses `gh api graphql` under your local GitHub authentication — no telemetry, no third-party services.
+Each rating opens its own public GitHub Discussion in the [Feedback category](https://github.com/asheshgoplani/agent-deck/discussions/categories/feedback), titled like `Feedback: v1.16.44 | 4/5 | linux`, so replies reach you and whoever joins your thread, not everyone who ever left feedback. Until the Feedback category exists the thread opens in the General category instead. Feedback is never posted as a comment on the old shared [Feedback Hub](https://github.com/asheshgoplani/agent-deck/discussions/600), where every comment e-mailed everyone subscribed there; releases up to v1.16.44 still post there until they update. While you type a comment the dialog says it is public, and before anything is sent it shows the exact text. Both surfaces post with `gh api graphql` under your local GitHub authentication — no telemetry, no third-party services.
+
+GitHub e-mails you when someone replies. Answer on the discussion page rather than by replying to that e-mail: GitHub only strips a signature that starts with a `-- ` line, so a reply by e-mail can publish the rest of your signature.
 
 - Press `Ctrl+E` from the main TUI to open the dialog
 - Or run `agent-deck feedback` from the CLI (rating 1-5)
@@ -300,7 +340,9 @@ agent-deck feedback bug --dry-run \
 agent-deck feedback idea --title "Report a problem from the menu bar"
 ```
 
-- A bug report carries the agent-deck version, OS, arch, terminal and the last lines of the agent-deck debug log. Paths under your home become `~`; tokens (also bare vendor keys such as GitLab, Hugging Face, Stripe, Shopify and SendGrid ones), key=value secrets, emails, hostnames and IP addresses are replaced with `<token>`, `<email>`, `<host>`, `<ip>`. Host names from agent-deck's `[remotes]` and your ssh config are replaced wherever a host goes (`ssh x`, `x:/path`, `lookup x`), and as plain words (also next to a dot, as in `x.sock`) only when they are distinctive (a `-`, `.` or digit, or 6+ letters, and not a common word such as `dev` or `mac`); a letters-only ssh `Host` alias that points at another `HostName` (`Host backup office`) is replaced only where a host goes. Logins of `[remotes]` and ssh-config `User` values are replaced as plain words too, except shared ones such as `git` or `root`, which are replaced only in `user@host` and `ssh -l`. Commit shas, sha256 digests and test names stay readable. What you type is scrubbed the same way.
+- If your main SSH config contains any directives, bug and idea previews omit your title, description and other free text. The form shows only SSH status and counts of `Host`, `Include` and `IdentityFile` lines. The reporter never follows includes. If it cannot safely read the main file, it shows the status alone. Follow-up comments also omit free text in both cases. Check the preview with `--dry-run` before sending.
+- With a missing, empty or comment-only SSH config, bug reports include the agent-deck version, OS, arch, terminal and recent debug log metadata. Only the time, severity and recognized component are included. Messages, errors and other log attributes stay local.
+- The scrubber replaces SSH paths with `<path>` and your home directory with `~`. It also removes tokens, key=value secrets, emails, hostnames and IP addresses. It uses agent-deck's `[remotes]` to recognize distinctive host names and logins in prose. Commit hashes, SHA-256 digests and test names stay readable.
 - The issue body stays under 60000 bytes, so every preview can be sent: a very long field is cut and ends with `… (trimmed)`, and the log keeps its newest lines.
 - **You see the full issue text before anything is sent**, and it is filed only when you answer `y` (default N). `--dry-run` prints the exact issue and sends nothing.
 - With `gh` installed and logged in it files with `gh issue create` under your account. Otherwise your browser opens a prefilled new-issue page (the URL stays under 8000 characters; the log is trimmed first) and you press Submit there. `--no-open` prints that URL instead.

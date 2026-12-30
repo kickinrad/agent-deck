@@ -82,8 +82,15 @@ func probeInstalled(command string) bool {
 	if strings.ContainsAny(cmd, " \t") {
 		return true
 	}
-	_, err := lookPathFn(cmd)
-	return err == nil
+	if _, err := lookPathFn(cmd); err == nil {
+		return true
+	}
+	for _, dir := range localSpawnPathDirs() {
+		if executableFile(filepath.Join(dir, cmd)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Init builds a Registry from the static built-ins plus the supplied custom
@@ -134,6 +141,9 @@ func InitFiltered(custom map[string]ToolDef, showOnlyInstalled bool, hiddenTools
 				if name == "antigravity" {
 					message = "custom tool for a built-in: only its command and detection patterns are used, other fields are ignored"
 				}
+				if name == "devin" {
+					message = "custom tool for a built-in: only its command, wrapper and detection patterns are used, other fields are ignored"
+				}
 				registryLog.Warn(message,
 					"name", name,
 					"hint", "move unsupported fields to a renamed custom tool with compatible_with = \""+name+"\"")
@@ -160,6 +170,35 @@ func InitFiltered(custom map[string]ToolDef, showOnlyInstalled bool, hiddenTools
 	return r
 }
 
+// commandPositionMatch reports whether tok is the command of one of line's
+// simple commands: `cd /p && devin` matches, `echo devin` does not.
+func commandPositionMatch(line, tok string) bool {
+	commands, ok := shellwords.Commands(line)
+	if !ok {
+		return false
+	}
+	for _, cmd := range commands {
+		if words, valid := shellwords.Split(cmd); valid && shellwords.ExecutableBase(words) == tok {
+			return true
+		}
+	}
+	return false
+}
+
+// builtinLegacyWrapper is the wrapper of a [tools.<name>] entry for a tool
+// that was a custom tool before it was built in (devin), which GetToolDef no
+// longer returns for the built-in name. "" for every other tool.
+func builtinLegacyWrapper(name string) string {
+	if name != "devin" {
+		return ""
+	}
+	config, _ := LoadUserConfig()
+	if config == nil {
+		return ""
+	}
+	return strings.TrimSpace(config.Tools[name].Wrapper)
+}
+
 // builtinOverrideFields splits a [tools.<builtin>] entry into what is used and
 // what is not. applied is true when the entry sets detection pattern fields and
 // the built-in has pattern defaults, which is when MergeToolPatterns applies
@@ -176,6 +215,13 @@ func builtinOverrideFields(name string, def ToolDef) (applied, ignored bool) {
 		// was built in. GetToolCommand reads it as a fallback.
 		applied = applied || rest.Command != ""
 		rest.Command = ""
+	}
+	if name == "devin" {
+		// devin was a custom tool before it was built in: an existing
+		// [tools.devin] keeps its command (GetToolCommand) and wrapper
+		// (builtinLegacyWrapper).
+		applied = applied || rest.Command != "" || rest.Wrapper != ""
+		rest.Command, rest.Wrapper = "", ""
 	}
 	ignored = !reflect.DeepEqual(rest, ToolDef{})
 	return applied, ignored
@@ -213,7 +259,7 @@ func (r *Registry) runInstalledProbe() {
 			ok = cursorCommandInstalled()
 		case "deepseek":
 			ok = DeepSeekInstalled(GetToolCommand("deepseek"))
-		case "antigravity":
+		case "antigravity", "devin":
 			ok = paneCommandInstalled(GetToolCommand(name))
 		default:
 			ok = probeInstalled(name)
@@ -345,6 +391,12 @@ func (r *Registry) Match(cmd string) string {
 			// the legacy whole-line token match.
 			if bt.executableOnly {
 				if exe != "" && exe == tok {
+					return name
+				}
+				continue
+			}
+			if bt.commandPosition {
+				if commandPositionMatch(lower, tok) {
 					return name
 				}
 				continue
@@ -579,7 +631,7 @@ func ConfiguredHiddenToolNames() []string {
 }
 
 // pickerPresetOrder matches buildPresetCommands in internal/ui/newdialog.go.
-var pickerPresetOrder = []string{"", "claude", "gemini", "opencode", "opencode2", "codex", "pi", "copilot", "crush", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi"}
+var pickerPresetOrder = []string{"", "claude", "gemini", "opencode", "opencode2", "codex", "pi", "copilot", "crush", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi", "devin"}
 
 // PickerToolNames returns tool names for the new-session picker after applying
 // hidden_tools and show_only_installed_tools. The empty command "" is mapped
@@ -690,7 +742,7 @@ func paneCommandInstalled(command string) bool {
 // executableFile reports whether path is a file someone may execute.
 func executableFile(path string) bool {
 	info, err := statFn(path)
-	return err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0
+	return err == nil && info != nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0
 }
 
 // expandHomeCommand turns a leading "~/" into the home folder, so a

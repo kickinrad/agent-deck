@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
@@ -96,15 +97,35 @@ func typedComposerProblem(raw, message string, strip func(string) string) error 
 	if ComposerBodyIsSuggestion(raw) {
 		return ErrSubmitDeferred
 	}
+	stripped := strip(raw)
 	draft, visible := ComposerDraft(raw, strip)
-	if !visible || draft == "" || HasUnsentPastedPrompt(draft) || HasUnsentComposerPrompt(strip(raw), message) {
+	if !visible || draft == "" || HasUnsentPastedPrompt(draft) {
 		return nil
 	}
-	prefix := draft[:min(typedPrefixLen, len(draft))]
+	if rows, ok := composerVisualRows(stripped); ok && len(rows) > 0 {
+		if softWrappedRowsMatchMessage(rows, message, 0) {
+			return nil
+		}
+		return errComposerHoldsOtherText
+	}
+	if HasUnsentComposerPrompt(stripped, message) {
+		return nil
+	}
+	prefix := utf8Prefix(draft, typedPrefixLen)
 	if strings.HasPrefix(NormalizePromptText(message), prefix) {
 		return nil
 	}
 	return errComposerHoldsOtherText
+}
+
+func utf8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }
 
 // SubmitWhenTyped finishes a deferred submit (ErrSubmitDeferred): it re-reads
@@ -188,6 +209,9 @@ type SubmitReport struct {
 	// when none is known (no chip, no reader, or no empty-before
 	// provenance). It never authorises a key press.
 	OwnedChip string
+	// Entered: the message's Enter was pressed. It is false with a nil error
+	// when the submit was deferred and is left to the caller's verify loop.
+	Entered bool
 }
 
 // TypeAndSubmitReport is TypeAndSubmit for a caller that can say whether the
@@ -219,11 +243,13 @@ func TypeAndSubmitReport(t TypedSender, message string, expectedBreaks int, sugg
 			}
 		}
 	}
-	typedFully, err := typeAndSubmit(t, message, expectedBreaks, suggestionShown, noteChip)
+	typedFully, entered, err := typeAndSubmit(t, message, expectedBreaks, suggestionShown, noteChip)
+	rep.Entered = entered
+	var refused *InputBoundaryError
 	switch {
 	case err == nil:
 		return rep, nil
-	case errors.Is(err, ErrComposerNotOurMessage) || errors.Is(err, ErrPasteTruncated):
+	case errors.Is(err, ErrComposerNotOurMessage) || errors.Is(err, ErrPasteTruncated) || (errors.As(err, &refused) && refused.Typed):
 		return rep, &NotSubmittedError{Cause: err, Observed: ObserveComposer(t, message, rep.OwnedChip, read, tmux.StripANSI, composerEmptyBefore)}
 	case typedFully:
 		o := ObserveComposer(t, message, rep.OwnedChip, read, tmux.StripANSI, composerEmptyBefore)
@@ -241,7 +267,13 @@ func TypeAndSubmitReport(t TypedSender, message string, expectedBreaks int, sugg
 // message, so a later error came from pressing Enter, not from typing.
 // noteFrame (nil for none) sees every post-paste, pre-Enter frame a check
 // is handed, in order, before the check judges it.
-func typeAndSubmit(t TypedSender, message string, expectedBreaks int, suggestionShown bool, noteFrame func(string, error)) (typedFully bool, err error) {
+func typeAndSubmit(t TypedSender, message string, expectedBreaks int, suggestionShown bool, noteFrame func(string, error)) (typedFully, entered bool, err error) {
+	// Every caller passes a gated pane (send.Gated). Anything that reaches
+	// the shared submit anyway and can reach a real pane, a raw tmux
+	// session or a wrapper that embeds one, is gated too, with the shell
+	// family's rule: the strictest one, an empty prompt row before the paste
+	// and exactly the message on it before the Enter.
+	t = ensureGated(t).(TypedSender)
 	if noteFrame == nil {
 		noteFrame = func(string, error) {}
 	}
@@ -258,7 +290,8 @@ func typeAndSubmit(t TypedSender, message string, expectedBreaks int, suggestion
 		check = TypedComposerCheck(t.CapturePaneFresh, message, tmux.StripANSI, pasteCheck)
 	}
 	if check == nil {
-		return false, t.SendKeysAndEnter(message)
+		err = t.SendKeysAndEnter(message)
+		return false, err == nil, err
 	}
 	noted := func(pane string, captureErr error) (bool, error) {
 		noteFrame(pane, captureErr)
@@ -271,21 +304,10 @@ func typeAndSubmit(t TypedSender, message string, expectedBreaks int, suggestion
 	err = t.SendKeysAndEnterChecked(message, t.CapturePaneFresh, noted)
 	if errors.Is(err, ErrSubmitDeferred) {
 		typedFully = false
-		_, err = SubmitWhenTyped(t, t.CapturePaneFresh, message, tmux.StripANSI, pasteCheck, deferredSubmitPolls, deferredSubmitInterval)
+		entered, err = SubmitWhenTyped(t, t.CapturePaneFresh, message, tmux.StripANSI, pasteCheck, deferredSubmitPolls, deferredSubmitInterval)
+		return typedFully, entered, err
 	}
-	return typedFully, err
-}
-
-// ProbeComposerBeforeSend reads one pane capture taken immediately before an
-// initial submit and returns the two facts TypeAndSubmit and its verify loop
-// need from it: pasteMarkerFree (no "[Pasted text …]" marker, so a marker seen
-// later is our own collapsed payload, issue #1777) and suggestionShown (a
-// Claude prompt suggestion is painted, so Enter waits until our typed text
-// replaced it). claude says the target is a Claude composer; the suggestion
-// rule applies to nothing else. A capture failure reports both false.
-func ProbeComposerBeforeSend(capture func() (string, error), claude bool) (pasteMarkerFree, suggestionShown bool) {
-	p := ProbeComposer(capture, claude)
-	return p.PasteMarkerFree, p.SuggestionShown
+	return typedFully, err == nil, err
 }
 
 // ComposerProbe is ProbeComposer's reading of the capture taken immediately
@@ -305,8 +327,10 @@ type ComposerProbe struct {
 	FullBody ComposerFullBodyReader
 }
 
-// ProbeComposer is ProbeComposerBeforeSend plus the composer-empty
-// provenance TypeAndSubmitReport needs to call a leftover verified.
+// ProbeComposer takes one capture before the initial submit and returns what
+// TypeAndSubmit and its verify loop need from it (paste-marker freedom, a
+// shown Claude suggestion) plus the composer-empty provenance
+// TypeAndSubmitReport needs to call a leftover verified.
 // A capture failure reports every fact false.
 func ProbeComposer(capture func() (string, error), claude bool) ComposerProbe {
 	p := ComposerProbe{}

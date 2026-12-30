@@ -26,30 +26,22 @@ import (
 
 const toolDataHermesSessionIDKey = "hermes_session_id"
 
-// WriteHermesSessionIDToToolData merges the entry's own Hermes session id into
+// applyHermesSessionID merges the entry's own Hermes session id into
 // tool_data. An empty id omits the key: MergeToolDataExtras then keeps the
 // value already on disk, so a writer that never observed the binding cannot
 // wipe it. An intentional clear (fresh restart) goes through
 // persistHermesSessionBinding, which writes the empty value directly.
-func WriteHermesSessionIDToToolData(td json.RawMessage, sessionID string) json.RawMessage {
+func applyHermesSessionID(m toolDataFields, sessionID string) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return td
-	}
-	m := map[string]json.RawMessage{}
-	if len(td) > 0 {
-		_ = json.Unmarshal(td, &m)
+		return false
 	}
 	raw, err := json.Marshal(sessionID)
 	if err != nil {
-		return td
+		return false
 	}
 	m[toolDataHermesSessionIDKey] = raw
-	out, err := json.Marshal(m)
-	if err != nil {
-		return td
-	}
-	return out
+	return true
 }
 
 // ReadHermesDetectedAtFromToolData returns when the binding was recorded
@@ -390,15 +382,9 @@ func (i *Instance) sandboxCwdToHost(cwd string) (string, bool) {
 		return i.EffectiveWorkingDir(), i.EffectiveWorkingDir() != ""
 	}
 	first, rest, _ := strings.Cut(rel, "/")
-	seen := map[string]int{}
-	for _, p := range i.AllProjectPaths() {
-		name := filepath.Base(p)
-		if n := seen[name]; n > 0 {
-			name = fmt.Sprintf("%s-%d", name, n)
-		}
-		seen[filepath.Base(p)]++
-		if name == first {
-			return filepath.Join(p, rest), true
+	for _, m := range docker.MultiRepoMounts(i.AllProjectPaths()) {
+		if m.DirName == first {
+			return filepath.Join(m.HostPath, rest), true
 		}
 	}
 	return "", false
@@ -450,12 +436,6 @@ func (i *Instance) hermesOwnedSession() (hermesOwnedSession, bool) {
 		return rec, true
 	}
 	return hermesOwnedSession{}, false
-}
-
-// hermesOwnedSessionID returns the recorded id, or "".
-func (i *Instance) hermesOwnedSessionID() string {
-	rec, _ := i.hermesOwnedSession()
-	return rec.ID
 }
 
 // hermesResumeTarget is the id a start or restart resumes: the hook

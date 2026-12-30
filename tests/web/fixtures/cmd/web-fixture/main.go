@@ -68,6 +68,9 @@ func main() {
 		Profile:      "fixture",
 		ReadOnly:     false,
 		WebMutations: *mutationsAllowed,
+		// [web] chat_send follows the mutations flag, so the Chat composer
+		// specs run against a server that accepts sends.
+		ChatSend: *mutationsAllowed,
 		// Link-open policy (issue #1682). Normalized through the same
 		// helper `agent-deck web` uses so the fixture cannot serve a shape
 		// the real server never would.
@@ -663,7 +666,7 @@ func (s *fixtureStore) ForkSession(parentID string) (string, error) {
 	s.sessions[id] = &web.MenuSession{
 		ID: id, Title: parent.Title + " (fork)", Tool: parent.Tool, MCPSupported: parent.MCPSupported,
 		Status: session.StatusIdle, GroupPath: parent.GroupPath, ProjectPath: parent.ProjectPath,
-		ParentSessionID: parentID, Order: len(s.order), CreatedAt: s.now(),
+		ParentSessionID: parentID, ForkedFrom: parentID, Order: len(s.order), CreatedAt: s.now(),
 	}
 	s.order = append(s.order, id)
 	s.mu.Unlock()

@@ -7,6 +7,449 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.48] - 2026-12-25
+
+### Highlights
+
+- **This release contains security fixes. Please update.**
+
+
+### Fixes
+
+- Oh My Pi: messages arrive again in windows of about 60 to 80 columns with a long folder path, and messages of more than one line are sent again. This was broken in 1.16.47 (#3794).
+- Gemini: messages now reach the current Gemini CLI (0.74.1). Version 1.16.47 could not send to it (#3794).
+- Kimi Code 2.11: fixed a case where messages from agent-deck stayed unsent in the input box. Long messages also arrive in a narrow window. If text is already waiting in the input box, agent-deck types nothing and asks you to send or clear it in the session first (#3794).
+- Kimi Code: `--no-wait` types nothing while Kimi is working and says so; the default send waits (#3794).
+- Hermes: a message you send to a session that is working now waits in the queue and is typed once the program is ready for input. `session send` reports it as queued (#3794).
+- Hermes: long messages now arrive instead of staying in Hermes' input box while agent-deck reported them as sent (seen in 1.16.47 with messages of 500 to 900 characters) (#3794).
+- Hermes: a short message sent right after Hermes starts is no longer left unsent in its input box. A message that stays in Hermes' input box is reported as typed but not submitted, not as sent (#3794).
+- Copilot CLI and Antigravity: messages you send with agent-deck reach a session that is waiting for input again, as before 1.16.47 (#3794).
+- OpenCode: messages you send with agent-deck reach a session that is waiting for input (#3794).
+- Conductors: after a restart, the recovery message now goes in reliably, also on a slow machine (#3794).
+- Claude: a message that ends in a backslash now arrives complete (#3794).
+- `launch -m` and `session start -m` now warn when the first message may not have been taken by the agent (#3794).
+- Closing one session or one of agent-deck's own tmux connections could, rarely, crash the tmux server and end every session on it. agent-deck now detaches its own tmux connections before it closes them, and the web server no longer closes and reopens one every few seconds for each attached session (#3788, thanks @koenzhao, fixes #3783) (#3794).
+- `session attach` marks a waiting session as seen (#3755, thanks @kjellander-unity, fixes #3754) (#3794).
+- The watcher writes IPv6 bind addresses correctly (#3662, thanks @junwen-lu) (#3794).
+- The daemon resets its idle timer before it writes an event (#3763) (#3794).
+- Trace scrubbing skips patterns that cannot match, and the stats allocation check is stricter (#3762) (#3794).
+- Claude 2.1.355's `/model` switches are confirmed, and `/model` commands reach remote sessions (#3766) (#3794).
+- The update check validates and escapes a release tag before using it (#3715, thanks @junwen-lu) (#3794).
+- OpenClaw no longer waits forever on a pending response, and its client state is kept in sync (#3709, thanks @junwen-lu) (#3794).
+- Starting and stopping the MCP pool's HTTP server at the same time no longer races (#3713, thanks @junwen-lu) (#3794).
+- The plugin install copies only `skills/`, not the whole repository (#3757, thanks @MauriceDHanisch) (#3794).
+- Antigravity sessions take the current conversation ID from the running agy (#3771, thanks @weswes0) (#3794).
+- Long Codex developer instructions stay out of tmux commands (#3764, thanks @eugenest, fixes #3759) (#3794).
+- `init_script` exec lines are kept when `exit_to_shell` strips the launcher (#3772, thanks @njagan04, fixes #3767) (#3794).
+- Tests: flaky CI tests in tmux, stats, fork output and session are stable (#3761), and the CI regression gate counts race detector failures on the base too (#3727, fixes #3726) (#3794).
+
+### Upgrade notes
+
+- For each message it sends to an agent, agent-deck presses Enter at most once. If it cannot confirm that the agent took the message, it reports the message as not confirmed (in `--json` output, `delivery` of `session send` and `message_delivery` of `launch` are `unverified`). Look at the session before you send it again.
+- Claude: if Claude is busy, a message can now wait in Claude's own queue until a person presses Enter in the session. If `session send` reports that Enter was pressed but the message is not confirmed, look at the session before you send it again.
+- If you have switched off Hermes' status row, long messages to it are refused; switch it on or send shorter ones.
+- Oh My Pi: a long message to an Oh My Pi session that is working is refused before anything is typed. Send it again when Oh My Pi is done.
+- Hermes: if Hermes starts a turn of its own after agent-deck has typed your message but before it is sent, `session send` (also with `--no-wait`) waits up to 60 seconds for that turn to end before it sends the message.
+- Hermes with a theme you wrote yourself, whose prompt sign is not one of Hermes' built-in ones: agent-deck no longer sends messages to such a session and says why. Use one of Hermes' built-in themes to send to it. 1.16.47 sent to it.
+- Hermes: while a /bg task runs in Hermes, messages wait until it is done, for up to 30 minutes; after that they are reported as not sent.
+- Hermes: scripts that send to a working session get "queued" instead of an immediate delivery. A heartbeat skips that round; wake lines, standing orders and the watchdog nudge are tried again later.
+- Antigravity: a message that stayed in an Antigravity session's input box on 1.16.47 is still there after you update. Until you send or clear it, agent-deck doesn't deliver new messages to that session. It leaves the text alone, because it could be your own draft.
+
+### Known issues
+
+- Gemini: a message with a question mark is not sent. agent-deck reports it and leaves the text in the input box without the question mark. Clear the box, then leave question marks out, or type or paste the message into the session yourself.
+- Hermes and Crush: a message that ends in a backslash is refused before anything is typed. Add another character after the backslash.
+- Hermes: a long message to Hermes with a pasted prompt line in it can stay in the input box, also when it was queued; agent-deck then says it was not submitted.
+- Crush: in a window of about 20 rows, a long message may be typed without being sent; agent-deck says so. Press Enter in the session to send it, or use a taller window.
+- Cursor, DeepSeek Harness, and Codex when agent-deck types the first message (resuming a session, a command with extra options, or a wrapper): agent-deck does not check whether the first message of a session was taken. Look at the session after you start it.
+- `session send` can exit 0 for a message that is not confirmed (seen with Codex and `--no-wait`, and with short messages to Hermes and Oh My Pi); look at `delivery` in the `--json` output, not only at the exit code.
+- Claude: in a very small window a long message can stay in the input box; `session send` reports it as not sent.
+- Crush: in a window of 60x20, long messages (seen from about 650 characters) can stay unsent; agent-deck says so. Make the window larger.
+- Codex: a message queued while Codex's start questions are open is given up after about 15 seconds. Send it again after answering them.
+- Crush: a message that starts with "/" is not sent; `session send` says why. Put a word in front, or type the command in the session yourself.
+- `launch -m` into a folder the program hasn't trusted yet: the first message isn't sent. Send it again after answering the program's question.
+- Programs added as custom tools (without a built-in entry): agent-deck can't tell whether they are ready for a message. Answer their start questions before you send to them.
+- DeepSeek Harness: sessions with a custom profile or a passthrough command are not sent messages by agent-deck. No profile shipped with DeepSeek Harness has an input box in the terminal.
+- Crush started with `--yolo` in a terminal without colours (for example with `NO_COLOR` set or `TERM=dumb`): agent-deck now refuses to send a message to it, without typing anything, because it cannot see whether the input box is ready for a message. Start Crush with colours or without `--yolo` to send to it.
+- Claude Code: a healthy session may show `error` when its last answer mentions an outage or a model being unavailable, or, rarely, after a turn of less than a second. It clears with the next turn. Until then a plain `session send` waits and then reports the agent as not ready; sending with `--no-wait` works.
+- Muse: a message sent to a Muse session may stay in its input box without being sent. If it does, open the session, check the text in the box, then press Enter there.
+- Crush, Copilot CLI, OpenCode and Gemini: `session send --no-wait` to a session that is working sends nothing and says so. Without `--no-wait` the message waits its turn.
+- **Codex** shows text from `identity_append_file` and per-session instruction files in the process list. Other users on a multi-user host can see it. Keep secrets out of those files. A fix is planned (#3687).
+- **Recall** can return the first 200 bytes of a prompt without redaction in previews sent to your controller over your own SSH connection. If the prompt contained a secret, remote `recall list`, `recall search` or `recall show` may reveal it. A fix is planned (#3693).
+- Detaching from an embedded session with Ctrl+Q can show "embedded session ended: signal: killed". The session keeps running; reattaching and typing work.
+- `conductor teardown --remove` can also remove, and sometimes stop, a session of yours that has the conductor's title. This can't be undone; rename your session first.
+
+## [1.16.47] - 2026-12-24
+
+### Highlights
+
+- **This release contains security fixes. Please update.**
+
+### Fixes
+
+- Sessions no longer pick up values that other sessions left in the shared tmux server; for conductors, see the upgrade notes (#3786).
+- Project config files are written only inside the project (#3786).
+- Sandboxed sessions handle their shared folder more safely (#3786).
+- When Agent Deck sees that an agent isn't running, it no longer types a text message into its window; the chat or command says that the message failed. Start the agent and send it again (#3786).
+- Conductor sessions no longer keep a shell open after the agent ends. Restart running conductors after updating (#3786).
+- If you started an agent by hand in a leftover shell through a container or remote command that Agent Deck can't read, such as `docker compose exec`, messages to it are refused: restart the session (#3786).
+- If you start an agent by hand at a shell prompt under a name Agent Deck doesn't know, such as a wrapper script, messages to it are refused. Start it by its own name, or add a `[tools.NAME]` entry with that command and `compatible_with` (#3786).
+
+### Upgrade notes
+
+- Restart running sessions to apply the first fix. A running agent keeps the environment it was started with.
+- Stop and start each sandboxed session once after updating, so it picks up the new sandbox setup (a restart keeps a running container). `agent-deck doctor` lists the ones that still need it.
+- Don't mount your whole home folder into a sandbox.
+- On macOS with colima or Docker Desktop, agent-deck's data folder must be shared with the VM; a normal setup already is.
+- Conductors now use their own chat channel settings where agent-deck can see them, and warn otherwise. A conductor without its own setting keeps a value it inherits from the shared tmux server in this version; a later version will stop this inheritance. If `agent-deck doctor` or `agent-deck conductor status` names a channel variable, put it in that conductor's own settings, restart the conductor and send it a test message.
+- Launch settings from `config.toml`, env files and `restart --env` apply the same way in every launch shell and still win over anything inherited.
+- Plain `shell` sessions are not changed.
+- If you think a credential may have reached a session that should not have it, replace it with its provider.
+
+### Also in this release
+
+The 26 changes that reached `main` after v1.16.46 and ship with this version.
+
+- A restart's SessionStart no longer clears the seen mark on reload (#3604, thanks @pedro-lb).
+- Cache idle status polling across TUI and web (#3707, thanks @PHLIH, fixes #3657).
+- Search keyboard shortcuts with / from either help view (#3702, thanks @ryan-saffer).
+- Recognize timed Claude ASCII spinners without reparsing Markdown (#3738).
+- Distinguish Claude Linux turn lines from agent roster rows (#3736, thanks @Andy-Zi, fixes #3735).
+- Scrub Windows drive paths and enforce module boundary in frameFile (#3710, thanks @junwen-lu).
+- Guard non-finite estimator floats and skip non-regular instruction files (#3724, thanks @junwen-lu).
+- Preserve touch coordinates when forwarding wheel events to xterm (#3732, thanks @Andy-Zi, fixes #3731).
+- Bump the actions-minor-patch group across 1 directory with 4 updates (#3692, thanks Dependabot).
+- Synchronize concurrent log writes in MirrorIn and handle nil log (#3723, thanks @junwen-lu).
+- Synchronize Ledger.Store and Ledger.Reader access to store identity (#3718, thanks @junwen-lu).
+- Avoid writing drops on read-only Close and return early in Flush on failed bus (#3719, thanks @junwen-lu).
+- Frame sections in Pending.binding and reject all whitespace in MarkRestarted (#3720, thanks @junwen-lu).
+- Keep private SSH details out of issue reports (#3703, fixes #3695).
+- Validate record id on Save and use unique temp files (#3716, thanks @junwen-lu).
+- Render stored session notes as plain text (#3725, fixes #3704).
+- Bump the go-minor-patch group across 1 directory with 4 updates (#3688, thanks Dependabot).
+- Skip empty plugin installPath and strip only matching frontmatter quotes (#3714, thanks @junwen-lu).
+- Gate pull requests on new high and critical CodeQL alerts (#3589).
+- Measure the path cell tail by grapheme cluster (#3615).
+- Recheck the pane at the paste and the Enter (#3619).
+- Recognize the Codex input box drawn between two lines (#3778, thanks @m-deg, fixes #3784).
+- Skip non-regular source files in ProcessWorktreeInclude (#3712, thanks @junwen-lu).
+- Escape SQL LIKE wildcards in Store.Traces match filter (#3711, thanks @junwen-lu).
+- Reject conflicting Docker sandbox mount destinations (#3706, fixes #3696).
+- Validate provider SSH host keys before writing sandbox files (#3705, fixes #3697).
+
+### Known issues
+
+- **Codex** shows text from `identity_append_file` and per-session instruction files in the process list. Other users on a multi-user host can see it. Keep secrets out of those files. A fix is planned (#3687).
+- **Recall** can return the first 200 bytes of a prompt without redaction in previews sent to your controller over your own SSH connection. If the prompt contained a secret, remote `recall list`, `recall search` or `recall show` may reveal it. A fix is planned (#3693).
+- Detaching from an embedded session with Ctrl+Q can show "embedded session ended: signal: killed". The session keeps running; reattaching and typing work.
+- `conductor teardown --remove` can also remove, and sometimes stop, a session of yours that has the conductor's title. This can't be undone; rename your session first.
+
+## [1.16.46] - 2026-12-19
+
+### Highlights
+
+- Sort local and remote sessions by how long they've waited with `Alt+S`. Select a fork to see its origin.
+- Reply from web Chat, including on a phone, and deny Codex requests from push notifications.
+- Switch one terminal at a time, pause offline remotes and use less CPU for quiet sessions.
+
+### Upgrade notes
+
+- `session focus <target> --attach` now moves one terminal. Add `--all-clients` for the previous behavior.
+- Run `agent-deck pi-hooks install` to keep Pi marked `running` during long tool calls (#3539, thanks @seanfreiburg).
+- `session children` hides archived rows and includes `archived` in JSON. Use `--all` to include archived children, except with `--follow` (#3578, thanks @tarekrached).
+- Session lookups report unknown `-p` or `AGENTDECK_PROFILE` values instead of creating empty profiles. Rerun `agent-deck conductor setup <name>` to stop prompts for writes to `state.json` and `task-log.md` (#3585, #3608, thanks @greenclaw).
+- Use `agent-deck remote exec <name> ...` for remotes named `pause` or `resume`.
+- Import existing Recall cards again to apply preview redaction. See Known issues for remote queries and Codex instructions.
+
+### New features
+
+- `Alt+S` cycles through manual order, longest waiting, newest started, name and status within groups. Pinned sessions stay first. The TUI saves the choice locally. Return to manual order for `K` and `J` (#3488, thanks @barjatiyasaurabh, @mglmnz and @djs959).
+- New forks show `⑂`, the original title in the preview and `forked_from` in JSON. Selecting either session highlights its counterpart. The embedded sidebar dims when the terminal has focus (#3642, #3640, thanks @koenzhao).
+- Click a session or window preview to attach. Closing the phone keyboard preserves terminal scroll position (#3555).
+- `agent-deck switch <target> --viewer` moves the most recent terminal viewing the caller. `--viewer-of <source>` names the source. With no viewer it exits 4 (#3678, thanks Tarek @tarekrached).
+- `remote pause <name>` and `remote resume <name>` work offline. Pausing skips automatic polling, updates and scheduled talkback on this controller. Explicit commands still work (#3576, thanks @tarekrached).
+- Under `[web]`, enable `chat_send` and `mutations_enabled` to queue local Chat replies. Sending is off by default. Delivery checks avoid duplicate worker starts (#3385, #3559, thanks @ckjeter).
+- Web push offers **Deny** and **Review** for Codex approvals. Claude requests and read-only servers get **Review** only (#3398).
+- Desktop notifications support sounds, `skip_attached`, a `command` receiving JSON that can include the latest reply, and Linux `app_name` and `category` settings (#3630, thanks @mglmnz).
+- `[launch]` accepts `identity_append_file` for up to 8 KiB of shared instructions, including on remote and sandbox launches. Use an absolute path or `~/` (#3557, thanks @dpalic).
+- Antigravity supports account-specific `data_dir` for restart and fork (#3524, thanks @philippedev101). Devin conversations appear in the web timeline, `recall timeline` and `recall follow` (#3538, thanks @ckjeter).
+- `launch --color` sets a hex or ANSI color before startup. `session show --json` includes it (#3582, #3577, thanks @tarekrached).
+- `list --json` identifies the unique microphone target with `voice_target` (#3560). `doctor` warns about config entries for missing groups and conductors (#3601, thanks @greenclaw).
+
+### Fixes
+
+- Press `Enter` to resume a stopped remote session. On updated hosts, `Shift+T` replaces a saved conversation with a fresh one. OpenCode 2 stays busy during turns and shell jobs. Local OpenCode services listening on all interfaces work over local connections without HTTP proxies (#3383, #3400, #3633, thanks David @dtvillafana).
+- The embedded sidebar indents sessions under remote groups, honors `hide_default_tool_badge` and explains fixed host order (#3598, #3599, #3600, thanks @koenzhao).
+- Linux system themes follow the desktop portal. `group show --resolved` includes skills in text output (#3376, #3374, thanks @c2keesey).
+- The TUI avoids a redundant startup reload and repeated tmux setup when you rename another session (#3558, #3567, thanks @jcw024).
+- Update notices wait until restart is possible. SSH paste hints clear on detach, failed starts restore archive state and daemon restarts avoid duplicate Codex alerts (#3556, thanks @kickinrad).
+- Claude `/exit` leaves a stopped session. Nested `claude -p` processes leave the parent's inbox alone (#3607, #3618, thanks @greenclaw).
+- Long Codex prompts survive tmux and systemd launch. Failed launches free the session title for retry (#3377, #3581, thanks @c2keesey and @tarekrached).
+- Single absolute wrapper paths containing `claude` in the filename get resume and fork options. Claude sends to Codex identify the sender so a reply can wake it with notifications enabled (#3575, #3580, thanks @tarekrached).
+- Claude sends use the bottom input box even when a session name fills the border (#3659, #3660, thanks @andrewschreiber).
+- Sends recognize wrapped text and report unconfirmed Codex delivery. Antigravity stays busy with a queued follow-up, and `open` shows the responding client and host when available (#3532).
+- Separate Codex homes keep separate thread caches. Older Claude sessions opened from search resume, queues skip archived sessions, renamed hook binaries work and invisible replies no longer wake parents (#3530, #3531).
+- Phone Chat stays above the browser toolbar (#3636, thanks @ostkrok).
+- Web file links open matching PDFs, PNG, JPEG, GIF, WebP and plain text (`.txt`, `.md`, `.log`) in the tab and download other files. Text detection handles partial UTF-8 (#3650, #3671, thanks @bautrey).
+- Markdown handles empty list items and matching code fences. Recall ignores directory exclusions above the search root. Costs prefer exact dated prices (#3664, #3663, #3646, #3676).
+- Go dependencies include an emoji width update that agrees with the TUI (#3612, thanks @maxfi).
+- Docker mount names stay unique. Tool detection handles attached option values under `env` and `nice`. The web server accepts IPv6 hosts ending in `::`, and issue reports read tab-separated SSH settings (#3675, #3661, #3666, #3667).
+- Conductors read forwarded Discord messages and reject empty order names. Release checks find earlier test attempts (#3544, #3670).
+- Update retries handle unexpected reset times, logs include ignored theme colors, and microphone badges match remote names regardless of case. Consecutive Linux process scans release their slots in time (#3534, #3550).
+
+Thanks to Steven (@751836594) for 14 merged PRs.
+
+### Performance
+
+- The notification daemon shares tmux lookups and skips repeated scans of quiet panes and unchanged transcripts (#3561).
+- macOS reuses process start times. Idle TUIs, the notification daemon and short commands launch fewer tmux clients. Web polling continues (#3679, #3680, thanks @tarekrached for the reports and measurements).
+- Remote Chat reserves less memory when merging large histories (#3588).
+
+### Security
+
+- Recall limits database, queue and lock files to their owner. Card export and import redact recognized secrets, including fragments at the preview limit. Local text is unchanged (#3563, #3564, #3684).
+- Shared pages block automatic redirects and hidden resource loads in CSS, SVG and MathML. Ambiguous markup can display as source (#3669, #3672, #3673, #3682, #3681).
+- Web push rechecks stored subscriptions and blocks more private addresses. Add custom NAT64 prefixes to `push_deny_prefixes` under `[web]`. Remote timelines validate cursors and IDs before SSH calls (#3665, #3668, #3590).
+- Links reject control and direction-changing characters. The TUI filters terminal controls and handles multibyte text correctly. Session and tmux log entries stay on one line (#3533, #3655, #3644, #3591).
+- File writes check destinations after resolving directory links. Remote providers reject empty or multiline SSH host keys (#3645, #3648, #3674).
+- CI updates CodeQL and stops saving checkout credentials in Git configuration (#3611, #3614).
+
+### Docs and site
+
+- The remote guide explains shared group ordering with `Shift+Up` and `Shift+Down` and alphabetical host order (#3597, thanks @koenzhao).
+- Guides explain who can see Codex instructions and why Recall keeps cards for missing transcripts. Design notes cover observability, shared storage and evaluations (#3685, #3565, #3546).
+- CI handles package mirror outages, tracks intermittent failures and tests inbox delivery. Telemetry and fork tests are more reliable (#3548, #3545, #3553, #3551, #3689, #3690, thanks @asheshgoplani).
+- Dependabot updated Vite and the Node setup action. Lighthouse and workflow checks also received updates (#3637, #3536, #3554, #3549).
+
+### Known issues
+
+- **Codex** shows text from `identity_append_file` and per-session instruction files in the process list. Other users on a multi-user host can see it. Keep secrets out of those files. A fix is planned (#3687).
+- **Recall** can return the first 200 bytes of a prompt without redaction in previews sent to your controller over your own SSH connection. If the prompt contained a secret, remote `recall list`, `recall search` or `recall show` may reveal it. A fix is coming in the next release (#3693).
+
+<!-- QA-DISCLOSED -->
+
+## [1.16.45] - 2026-12-11
+
+### Highlights
+
+- `agent-deck web` on loopback now needs an owner token by default. It makes one, keeps it and prints the `/?token=` link to open; `--no-auth` keeps the old open server, with a warning (see Upgrade notes) (#3459, #3460).
+- Security hardening: control bytes are escaped when agent-deck sends keys through tmux control mode, and in the web UI a pane can write your browser clipboard only right after you type or click in that terminal (#3522, #3454).
+- Go 1.26.12 and `golang.org/x/net` v0.64.0 fix GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052. CI actions are pinned to commit SHAs and releases are cut only from main (#3527, #3366, #3379).
+- Chat for remote sessions: `alt+c` on a remote row opens a Chat view that keeps your draft and unsent messages locally and sends them when the link is back, without sending a message twice (#3499, #3504, #3508, #3512, #3519).
+- Devin CLI is a built-in tool: `launch -c devin`, the pickers, status detection and resume of the same conversation after a restart (#3346, thanks @ckjeter).
+- A new, shorter README (#3349).
+- `agent-deck list --json` and `status --json` are faster on large fleets: about half the time at 500 mostly idle sessions (#3502, #3503, #3506, #3510, #3513, #3516).
+
+### Upgrade notes
+
+- `agent-deck web` and `agent-deck web --no-tui` on a loopback address with no `--token` or `--token-file` now create an owner token, keep it in a 0600 `web-default-token` file in the agent-deck data dir (reused on restart) and print `http://127.0.0.1:8420/?token=...`. Open that link once; the browser stays signed in. Scripts, bookmarks and voice or app clients that call the loopback web server without a token now get 401 and need that token. A client that changes something (POST, PUT, PATCH, DELETE) must also send a matching `Origin` or `Referer` header. Assistant tokens made on the `/connect` page while the server had no owner token are refused; make them again. `--no-auth` keeps the old behaviour and warns on every start; it cannot be combined with `--token`, `--token-file` or a non-loopback `--listen` (#3459, #3460).
+- Web terminal clipboard: by default a pane's OSC 52 write reaches the browser clipboard only within 2 seconds of a key press or click in that terminal. Set `[web] osc52_clipboard = "on"` for the old behaviour or `"off"` to block it (#3454).
+- The `status_history` table added in v1.16.44 is rebuilt once, with every row kept, the first time v1.16.45 opens `state.db`. v1.16.43 and v1.16.44 can still share the file (#3464).
+- `state.db` is created with mode 0600, and an existing 0644 one becomes 0600 the next time agent-deck writes to it (#3465).
+- A remote named `clear-chat-cache` must now be reached with `agent-deck remote exec clear-chat-cache ...`, like the other management verbs (#3519).
+- Feedback from `ctrl+e` and `agent-deck feedback` now opens its own discussion thread instead of a comment on the shared Feedback Hub, so other people who left feedback are no longer notified of yours (#3493).
+
+### New features
+
+- Remote Chat, in five parts: `session send --queue --idempotency-key KEY` makes a queued send safe to retry, and `--message-sha256` refuses a message that was cut in transit (#3499, #3508); a local store per chat for the draft, the outbox and seen messages (#3504); a sync engine that sends, follows replies and marks each message pending, sent or uncertain (#3508); the TUI Chat view on `alt+c`, rebindable as `[hotkeys] remote_chat` (#3512); and `agent-deck remote clear-chat-cache <name> [session-id]` with `[remote] chat_cache_rows` and `chat_retain_days`, described in `docs/guide/remote-and-web.md` (#3519).
+- Devin CLI built in: tool pickers, setup wizard, web and remote session creation, status read from Devin's screen, and the conversation id read from Devin's own session store so a restart resumes it (#3346, thanks @ckjeter).
+- `agent-deck discover [--json]` lists, without changing anything, tmux sessions no profile tracks and Claude, Codex, Gemini, Hermes, OpenCode and Pi conversations you could import (#3505).
+- `/` search can find remote sessions: set `[ui] search_remote_sessions = true`. Remote results end in `@<remote>`, are ranked with local ones by match, update while the search is open and keep the selected row (#3501, #3507, #3511, #3515, thanks @ckjeter).
+- Theme: `[theme_colors.<theme>]` overrides single palette colors, and now reaches the colors that stayed fixed before (new-session inputs, pager bars, Plugin Manager, remote badges, brand dots). Open dialogs pick up a live theme switch (#3333, #3478, #3480, thanks @alexideo and @ckjeter).
+- Web phone list: search, status filters, remote sessions and a New session button (#3334, thanks @ckjeter).
+- Web Chat tab: answer a Codex approval prompt with a button instead of switching to Terminal (#3386, thanks @ckjeter).
+- Opening a session in the web UI acknowledges it, as attaching in the TUI does, so a finished session no longer stays yellow when you only use the web UI (#3473, thanks @marttasch for the idea).
+- Codex sessions that finished their turn get the `idle-at-empty-prompt` substate, read from the rollout's `task_complete`, so they can be closed like Claude sessions (#3521, thanks @tarekrached for the design).
+- `agent-deck stats` reads Kimi Code CLI token usage, and scans Gemini, Pi and OpenCode sessions for PR, issue and review links and error kinds (#3509, #3523).
+
+### Fixes
+
+- Follow-ups from the release check: opening a waiting session acknowledges it again even while `state.db` still says running; a data race when `session output` looks up sibling sessions is fixed; the `/` search and Edit Paths fields keep fitting after a resize; open `/` search results for remote sessions follow a move or a rename that was reverted; the `[Esc] Cancel` hint stays right-aligned in the Gemini model picker and Settings on wide terminals; text areas no longer show a black active line in the light theme; README, observability guide and web sign-in text match this release (#3540).
+- `session output <child>` no longer returns another session's reply when the child has not written assistant text yet and shares its folder (#3525, thanks @tarekrached for the report).
+- `session focus --remote <name> <id> --attach` (and local `session focus --attach`) no longer fails with `exit status 1`: the TUI client is detached with the right tmux flag (#3528, thanks @vandiumventures for the report).
+- Codex sessions stuck on a startup dialog (hooks review, folder trust, update, sign-in) show as `interactive-menu` instead of plain `waiting` (#3469, thanks @tarekrached for the report).
+- Web terminal: plain-text `https://` and `file://` URLs are clickable, not only OSC 8 links, and follow `[web] file_link_roots` (#3476, thanks @bautrey).
+- A notify-daemon wake is never typed into a Claude conductor that shows a permission dialog (#3487).
+- After a send, the next status poll captures the pane, so a busy session no longer keeps showing `waiting` or `idle` for a second (#3458, thanks @3rwww1).
+- A dead tmux control pipe is reconnected instead of only being logged as reconnected (#3477, thanks @bautrey for the report).
+- The reviver no longer revives healthy sessions that do not need a control pipe over and over, and no longer drops a real error or trusts an old tmux listing (#3456, #3486, thanks @3rwww1).
+- The status sweep keeps running when tmux is slow to answer on a busy host (#3423, thanks @3rwww1).
+- Control-mode errors log tmux's own message instead of a number (#3422, thanks @3rwww1).
+- `session remove`, `stop` and `restart` no longer hang on a host with processes stuck in the kernel: the `/proc` and `ps` probes have a deadline, and an unanswered probe never sends a signal (#3351, #3500, thanks @barjatiyasaurabh).
+- Remote sessions: a slow delete, close or restart is no longer reported as failed while the remote is still doing it; deleting through the CLI records the session in the recently-deleted list, so it can be created again from the new-session dialog; removing a remote session from the registry shows a notice, not an error (#3409, #3410, #3411, thanks @barjatiyasaurabh).
+- Restarting a Claude session in a folder whose name contains `..` (for example `release..backup`) resumes the conversation instead of starting a blank one (#3401, thanks @jaideeppyne).
+- TUI: Shift hotkeys keep working after you detach while a reload is running (#3396).
+- TUI: pop-up dialogs grow with the terminal width, so group paths no longer wrap mid-word (#3494, thanks @schperplata for the report).
+- TUI: Ctrl+Left/Right, Alt+Backspace and the other word keys work the same in every text field, and the Settings config directory field has a cursor (#3495, thanks @schperplata for the report).
+- TUI: in insert mode, a multi-line paste into a local session types every line, not only the first (#3522).
+- Web UI: the latest-prompt preview updates within a second instead of up to 16 seconds later (#3468).
+- `stats`, `stats --fleet` and `/api/stats` show the live status, as `status` does; the fleet UNSAFE table fills its change column (#3466).
+- `stats security` no longer raises alarms for agent-deck's own files and shows the real key fingerprint instead of `SHA256:[redacted]` (#3465).
+- Costs: no `$0.00` for a model with no price, account slots are named as in `stats`, and long project paths stay distinct (#3467).
+- The group name in a remote queued-session notice is cleaned of control characters like every other remote field (#3517).
+
+### Performance
+
+- `list --json` and `status --json`: per-session checks run on a worker pool, pane captures of large fleets overlap, panes tmux reports as unchanged are not captured again, each socket's inventory comes from one tmux client, the session and pane caches warm together, and each row's tool data is decoded once. At 500 mostly idle sessions both take about half the time (#3502, #3503, #3506, #3510, #3513, #3516).
+- A headless `agent-deck web` lists tmux once per refresh instead of once per poller (#3479, thanks @bautrey for the report and @3rwww1).
+- Each status change writes about as much to the database WAL as in v1.16.43 again, down from 2.3 times that in v1.16.44 (#3464).
+- Repeated per-session status lines in `debug.log` are counted and written as one summary line, so the log keeps more history before it rotates (#3424, thanks @3rwww1).
+
+### Security
+
+- `agent-deck web` requires an owner token on loopback by default; `--no-auth` opts out; see Upgrade notes (#3459, #3460).
+- Control bytes (line breaks, ESC and others) are escaped when keys are sent through a tmux control-mode client, so text cannot end the command early (#3522).
+- In the web UI a pane can write the browser clipboard only right after you touch that terminal, set by `[web] osc52_clipboard` (#3454).
+- Go 1.26.12 and `golang.org/x/net` v0.64.0 for GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052 (#3527).
+- CI: workflow actions are pinned to commit SHAs with read-only token permissions, the pin check covers every action file, and the release workflow runs only for commits on main (#3366, #3379).
+- Dependencies: bubbles 1.0.1, bubbletea 1.3.11, lipgloss 1.1.1, x/vt 0.1.2, x/sys 0.51.0, modernc.org/sqlite 1.64.0 (#3537).
+
+### Docs and site
+
+- New README: what agent-deck is, why not plain tmux, install and first steps, with new screenshots (#3349).
+- The security guide describes the default web token and `--no-auth` (#3460).
+- The agent-deck skill has an observability reference for `stats` questions (#3498).
+- Remote Chat is documented in `docs/guide/remote-and-web.md` and the config, CLI and TUI references (#3519).
+
+### Known issues
+
+- The web phone list can show "No sessions yet." above remote sessions when there are no local ones (#3334).
+- Word delete keys (Ctrl+W, Alt+Backspace) still delete to the last space in a few fields: the group dialog path, the fork dialog, the setup wizard and the worktree finish dialog. The Settings panel stays 64 columns wide (#3495, #3494).
+- `[theme_colors]` does not reach the `/` and global search boxes, and after a live theme switch an open remote Chat view keeps the old colors on messages until it next updates (#3478, #3512).
+- Fork, rename, move and group actions on a slow remote can still report a failure on a timeout while the remote finishes the action; delete, close and restart are fixed (#3409).
+- A Claude session whose home or config folder name contains `..` no longer follows a conversation that continued in another folder (#3401).
+
+## [1.16.44] - 2026-12-06
+
+### Highlights
+
+- See every session in one place: `agent-deck stats` shows what each session is doing, how long it has been in its state, what it cost today and this week, and how close each account is to its limits. Read-only, local data only, never prompt text (see New features).
+- One view across all your machines: `agent-deck stats collect` writes a small scrubbed snapshot on each box, and `agent-deck stats --fleet` merges the snapshots you copy over into one table, with risky security signals on top (see New features).
+- Costs are recorded again: tokens from every Claude account's transcripts are counted, and `costs projects` and `costs accounts` show where they went (see Fixes).
+- Machines update themselves even when GitHub's limit for anonymous checks is used up: a refused check is retried after the limit resets instead of an hour later (see Fixes).
+- The web server starts far fewer tmux processes on a large quiet fleet (about 1 per second at 57 sessions, was 7 to 13) (thanks @bautrey for the report) (see Performance).
+
+### Upgrade notes
+
+- The state database gets a new `status_history` table the first time v1.16.44 opens it; nothing else changes and v1.16.43 still reads the file. History older than 30 days is pruned when agent-deck starts. Set `[observability] status_history_days` (a negative value keeps everything).
+- The TUI and `agent-deck web` now sync costs every 30 minutes. Set `[costs] sync_interval_minutes = 0` to turn this off.
+- `agent-deck stats security` and `agent-deck stats collect` read host security metadata (logins, failed ssh logins per hour, authorized key fingerprints, listening ports, file modes of secret files). They never store addresses, file contents or key material. Nothing runs them unless you do, or set up a timer for `stats collect`.
+
+### New features
+
+- `agent-deck stats`: one read-only view of every session: status and time in it, what it works on (title, description, substate, branch; never prompt text), tokens and estimated cost today and over 7 days, plan limit % per account. Views: `sessions`, `costs`, `status`, `security`, `harnesses`, `errors`; filters `--tool`, `--group`, `--account`, `--status`, `--all`, `--since`; `--json` and `--markdown` (#3449, #3452).
+- Status history: every status change is recorded, so `stats status` shows the time each session spent in each state today (#3450).
+- PR, issue and review links and error kinds (API error, rate limit, auth, tool error) per session, read from Claude, Codex and Pi transcripts without storing any transcript text (#3446).
+- Security signals: `stats security` probes the host and lists what is new since the first run; a new high-severity signal shows as UNSAFE at the top of `stats` (#3448, #3452).
+- Capture coverage: `stats harnesses` shows what each agent can report, and unknown values print n/a instead of 0 (#3447).
+- Fleet view: `stats collect [--print]` writes `<profile>/obs/snapshot.json` (0600, scrubbed); `stats --fleet [--from DIR]` merges the snapshots of every box, flags boxes older than 30 minutes and sums tokens and cost. agent-deck never uses ssh or the network for this; you copy the files (#3453). Guide: `docs/reference/obs-fleet.md`.
+- `GET /api/stats` on the web server returns the same scrubbed record as `stats --json`, with the same sign-in as the costs API (#3452).
+- Retention for the new data, with `[observability]` keys `status_history_days`, `security_days`, `links_days`, `trace_days` and `security_alert_hours` (#3452).
+
+### Fixes
+
+- Costs: `costs sync` reads every Claude config folder (account slots too), workflow agent transcripts and Stop-hook files written while no TUI ran, so `costs summary` no longer shows $0. New `costs projects` and `costs accounts`. Current models are priced; `costs projects`, `costs accounts` and `stats` mark tokens of an unpriced model as unpriced (#3438).
+- Updates: a check refused by GitHub's rate limit is retried briefly in place, and a missed release nudge is retried after the limit resets, so a machine updates within minutes instead of up to an hour later. The release list is revalidated instead of downloaded again. The GitHub token is only sent to api.github.com, and a token saved with `agent-deck secret set GITHUB_TOKEN` is used by background services (#3444).
+- TUI: storage changes that only update a status are applied in place instead of reloading every session, and overlapping reloads are merged, so the list no longer misses a change (#3425).
+- OpenCode: `mcp attached` lists OpenCode's servers, `mcp attach --global` keeps servers already attached, and the MCP manager (`m`) reads and writes OpenCode's own config files instead of Claude's (#3461, thanks @ryan-saffer for the report).
+- Custom tools from `[tools.*]` start with `AGENTDECK_INSTANCE_ID`, `AGENTDECK_TITLE`, `AGENTDECK_TOOL` and `AGENTDECK_PROFILE` in their environment, also after a restart (#3455, thanks @JonathanTorresHerrera for the report).
+- The latest-prompt preview of a hook-driven Claude session (and Gemini's) stays current instead of showing an old prompt (#3445, thanks @ckjeter for the report).
+- macOS: the TUI no longer fills with "MallocStackLogging: can't turn off malloc stack logging" lines (#3443, thanks @nullifyr for the report).
+- TUI: in the group dialog, path suggestions open below the Default Path row instead of covering it (#3442, thanks @AleBles for the report and the approach).
+- MCP pool: a process exit is logged before the server counts as stopped, which removes a data race (#3439).
+
+### Performance
+
+- `agent-deck web` reads tmux with one batched call per tick and backs off rechecks of quiet sessions, while status changes still show on the next tick: about 1 tmux launch per second at 57 quiet sessions, down from 7 to 13 (#3421, thanks @bautrey for the report).
+
+### Docs and site
+
+- The README, install guide, FAQ and agent-deck.com tell Windows users to run the installer inside WSL, not in PowerShell or Command Prompt (#3441, thanks @yashvatsdev for the report).
+- New observability guide and references: `docs/guide/observability.md`, `docs/reference/stats.md`, `docs/reference/obs-fleet.md` (#3449, #3452, #3453).
+
+### Known issues
+
+- `agent-deck stats` shows the status stored in the database. When only `agent-deck web --no-tui` runs, that can lag behind the live status in the web UI (for example "starting" instead of "waiting").
+- `stats security` can flag agent-deck's own state files, created with mode 0644, as a new risky file mode, and it shows authorized key fingerprints as `SHA256:[redacted]`.
+- `costs summary` still shows $0.00 for a model that has no price yet; `costs projects` and `costs accounts` mark it as unpriced.
+- `stats costs` cuts long project paths in the text view; `--json` has the full path.
+
+## [1.16.43] - 2026-12-06
+
+### Highlights
+
+- Give your sessions API keys safely: `agent-deck secret set NAME` stores a key in the system keychain (or a private file on headless servers), and an env value of `secret:NAME` passes it only to the session's process, never on a command line or in config (see New features).
+- See which version you run and what changed: the TUI header, the web UI and the API show the version, an update mark, and a What's new view (see New features).
+- Web sign-in is harder to attack: weak owner tokens are refused on network binds, and repeated wrong tokens are slowed down without locking you out behind Tailscale Serve or Funnel (see Security and Upgrade notes).
+- `[updates] check_enabled = false` now really turns off every automatic update path (see Fixes).
+- notify-daemon no longer writes to disk all day when nothing changes (thanks @nullifyr for the report) (see Fixes).
+
+### Upgrade notes
+
+- `agent-deck web` on a non-loopback address (for example `--listen 0.0.0.0`) no longer starts with an owner token shorter than 32 characters or with fewer than 8 distinct characters. The error shows the fix: `--token-file` with a token from `openssl rand -hex 32`. On a loopback bind a weak token only gives a warning.
+- Assistant tokens made by v1.16.42 or earlier keep working. They show a "Re-issue this token" notice on `/connect`, in `agent-deck connect list` and in the TUI footer; re-issue them when convenient, because a later release will stop accepting them. Tokens that were minted through the open web API while the server had no owner token stop working once an owner token is set.
+- Behind a plain TCP forwarder that adds no `X-Forwarded-For` header (for example `ssh -L` or `socat`), every client counts as this machine. 20 wrong tokens in a minute from any of them then lock this machine's web sign-in for 1 to 15 minutes, the right token included. Tailscale Serve, Funnel and normal HTTP proxies add the header and are not affected (#3344).
+- Web push now only sends to `https` endpoints on public hosts. Saved subscriptions to other endpoints are dropped.
+- If you set `[updates] check_enabled = false`, the daily timer, the notify daemon, a controller's nudge and the remote sweep now all respect it. `agent-deck update` still works by hand. If you turned updates off under a custom config folder (`XDG_CONFIG_HOME`), run `agent-deck conductor setup` once and restart the notify daemon so it picks up the new environment.
+- config.toml keys that have no effect (for example the deprecated `mcp_pool` keys) now log one `config_key_ignored` warning each. They still load and are kept on save (#3427).
+
+### New features
+
+- Secrets: `agent-deck secret set|list|rm|push NAME`. `set` reads the value from a hidden prompt or stdin, never from the command line; there is no command that prints a value. An env value of exactly `secret:NAME` in a custom tool's `[tools.X].env`, group or conductor env, conductor `meta.json` or `session restart --env` is resolved when the session starts. ssh and sandboxed sessions drop secret entries with a pane warning instead of sending them over (#3360). Guide: `docs/guide/secrets.md`.
+- Version and What's new: the TUI header shows the version and `update X.Y.Z` when a newer release is known; the web UI shows the version under the brand, in the footer and in Settings, with a What's new view; remote cards in Fleet show each remote's version (#3328).
+- `agent-deck session wait` and new `session show` fields (`wait`, `done`) read a session's result from the ledger instead of the pane (#3356, thanks @tarekrached for the proposal).
+- `list --all --json` rows carry the same fields and live status as `list --json` (status, substate, archived, last activity, profile) (#3435).
+- Web: the footer shows each Claude account's usage window when account slots are configured (#3392).
+- Web: Fleet group cards with more than six sessions show "+N more", and every session can be opened from the card (#3341).
+- auto-update.log records the installed binary's path and the time of every self-update (#3345).
+
+### Fixes
+
+- Updates: `[updates] check_enabled = false` now turns off every automatic update check and install: the TUI, `web --no-tui`, the notify daemon, the daily timer, a controller's nudge, the timer heal and the remote sweep. A config.toml that cannot be read keeps them off too. The daily timer and the notify daemon, conductor and standing-orders units now carry a custom `XDG_CONFIG_HOME`, so they read the same config.toml as the run that set them up (#3382).
+- notify-daemon: no more no-op SQLite writes (about 8.6 GB a day of disk writes on a busy machine) (#3417, reported by @nullifyr).
+- Antigravity: the hook status is now used by every status reader, so Antigravity sessions no longer always show idle (#3418, reported by @greenclaw).
+- Fork: a forked session starts with the same env as a normal launch (env files, inline env), so token-only setups fork signed in (#3370, reported by @tsblack).
+- Env: a missing optional env file no longer skips the later env layers; the pane names the missing file (#3375).
+- Done lines: a coordinator that quotes its worker's done line no longer counts as done itself; only a done line on the session's own line counts (#3355, reported by @tarekrached).
+- Inbox: with `send_transport = "auto"`, a wake to a Claude parent goes over the socket instead of being typed into its input box (#3390, reported by @tarekrached). Silent Claude idle settles no longer cause blank urgent parent wakes (#3399, @c2keesey). `notify-daemon --once` waits for a typed wake before it exits (#3336).
+- Theme: running sessions pick up a removed or changed `theme` the next time you attach, with no restart, and a user `status-style` / `status-right` is no longer overwritten (#3348).
+- Remote: an offline remote is marked offline at once; opening one of its sessions answers immediately instead of hanging and printing ssh errors (#3368). Synced remote rows keep the same order as the plain listing (#3339).
+- TUI: jump mode stays open across a background refresh that changes no rows (#3373, @c2keesey), and an automatic restart into a new build waits for an open ask dialog (#3372, @c2keesey).
+- Workers: a start that waited on the spawn lock while its worker was archived is refused instead of running an archived worker (#3335).
+- Send: a send into a custom Codex-compatible tool with a draft in its input box waits, and is refused if the draft stays (#3342); Codex approval options are read only from the real menu (#3387).
+- Conductor bridge: output with a non-UTF-8 byte no longer crashes the bridge (#3397).
+- Resume: a worktree transcript that fails to read further down gives the "could not read" notice instead of a resume from a damaged file (#3343).
+
+### Security
+
+- Web auth, part 1: owner token strength on non-loopback binds, provenance for assistant tokens, a re-issue notice for older tokens, and stricter push endpoints (https, public hosts, no credentials, 16 KiB bodies) (#3337).
+- Web auth, part 2: a failed-auth throttle. A device that sends 20 wrong tokens in a minute waits 1 to 15 minutes. During an attack, this machine and devices that signed in within the last 30 days keep working, also behind Tailscale Serve or Funnel (#3344). Details: `docs/guide/remote-and-web.md`.
+- Web pages carry a script Content Security Policy, and the service worker cache follows the build, so new web code arrives after an update without a manual cache bump (#3361).
+- Agent config files and their backups are written 0600 (#3347).
+- Credentials in MCP and push URLs are redacted in logs, and push send errors are logged as fixed text only (#3365, #3378).
+- The session prompt is kept out of spawn diagnostics (#3381).
+- Command lines end options before user text for agents, ssh, mosh and git; `add --ssh` and `remote add` refuse a destination that starts with `-` (#3364).
+- tmux: agent-deck re-checks a process's identity before SIGKILL, so a process that took over a dying agent's pid is not killed (#3367).
+- `.worktreeinclude` copies stay inside the new worktree; a symlink at an included path is skipped with a warning (#3363).
+- New guide for securing your setup: `docs/guide/security.md` (#3362, #3380, #3436).
+
+### Performance
+
+- config.toml is checked once per bulk pass instead of once per session, and each session's tool data is encoded once per row: faster `list`, `status` and web menu loads (#3394, #3395).
+- The voice desk builds its tables once, so every command starts a little faster (#3393).
+
+### Docs and site
+
+- agent-deck.com is built from the repo, with a full CLI reference, a config key index and the changelog, and a new home page that shows the current release (#3350, #3429). Reference docs regenerated (#3428, #3432, #3437).
+- One contributor checklist and a pre-PR kit (`pr-ready`) for contributors' agents (#3354, #3357, #3353).
+
+### Tests and CI
+
+- CI security fixes for the PR pipeline and fork-run approval (#3352, #3358, #3428, #3369).
+- Regression tests for fixed bugs, three flaky tests made deterministic, and the nightly comms matrix green (#3433, #3434, #3391, #3371). `make verify-docker` test user fix (#3388, @3rwww1).
+- The release workflow can finish a half-done release on re-run (#3340).
+- Unused Go code, web CSS and scripts removed (#3426, #3430, #3431). Go dependency updates (#3384).
+
 ## [1.16.42] - 2026-11-29
 
 ### Highlights

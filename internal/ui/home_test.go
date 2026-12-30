@@ -297,19 +297,18 @@ func TestHomeUpdateResize(t *testing.T) {
 	}
 }
 
-// TestHomeUpdateStatusUpdateMsgBatchesKeyboardRestore is a regression guard for
-// PR #613 (Bug 2 from issue #472). After the user detaches from a tmux attach,
-// statusUpdateMsg's non-reload path must return a tea.Batch that includes the
-// RestoreLegacyKeyboardCmd helper alongside tea.EnableMouseCellMotion. If a
-// future refactor drops the keyboard-restore command, capitals silently break
-// on Ghostty after the first tmux attach/detach cycle, and this test catches
-// that regression.
-func TestHomeUpdateStatusUpdateMsgBatchesKeyboardRestore(t *testing.T) {
+// TestHomeUpdateStatusUpdateMsgBatchesAttachReturnCmds is a regression guard for
+// PR #613 (Bug 2 from issue #472): statusUpdateMsg's non-reload path must
+// return a tea.Batch (mouse + resize + sync). The keyboard restore itself now
+// runs in the exec callback; TestEveryExecReturnRestoresLegacyKeyboard and
+// TestEveryAttachReturnHandlerRestoresTerminal check what actually reaches the
+// terminal on every way back into the TUI.
+func TestHomeUpdateStatusUpdateMsgBatchesAttachReturnCmds(t *testing.T) {
 	home := NewHome()
 
 	_, cmd := home.Update(statusUpdateMsg{})
 	if cmd == nil {
-		t.Fatal("statusUpdateMsg returned nil cmd; keyboard-restore batch removed?")
+		t.Fatal("statusUpdateMsg returned nil cmd; attach-return batch removed?")
 	}
 
 	msg := cmd()
@@ -317,12 +316,12 @@ func TestHomeUpdateStatusUpdateMsgBatchesKeyboardRestore(t *testing.T) {
 	if !ok {
 		t.Fatalf(
 			"expected statusUpdateMsg to return a tea.BatchMsg (mouse + keyboard restore); got %T. "+
-				"RestoreLegacyKeyboardCmd was likely dropped from the handler, which will regress capitals on Ghostty after tmux detach.",
+				"the attach-return cleanup (attachReturnTerminalCmds) was likely dropped from the handler.",
 			msg,
 		)
 	}
 	if len(batch) < 2 {
-		t.Fatalf("expected batch of >= 2 commands (EnableMouseCellMotion + RestoreLegacyKeyboardCmd); got %d", len(batch))
+		t.Fatalf("expected batch of >= 2 commands (EnableMouseCellMotion + WindowSize); got %d", len(batch))
 	}
 }
 
@@ -1161,6 +1160,23 @@ func TestHandleMainKeyCyclesTimeFilter(t *testing.T) {
 		if h.timeFilter != want {
 			t.Errorf("step %d: timeFilter = %v, want %v", i, h.timeFilter, want)
 		}
+	}
+}
+
+func TestNotesEditorShowsPlainTextAndPreservesUneditedNotes(t *testing.T) {
+	const stored = "before \x1b[31mred\x1b[0m after\nsecond"
+	inst := &session.Instance{ID: "notes", Notes: stored}
+	h := NewHome()
+	h.storage = nil
+	h.flatItems = []session.Item{{Type: session.ItemTypeSession, Session: inst}}
+	h.instanceByID[inst.ID] = inst
+	h.beginNotesEditing(inst)
+	if got := h.notesEditor.Value(); got != "before red after\nsecond" {
+		t.Errorf("notes editor shows %q", got)
+	}
+	h.handleNotesEditorKey(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if inst.Notes != stored {
+		t.Fatalf("saving without edits changed stored notes to %q", inst.Notes)
 	}
 }
 
@@ -2517,6 +2533,36 @@ func TestCuratedFooterCapsContextHints(t *testing.T) {
 	}
 }
 
+func TestCuratedFooterStoppedRemoteGatesRestartFresh(t *testing.T) {
+	home := curatedHome()
+	row := func(tool, claudeID, codexID string) session.Item {
+		return session.Item{Type: session.ItemTypeRemoteSession, RemoteSession: &session.RemoteSessionInfo{
+			ID: "s1", Title: "s1", Tool: tool, Status: string(session.StatusStopped),
+			ClaudeSessionID: claudeID, CodexSessionID: codexID,
+		}}
+	}
+	labels := func(item session.Item) string {
+		hints := home.curatedContextHints(item)
+		got := make([]string, len(hints))
+		for i, hint := range hints {
+			got[i] = hint.label
+		}
+		return strings.Join(got, ",")
+	}
+	if got := labels(row("claude", "abc", "")); got != "resume,restart fresh" {
+		t.Fatalf("claude with a saved conversation = %q", got)
+	}
+	if got := labels(row("claude", "", "")); got != "resume" {
+		t.Fatalf("claude with no saved conversation = %q", got)
+	}
+	if got := labels(row("codex", "", "codex-1")); got != "resume,restart fresh" {
+		t.Fatalf("codex with a saved conversation = %q", got)
+	}
+	if got := labels(row("gemini", "", "")); got != "resume" {
+		t.Fatalf("a tool whose conversation id is not on the list = %q", got)
+	}
+}
+
 func TestCuratedFooterDeadSessionShowsRestart(t *testing.T) {
 	home := curatedHome()
 	// Stopped Claude session with a known session id → restart + restart fresh.
@@ -3064,10 +3110,13 @@ func TestMouseClickIgnoredInPreviewPanel(t *testing.T) {
 		Action: tea.MouseActionPress,
 	}
 
-	model, _ := home.Update(msg)
+	model, cmd := home.Update(msg)
 	h := model.(*Home)
 	if h.cursor != 0 {
 		t.Errorf("cursor = %d after click in preview panel, want 0 (unchanged)", h.cursor)
+	}
+	if cmd != nil {
+		t.Errorf("click in preview panel returned a command, want none")
 	}
 }
 
@@ -3141,11 +3190,14 @@ func TestMouseClickInStackedPreviewAreaIgnored(t *testing.T) {
 	home.cursor = 0
 
 	msg := tea.MouseMsg{X: 10, Y: 25, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
-	model, _ := home.Update(msg)
+	model, cmd := home.Update(msg)
 	h := model.(*Home)
 
 	if h.cursor != 0 {
 		t.Errorf("cursor = %d after click in stacked preview area, want 0 (unchanged)", h.cursor)
+	}
+	if cmd != nil {
+		t.Errorf("click in stacked preview area returned a command, want none")
 	}
 }
 

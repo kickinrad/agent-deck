@@ -31,6 +31,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -50,64 +51,6 @@ import (
 // resolveLocksDirForSpawnLock(), which falls back to the effective XDG data
 // locks dir when the override is empty.
 var agentDeckDirOverride string
-
-// SpawnAttempt is the single-flight wrapper used by Restart(), Start(),
-// and StartWithMessage(). The lock acquisition + sibling-detect window
-// is implicit — call Run().
-//
-// The storm-discriminator is *time*, not "is a session alive". A
-// legitimate manual restart of a long-running session must proceed even
-// though tmux holds a live AGENTDECK_INSTANCE_ID-matching session; only
-// the *storm* shape — multiple spawns racing while one is in-flight —
-// should be suppressed. Run() snapshots the per-instance spawn-stamp
-// generation before acquiring the lock and re-reads it after acquisition.
-// If a sibling completed during our wait (generation advanced past our
-// snapshot), we skip; otherwise we run Spawn and stamp on success.
-type SpawnAttempt struct {
-	// InstanceID is the lock-key partition. Different instances do not
-	// serialize against each other.
-	InstanceID string
-
-	// AlreadyAlive is an optional supplementary gate. When non-nil and
-	// it returns true, Run() skips Spawn even if no stamp exists. Used
-	// by callers that already know the spawn is unnecessary (e.g. CLI
-	// `session start` pre-checks `Exists()`); leave nil to let the
-	// stamp logic decide.
-	AlreadyAlive func() bool
-
-	// Spawn is the protected critical section. Run() invokes it exactly
-	// once across concurrent callers in a storm window, and never if a
-	// sibling already completed while we were waiting on the lock.
-	Spawn func() error
-}
-
-// Run acquires the per-instance spawn lock, gates on a "spawned-while-
-// we-waited" check, and invokes Spawn. Returns the first non-nil error
-// from any step.
-func (a SpawnAttempt) Run() error {
-	if a.Spawn == nil {
-		return fmt.Errorf("SpawnAttempt: nil Spawn func")
-	}
-	beforeLock := spawnGenerationSnapshot(a.InstanceID)
-	release, err := acquireInstanceSpawnLock(a.InstanceID)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	if a.AlreadyAlive != nil && a.AlreadyAlive() {
-		return nil
-	}
-	if spawnedSince(a.InstanceID, beforeLock) {
-		return nil
-	}
-
-	if err := a.Spawn(); err != nil {
-		return err
-	}
-	recordInstanceSpawn(a.InstanceID)
-	return nil
-}
 
 // nowFn is a test seam so tests can pin time without sleeping.
 var nowFn = time.Now
@@ -169,6 +112,8 @@ func noteSpawnStampClockAnomaly(instanceID, path string, mtime, now time.Time) {
 
 // spawnGenerationSnapshot returns the stamp's current generation for use as
 // the pre-lock reference. Callers take it before acquireInstanceSpawnLock.
+var errInstanceMovedOrRemoved = errors.New("instance was moved or removed while waiting for the spawn lock")
+
 func spawnGenerationSnapshot(instanceID string) uint64 {
 	gen, _ := readSpawnGeneration(instanceID)
 	return gen
@@ -180,6 +125,25 @@ func spawnGenerationSnapshot(instanceID string) uint64 {
 // spawned yet for this instance ID).
 func spawnedSince(instanceID string, before uint64) bool {
 	gen, _ := readSpawnGeneration(instanceID)
+	return gen > before
+}
+
+// movedSince reports whether a completed transfer removed this instance after
+// the pre-lock snapshot. Start/restart distinguish this from a concurrent
+// spawn: the former must not report success for a row that no longer exists.
+func movedSince(instanceID string, before uint64) bool {
+	path, err := instanceSpawnMovePath(instanceID)
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	gen, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return false
+	}
 	return gen > before
 }
 
@@ -236,6 +200,28 @@ func recordInstanceSpawn(instanceID string) {
 		began = acquired
 	}
 	_ = os.Chtimes(stamp, began, began)
+	if movedPath, err := instanceSpawnMovePath(instanceID); err == nil {
+		_ = os.Remove(movedPath)
+	}
+}
+
+// recordInstanceMove bumps the spawn generation and leaves a distinct moved
+// marker so a Start waiting on the lock reports an error instead of treating
+// the removal as a successful concurrent spawn.
+func recordInstanceMove(instanceID string) {
+	recordInstanceSpawn(instanceID)
+	gen, _ := readSpawnGeneration(instanceID)
+	path, err := instanceSpawnMovePath(instanceID)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatUint(gen, 10)), 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // ownSpawnLockAcquiredAt is the mtime of the instance's spawn lock when this
@@ -287,8 +273,9 @@ func spawnBeganAt(instanceID string) (time.Time, bool) {
 // written while a slow start still holds the lock. The hook ts has
 // whole-second resolution, so a record from the same second as the spawn's
 // start is kept too: a stop and start inside one second reads as before.
+// An "exited" record (a clean /exit, #3603) is an end record too.
 func HookDeadFromEarlierSpawn(instanceID, hookStatus string, hookAt time.Time) bool {
-	if hookStatus != "dead" || hookAt.IsZero() || instanceID == "" {
+	if (hookStatus != "dead" && hookStatus != HookStatusExited) || hookAt.IsZero() || instanceID == "" {
 		return false
 	}
 	began, ok := spawnBeganAt(instanceID)
@@ -308,6 +295,12 @@ func MarkInstanceSpawnedForTest(instanceID string, began time.Time) {
 // suffix so an `ls` triages spawn activity per instance.
 func instanceSpawnStampPath(instanceID string) (string, error) {
 	return spawnGuardFilePath(instanceID, ".stamp")
+}
+
+// instanceSpawnMovePath records the generation at which a move removed the
+// instance; separate from the spawn stamp so a waiter can tell the two apart.
+func instanceSpawnMovePath(instanceID string) (string, error) {
+	return spawnGuardFilePath(instanceID, ".moved")
 }
 
 // spawnGuardIDPattern is the allow-list for the instance component of a

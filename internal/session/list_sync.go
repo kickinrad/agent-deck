@@ -69,10 +69,37 @@ var listSyncLog = logging.ForComponent(logging.CompSession)
 
 // RemoteSyncRow is one session in a sync reply: exactly the fields a legacy
 // `list --json` decode keeps (RemoteSessionInfo), with the same values, plus
-// the instance's sort order so a delta can carry a reorder.
+// the instance's sort order and rank so a delta can carry a reorder.
+//
+// The legacy listing is state.db's order: by sort order, ties in the order
+// the rows were stored. Order is per group, so ties are common, and neither
+// created_at (whole seconds) nor the id gives their order back. Rank is the
+// row's place among the listed rows with the same Order (RemoteSyncRanks),
+// so (Order, Rank) is the legacy order. A remote that predates Rank sends 0.
 type RemoteSyncRow struct {
 	RemoteSessionInfo
 	Order int `json:"order"`
+	Rank  int `json:"rank,omitempty"`
+}
+
+// RemoteSyncRanks gives every instance of a listing, in the listing's order,
+// its rank: how many instances before it have the same Order. A new session
+// is stored last, so it takes the next rank of its order and moves no other
+// row; a removed or reordered row re-ranks only the rows of its own order.
+func RemoteSyncRanks(listing []*Instance) map[string]int {
+	ranks := make(map[string]int, len(listing))
+	next := map[int]int{}
+	for _, inst := range listing {
+		if inst == nil {
+			continue
+		}
+		if _, dup := ranks[inst.ID]; dup {
+			continue
+		}
+		ranks[inst.ID] = next[inst.Order]
+		next[inst.Order]++
+	}
+	return ranks
 }
 
 // RemoteSyncCounts is how many listed sessions the profile has per scope,
@@ -500,6 +527,25 @@ func RemoteSyncFocusAnswer(journalPath string, rows []RemoteSyncRow, req RemoteS
 	if err != nil {
 		return RemoteSyncEnvelope{}, err
 	}
+	return remoteSyncFocusEnvelope(epoch, scope, rows, req), nil
+}
+
+// RemoteSyncLookupAnswer is a focus pass that touches no journal: the
+// fork-origin lookup (#3639), which asks with --include-superseded for
+// rows the listings hide. Recording those in the journal would make the
+// next cursor reply report them removed, so the reply is built from rows
+// alone, with no epoch. Counts is left for the caller.
+func RemoteSyncLookupAnswer(rows []RemoteSyncRow, req RemoteSyncRequest) (RemoteSyncEnvelope, error) {
+	scope, err := ParseRemoteSyncScope(req.Scope)
+	if err != nil {
+		return RemoteSyncEnvelope{}, err
+	}
+	return remoteSyncFocusEnvelope("", scope, rows, req), nil
+}
+
+// remoteSyncFocusEnvelope is a focus reply: rows, then the ids asked for
+// that rows lack, in Removed.
+func remoteSyncFocusEnvelope(epoch, scope string, rows []RemoteSyncRow, req RemoteSyncRequest) RemoteSyncEnvelope {
 	env := RemoteSyncEnvelope{Sync: RemoteSyncVersion, Epoch: epoch, Cursor: req.Cursor, Scope: scope, Sessions: []RemoteSyncRow{}, Removed: []string{}}
 	have := make(map[string]bool, len(rows))
 	for _, r := range rows {
@@ -512,5 +558,5 @@ func RemoteSyncFocusAnswer(journalPath string, rows []RemoteSyncRow, req RemoteS
 			env.Removed = append(env.Removed, id)
 		}
 	}
-	return env, nil
+	return env
 }

@@ -2,8 +2,6 @@ package session
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -47,12 +45,13 @@ type wakeNudgeWiring struct {
 	now    func() time.Time
 	isIdle func(target *Instance, targetKind string) bool
 	send   func(parent *Instance, profile, message string) error
-	// legs counts the pi doorbells this wiring's dispatch has in flight.
+	// legs counts the wake doorbells (pi and typed) this wiring's dispatch has in flight.
 	legs legTracker
 }
 
 // defaultWakeNudgeWiring is the production wiring: a debounced nudger, the wall
-// clock, the parent idle probe, and a best-effort non-blocking pane send.
+// clock, the conductor-scoped idle probe, and a best-effort non-blocking pane
+// send.
 func defaultWakeNudgeWiring() *wakeNudgeWiring {
 	w := &wakeNudgeWiring{
 		nudger: NewWakeNudger(defaultWakeNudgeDebounce),
@@ -65,8 +64,8 @@ func defaultWakeNudgeWiring() *wakeNudgeWiring {
 
 // nudge runs one debounced, idle-gated wake send of message to parent through
 // the wiring's injected clock, idle probe and sender. targetKind is the
-// record's TargetKind ("parent" or "reply"); the idle gate admits a reply
-// target only when it is Claude-compatible.
+// record's TargetKind ("parent" or "reply"); the idle gate admits a
+// non-conductor target only for a reply.
 func (w *wakeNudgeWiring) nudge(parent *Instance, targetKind, profile, message string) (bool, error) {
 	now := time.Now()
 	if w.now != nil {
@@ -84,7 +83,7 @@ func (w *wakeNudgeWiring) nudge(parent *Instance, targetKind, profile, message s
 
 // fireWakeNudge invokes the Tier-2 wake-nudge for a parent that just had a
 // completion durably committed. It is best-effort and MUST NOT affect the commit
-// result: a nil wiring, a busy parent, or a send error are all
+// result: a nil wiring, a non-conductor/busy parent, or a send error are all
 // swallowed (the durable record still drains on the next turn/heartbeat). A
 // panic in the injected probe/send is recovered so a wake bug can never take
 // down the producer. It reports whether a wake line was actually sent.
@@ -106,9 +105,6 @@ func (n *TransitionNotifier) fireWakeNudge(parent *Instance, event TransitionNot
 	// into the turn this line starts.
 	line := NudgeHeadline(event)
 	sent, err := w.nudge(parent, event.TargetKind, event.Profile, line)
-	if errors.Is(err, errWakeNotReserved) {
-		return
-	}
 	if err != nil {
 		// Best-effort: a failed wake is harmless. Log once at debug-ish level so
 		// the operator can see WHY a pane wasn't woken without it being an error.
@@ -123,42 +119,6 @@ func (n *TransitionNotifier) fireWakeNudge(parent *Instance, event TransitionNot
 		SpoolCommsWake(parent.ID, "inbox", "tmux", line, "")
 	}
 	return sent
-}
-
-// errWakeNotReserved is a reserved wake's send step finding nothing left to
-// wake for: every record it covers was consumed or already submitted.
-var errWakeNotReserved = errors.New("wake not reserved")
-
-// fireReservedWakeNudge is fireWakeNudge for a record in parent's own inbox.
-// Once the idle gate and the debounce pass, every pending record that wakes
-// the parent (wakes reports which) is durably marked submitted before the
-// send: one wake drains the whole queue, and a no-wait send has no
-// acknowledgement that is safe to treat as delivery, so neither the daemon's
-// idle reconciliation nor a restarted daemon wakes the parent for those
-// records again. A busy or debounced nudge marks nothing, so the records stay
-// retryable. It reports whether a wake line was actually sent.
-func (n *TransitionNotifier) fireReservedWakeNudge(parent *Instance, event TransitionNotificationEvent, wakes func(TransitionNotificationEvent) bool) bool {
-	w := n.wake
-	if w == nil || parent == nil {
-		return false
-	}
-	// The copy leaves legs behind: w.send still dispatches through w and its
-	// own leg tracker.
-	reserving := wakeNudgeWiring{nudger: w.nudger, now: w.now, isIdle: w.isIdle}
-	reserving.send = func(target *Instance, profile, message string) error {
-		reserved, err := reserveInboxWake(target.ID, wakes)
-		if err != nil {
-			return fmt.Errorf("reserve wake: %w", err)
-		}
-		if !reserved {
-			return errWakeNotReserved
-		}
-		if w.send == nil {
-			return nil
-		}
-		return w.send(target, profile, message)
-	}
-	return (&TransitionNotifier{wake: &reserving}).fireWakeNudge(parent, event)
 }
 
 // parentIsNudgeableIdle reports whether parent is safe to wake with a send-keys
@@ -183,7 +143,14 @@ func parentIsNudgeableIdle(parent *Instance, targetKind string) bool {
 	if parent == nil || !isWakeTarget(parent, targetKind) {
 		return false
 	}
-	if refreshStatusBounded(parent, statusProbeBudget) {
+	return parentPaneIdle(parent)
+}
+
+// parentPaneIdle re-probes parent's status under the probe budget and
+// reports whether it is idle or waiting (not mid-turn). A probe that
+// overruns the budget counts as not idle.
+func parentPaneIdle(parent *Instance) bool {
+	if parent == nil || refreshStatusBounded(parent, statusProbeBudget) {
 		return false
 	}
 	switch parent.Status {
@@ -231,11 +198,12 @@ func wakeParentsHarness(tool string) bool {
 }
 
 // isWakeableCodexTool reports whether tool is the Codex harness this wake
-// path types into: exactly "codex", the one Codex tool whose input box the
-// composer-draft guard reads (composerDraftReaderFor in cmd/agent-deck). A
-// custom compatible_with = "codex" tool has no draft guard, and a Codex
-// prompt line with text in it still reads as a prompt, so a wake could be
-// submitted over a half-written message: it is not woken by wake_parents.
+// path types into: exactly "codex". A custom compatible_with = "codex" tool
+// is not woken by wake_parents (nor given the drain hint or recorded as a
+// report target). Its input box is now read by the composer-draft guard
+// (composerDraftReaderFor in cmd/agent-deck), so a typed wake into it, such
+// as a custom Codex conductor's, is held and refused over a half-written
+// message; widening wake_parents to it is a separate decision.
 func isWakeableCodexTool(tool string) bool {
 	return tool == "codex"
 }
@@ -246,10 +214,18 @@ func wakeDrainHarness(tool string) bool {
 	return isWakeableCodexTool(tool) || tool == "antigravity"
 }
 
-// wakeNeedsDrainHint reports whether target's wake line must name the drain
-// command (wakeDrainHarness).
+// wakeNeedsDrainHint reports whether target has no prompt-time inbox drain
+// and is a harness that can run one when told: the codex tool, agy, or a Claude
+// session whose last turn edge was deferred (issue #3617: its hooks could not
+// be proven its own Claude's, so its prompt-time drain injects nothing).
 func wakeNeedsDrainHint(target *Instance) bool {
-	return target != nil && wakeDrainHarness(target.Tool)
+	if target == nil {
+		return false
+	}
+	if wakeDrainHarness(target.Tool) {
+		return true
+	}
+	return IsClaudeCompatible(target.Tool) && InboxDeferred(target.ID)
 }
 
 // wakeLineFor is the line typed into target's pane for message. A Codex
@@ -263,7 +239,11 @@ func wakeLineFor(target *Instance, message string) string {
 		return message
 	}
 	line := strings.TrimSuffix(strings.TrimSpace(message), nudgeContextSuffix)
-	return line + " · run `agent-deck inbox drain --json " + target.ID + "` for the details"
+	if !wakeDrainHarness(target.Tool) {
+		// A deferred Claude session: the records are waiting, not in context.
+		return line + " · records are waiting: run `" + InboxDrainCommand(target.ID) + "` for the details"
+	}
+	return line + " · run `" + InboxDrainCommand(target.ID) + "` for the details"
 }
 
 // sendWakeNudge fires one best-effort wake into the parent conductor's pane and
@@ -275,43 +255,32 @@ func sendWakeNudge(parent *Instance, profile, message string) error {
 	return wakeDispatch(&strayLegs, parent, profile, message)
 }
 
-// dispatch is the wiring's own sendWakeNudge: its pi doorbells are counted on
+// dispatch is the wiring's own sendWakeNudge: its doorbells are counted on
 // this wiring, so its notifier's Flush waits for them and for no one else's.
 func (w *wakeNudgeWiring) dispatch(parent *Instance, profile, message string) error {
-	return wakeDispatch(&w.legs, parent, profile, message)
+	return wakeDispatchVia(&w.legs, w.nudger, parent, profile, message)
 }
 
 // wakeNeedsInputPrompt reports whether a typed wake into target is sent with
-// --require-input-prompt (issue #3131): a Claude-compatible session that is
-// not a conductor. Those are ordinary sessions (a reply target, a parent
-// woken by a kickoff reply or [inbox] wake_parents), often the one a person
-// is working in, and the idle gate admits StatusWaiting, which also covers a
-// pane sitting at a permission dialog or a picker. The guard refuses an open
-// menu before any key is typed; the record still drains at the next turn.
-// Every wake into a Codex-compatible pane, a conductor's included, also
-// carries the guard (issue #3165): it refuses an open Codex approval and a
-// pane without an idle prompt, so a wake line never answers an approval.
+// --require-input-prompt: every Claude- or Codex-compatible session, a
+// conductor included (issues #3131, #3165). The idle gate admits
+// StatusWaiting, which also covers a pane sitting at a permission dialog or a
+// picker, and the Enter of an unguarded wake line answers it. The guard
+// refuses an open menu or approval, and a pane without an input prompt,
+// before any key is typed; the record stays in the inbox for a later drain.
 // It is deliberately wider than isWakeableCodexTool: a custom Codex-compatible
-// conductor is woken as a conductor (as before this change), and the guard
-// refuses an open menu or approval there. It does not protect a half-written
-// message in that conductor's input box: the composer-draft guard reads only
-// the codex tool. That gap predates the Codex-parent wake and is not widened
-// by it.
-// Claude conductor wakes, and the typed fallback for other harnesses (a pi
-// doorbell with no extension listening), keep the send they always had.
+// conductor is woken as a conductor and still gets the guard. A half-written
+// message in an input box is protected by the composer-draft guard
+// (composerDraftReaderFor). Any other harness (a pi doorbell fallback with no
+// extension listening, a Hermes or other non-Claude, non-Codex conductor)
+// keeps an unguarded send: the guard cannot read their prompts, so a wake's
+// Enter can reach a dialog there. A refused wake is retried (runWakeRetry).
 func wakeNeedsInputPrompt(target *Instance) bool {
 	if target == nil {
 		return false
 	}
-	if IsCodexCompatible(target.Tool) && !IsClaudeCompatible(target.Tool) {
-		return true
-	}
-	// agy's sign-in and workspace-trust menus are idle too: the guard keeps a
-	// wake line out of them.
-	if target.Tool == "antigravity" {
-		return true
-	}
-	return IsClaudeCompatible(target.Tool) && !isConductorSession(target)
+	// agy's sign-in and workspace-trust menus are idle too.
+	return IsClaudeCompatible(target.Tool) || IsCodexCompatible(target.Tool) || target.Tool == "antigravity"
 }
 
 // sendWakeNudgeTyped types one wake line into target's pane through the
@@ -372,14 +341,22 @@ var wakeNudgeExec = func(ctx context.Context, bin string, args ...string) error 
 // environment variable, not a flag, so an older binary simply ignores it.
 const MachineSendEnv = "AGENTDECK_SEND_MACHINE"
 
-// sendWakeNudgeNoWait shells out to `agent-deck [-p profile] session send <ref>
-// <msg> --no-wait -q`. --no-wait keeps it fire-and-forget: it neither blocks for
-// the agent's ready state nor waits for a reply, so it returns fast even if the
-// pane is wedged. The context deadline is a belt-and-suspenders backstop for the
-// case where even the subprocess itself hangs.
-func sendWakeNudgeNoWait(profile, ref, message string) error {
-	return sendWakeNudgeCmd(profile, ref, message, false)
-}
+// UnattendedSendEnv marks a `session send` agent-deck runs on a timer with
+// nobody watching: the conductor heartbeat (script and bridge) and the
+// standing-order timer. Their --require-input-prompt guard then covers only
+// the typed leg, as a wake's does (#3389): with send_transport = "auto" they
+// take Claude's messaging socket, which never reaches the input box or a
+// dialog, and only a typed fallback is guarded. They are still recorded as
+// sends. An environment variable, so an older binary simply ignores it.
+const UnattendedSendEnv = "AGENTDECK_SEND_UNATTENDED"
+
+// WakeRefusedExitCode is the exit status of a wake send (MachineSendEnv)
+// refused before any key reached the pane: an open menu or dialog, no input
+// prompt, a draft in the input box, or another sender holding the target.
+// Only this status starts the wake retry (runWakeRetry); a send that may
+// have typed (a timeout, typed-not-submitted, no evidence) is not retried,
+// so a submitted line is never typed twice.
+const WakeRefusedExitCode = 3
 
 // sendWakeNudgeCmd is sendWakeNudgeNoWait with the input-prompt guard
 // chosen by the caller (wakeNeedsInputPrompt).

@@ -127,8 +127,10 @@ func cliSessionStart(profile string, args []string) {
 		"id":      started.ID,
 		"title":   started.Title,
 	}
-	if started.Warning != "" {
-		jsonData["warning"] = started.Warning
+	sent := "message sent"
+	if !addMessageWarningJSON(jsonData, started.Warning) {
+		sent = "message not confirmed"
+		jsonData["session_id"] = started.ID // as launch names it: the session is there
 	}
 	if started.Tmux != "" {
 		jsonData["tmux"] = started.Tmux
@@ -140,7 +142,7 @@ func cliSessionStart(profile string, args []string) {
 	if started.Message != "" {
 		jsonData["message"] = started.Message
 		jsonData["message_pending"] = false
-		out.Success(fmt.Sprintf("Started session: %s (message sent)", started.Title), jsonData)
+		out.Success(fmt.Sprintf("Started session: %s (%s)", started.Title, sent), jsonData)
 	} else {
 		out.Success(fmt.Sprintf("Started session: %s", started.Title), jsonData)
 	}
@@ -177,6 +179,9 @@ func cliSessionStop(profile string, args []string) {
 		exitCoreError(out, &jsonOutput, res, nil)
 	}
 	stopped := res.Out.(core.SessionStopOut)
+	if stopped.Notice != "" {
+		fmt.Fprintln(os.Stderr, stopped.Notice)
+	}
 
 	if jsonOutput.envelope() {
 		printEnvelope(res)
@@ -205,6 +210,8 @@ func cliSessionRestart(profile string, args []string) {
 	force := fs.Bool("force", false, "Restart even if the session is already healthy and fresh (bypasses issue #30 guard)")
 	all := fs.Bool("all", false, "Restart all active sessions")
 	ifIdle := fs.Bool("if-idle", false, "Restart only if the session is idle at an empty prompt, checked under the send lock (skipped otherwise); a conductor gets no recovery turn")
+	ifStopped := fs.Bool("if-stopped", false, "Restart only if the session has no live pane and is not queued")
+	fresh := fs.Bool("fresh", false, "Start a new conversation (requires --if-stopped)")
 	envFlags := newEnvVarFlags()
 	fs.Var(envFlags, "env", "Environment variable in KEY=VALUE format for the restarted process (can be repeated)")
 
@@ -257,12 +264,14 @@ func cliSessionRestart(profile string, args []string) {
 	}
 
 	res := runCore(profile, &jsonOutput, core.IDSessionRestart, core.SessionRestartIn{
-		Profile: profile,
-		Session: fs.Arg(0),
-		All:     *all,
-		Force:   *force,
-		Env:     envFlags.Map(),
-		IfIdle:  *ifIdle,
+		Profile:   profile,
+		Session:   fs.Arg(0),
+		All:       *all,
+		Force:     *force,
+		Env:       envFlags.Map(),
+		IfIdle:    *ifIdle,
+		IfStopped: *ifStopped,
+		Fresh:     *fresh,
 	}, func(ev core.Event) {
 		if !human {
 			return
