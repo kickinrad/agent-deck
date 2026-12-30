@@ -72,6 +72,18 @@ func ParseDoneSentinel(line string) (DoneSignal, bool) {
 func ScanDoneSentinel(text string) (DoneSignal, bool) {
 	var found DoneSignal
 	var ok bool
+	eachLine(text, func(line string, code bool) {
+		if sig, valid := ParseDoneSentinel(line); valid && !code {
+			found = sig
+			ok = true
+		}
+	})
+	return found, ok
+}
+
+// eachLine calls visit with every line of text and whether it belongs to a
+// fenced code block, the fence lines included.
+func eachLine(text string, visit func(line string, code bool)) {
 	var open codeFence // zero: not inside a fenced block
 	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
@@ -80,19 +92,17 @@ func ScanDoneSentinel(text string) (DoneSignal, bool) {
 			if indent <= open.indent+3 && open.closedBy(trimmed) {
 				open = codeFence{}
 			}
+			visit(line, true)
 			continue
 		}
 		if f, isFence := fenceOpener(trimmed); isFence {
 			f.indent = indent
 			open = f
+			visit(line, true)
 			continue
 		}
-		if sig, valid := ParseDoneSentinel(line); valid {
-			found = sig
-			ok = true
-		}
+		visit(line, false)
 	}
-	return found, ok
 }
 
 // codeFence is an open Markdown code fence: its character, run length and

@@ -49,7 +49,6 @@ var (
 	askEmphasis    = regexp.MustCompile("[*_`]{1,2}(\\S(?:.*?\\S)?)[*_`]{1,2}")
 	askLine        = regexp.MustCompile(`^ASK(?: +([a-z-]+))?: *(\S.*)$`)
 	askChoices     = regexp.MustCompile(`^(.*?)\s*\[([^\[\]]*\|[^\[\]]*)\]$`)
-	askFence       = regexp.MustCompile("^\\s*(```|~~~)")
 )
 
 // ParseAskLine reads one line as an ask. A quote or a list item only talks
@@ -107,21 +106,18 @@ func askCapital(text string) string {
 // AsksIn is the asks of one message, in order.
 func AsksIn(body string) []Ask {
 	var asks []Ask
-	code, last, lastInCode := false, "", false
-	for _, line := range strings.Split(body, "\n") {
-		if askFence.MatchString(line) {
-			code = !code
-		}
+	last, lastInCode := "", false
+	eachLine(body, func(line string, code bool) {
 		if strings.TrimSpace(line) != "" {
 			last, lastInCode = line, code
 		}
 		if code {
-			continue
+			return
 		}
 		if ask, ok := ParseAskLine(line); ok {
 			asks = append(asks, ask)
 		}
-	}
+	})
 	// shortcut: the old marker still counts as a last line, until every rule
 	// file teaches ASK.
 	if rest, ok := strings.CutPrefix(askPlain(last), "NEED:"); ok && !lastInCode {

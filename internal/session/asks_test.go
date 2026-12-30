@@ -41,6 +41,10 @@ func TestAskGrammar(t *testing.T) {
 		{"Ask question: x", nil},
 		{"All done. Want me to restore the rule?", nil},
 		{"QUESTION: which one", nil},
+		{"~~~\n```\nASK approval: Delete it?\n```\n~~~", nil},
+		{"````\n```\nASK approval: Delete it?\n```\n````", nil},
+		{"```foo```\nASK task: x", []Ask{{"task", "X", []string{"Done"}}}},
+		{"```\ncode\n```\nASK task: x", []Ask{{"task", "X", []string{"Done"}}}},
 		// The old marker, as the last line only.
 		{"Built.\n\nNEED: a key", []Ask{{"question", "A key", []string{}}}},
 		{"NEED: a key\n\nMore text.", nil},
