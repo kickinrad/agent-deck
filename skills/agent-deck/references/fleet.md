@@ -56,9 +56,9 @@ agent-deck launch <path> -c claude --parent <actual-delegator-id> -m "<task for 
   inherit that session's group unless `--group` is explicitly set.
 - **Groups organize the sidebar.** They neither select monitoring or recovery
   nor grant control over a session.
-- **`--assert-done` is on by default for `-c claude`**: the child's message gets
-  a final-step instruction to print the completion sentinel
-  (`===AGENTDECK_DONE=== status=ok summary=…`) so "done" is trustworthy.
+- **Every child is told to end with the completion sentinel**, so "done" is
+  trustworthy. Its identity block says so; a Claude child without that block
+  gets it in its first message (`--assert-done`, on by default).
 - Run it N times (different `<path>` and `-m` per child) to fan out a fleet.
 
 Useful flags:
@@ -68,8 +68,7 @@ Useful flags:
 - `--no-assert-done` — skip the completion-sentinel instruction.
 - `--no-tag` — do not start the message with the `[agent-deck from:<your id>]`
   envelope. By default a launch from inside your session tags it, so the child's
-  first turn counts as a reply to you: when that turn ends with the completion
-  sentinel, a question or an error, you are woken if you are an idle Claude
+  first turn counts as a reply to you: when that turn stops for any reason, you are woken if you are an idle Claude
   session, even if you are not a conductor. A child launched with
   `--no-transition-notify` is never tagged.
 

@@ -6,6 +6,7 @@ import "strings"
 // generated template. Installers compare its fully rendered form byte-for-byte
 // before migrating, so any user customization is preserved.
 func previousConductorInstructionsTemplate(template string) string {
+	template = preAskConductorInstructionsTemplate(template)
 	template = preStandingOrdersConductorInstructionsTemplate(template)
 	template = preArchivedSessionsConductorInstructionsTemplate(template)
 	template = preHarnessControlConductorInstructionsTemplate(template)
@@ -115,6 +116,31 @@ func preSubstateGuidanceConductorInstructionsTemplate(template string) string {
 		`| `+"`"+`error`+"`"+` (red) | Session crashed or missing | Try `+"`"+`session restart`+"`"+`. If that fails, escalate. |`, 1)
 }
 
+// conductorAskWording turns the words that teach ASK back into the ones every
+// release before them shipped (NEED: lines, and a tier rule that woke only for
+// a done line, an error or a question).
+var conductorAskWording = strings.NewReplacer(
+	"ASK question: api-fix - run its integration tests against staging or prod? [Staging | Prod]",
+	"NEED: api-fix - asking whether to run integration tests against staging or prod",
+	"`ASK` / `[urgent]` lines reach the user now",
+	"`NEED:` / `[urgent]` lines reach the user now",
+	"(an `ASK approval:` line or `agent-deck ask`)",
+	"(a `NEED:` line or `agent-deck ask`)",
+	"\"ASK question: @alice (#bugs): the login button is broken, fix it now?\"",
+	"\"NEED: @alice (#bugs): login button broken\"",
+	"(a child\nstopped: it asks, is blocked, is done, failed or went silent) wakes you;",
+	"(a completion\nsentinel, an error, or an explicit question to you) wakes you;",
+	"(a notice, such as a restart) waits",
+	"(progress in a turn a background task started) waits",
+)
+
+// preAskConductorInstructionsTemplate reconstructs the template from before
+// ASK lines, so a conductor written then is recognised as generated and
+// migrated.
+func preAskConductorInstructionsTemplate(template string) string {
+	return conductorAskWording.Replace(template)
+}
+
 // preStrictUrgentRuleConductorInstructionsTemplate restores the urgent-tier
 // sentence v1.16.24 shipped ("or a reply to something you or a human sent").
 func preStrictUrgentRuleConductorInstructionsTemplate(template string) string {
@@ -128,7 +154,7 @@ func preStrictUrgentRuleConductorInstructionsTemplate(template string) string {
 // ([urgent]/[info] markers, conductor notify). Per-name templates never
 // carried it, so this is a no-op for them.
 func preHumanTierConductorInstructionsTemplate(template string) string {
-	return strings.Replace(template, conductorHeartbeatReplyDoc, conductorHeartbeatReplyDocV0, 1)
+	return strings.Replace(template, preAskConductorInstructionsTemplate(conductorHeartbeatReplyDoc), conductorHeartbeatReplyDocV0, 1)
 }
 
 // conductorSessionsQuickCommandRow is the `/sessions` quick-command row.
@@ -173,21 +199,21 @@ const conductorStandingOrdersSection = "\n\n## Standing Orders\n\n" +
 	"agent-deck -p <PROFILE> orders add <name> --every 15m --check '<cheap shell command>' --do '<what to do when it changes>' --ask-first 'merge, push'\n" +
 	"agent-deck -p <PROFILE> orders list        # also: orders pause|resume|rm <name>\n" +
 	"```\n\n" +
-	"A timer runs each due check every minute with no AI. You are woken only when its output changes, by a message starting `[ORDER <name>]` with the old and new output, the `do:` text and the ask-first list. In that turn: if the change needs nothing, reply exactly `NO_REPLY`; ask the user (a `NEED:` line or `agent-deck ask`) before anything on the ask-first list, since nobody is watching and a permission prompt is denied; never add, change or remove orders (the CLI refuses from an order-started turn)."
+	"A timer runs each due check every minute with no AI. You are woken only when its output changes, by a message starting `[ORDER <name>]` with the old and new output, the `do:` text and the ask-first list. In that turn: if the change needs nothing, reply exactly `NO_REPLY`; ask the user (an `ASK approval:` line or `agent-deck ask`) before anything on the ask-first list, since nobody is watching and a permission prompt is denied; never add, change or remove orders (the CLI refuses from an order-started turn)."
 
 // preStandingOrdersConductorInstructionsTemplate reconstructs the template
 // from before the Standing Orders section, so a conductor written then is
 // recognised as generated and migrated. Per-name templates never carried
 // it, so this is a no-op there.
 func preStandingOrdersConductorInstructionsTemplate(template string) string {
-	return strings.Replace(template, conductorStandingOrdersSection, "", 1)
+	return strings.Replace(template, preAskConductorInstructionsTemplate(conductorStandingOrdersSection), "", 1)
 }
 
 // conductorHeartbeatReplyDoc is the tail of the heartbeat reply-format
 // example as of #2469 (urgent/info markers, conductor notify);
 // conductorHeartbeatReplyDocV0 is the wording v1.11.0-v1.16.24 shipped.
 const (
-	conductorHeartbeatReplyDoc   = "[info] docs-lane merged its PR\n```\n\nYour response is parsed by tier: `NEED:` / `[urgent]` lines reach the user now (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, everything else (`[STATUS]`, `AUTO:`) stays local.\n\nOutside a heartbeat (a wake-nudge or Stop-block turn) nothing you write reaches the user, so for a decision the user must act on now run `agent-deck conductor notify --tier urgent \"<one line>\"`, and `--tier info \"<one line>\"` for progress worth a digest. At most one urgent per decision."
+	conductorHeartbeatReplyDoc   = "[info] docs-lane merged its PR\n```\n\nYour response is parsed by tier: `ASK` / `[urgent]` lines reach the user now (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, everything else (`[STATUS]`, `AUTO:`) stays local.\n\nOutside a heartbeat (a wake-nudge or Stop-block turn) nothing you write reaches the user, so for a decision the user must act on now run `agent-deck conductor notify --tier urgent \"<one line>\"`, and `--tier info \"<one line>\"` for progress worth a digest. At most one urgent per decision."
 	conductorHeartbeatReplyDocV0 = "```\n\nYour response is parsed: if it contains `NEED:` lines, those get forwarded to the user (via remote channels if configured, or visible in the TUI/task-log)."
 )
 
@@ -210,7 +236,13 @@ const (
 // those releases is treated as user-edited and left alone.
 func conductorInstructionsGenerations(template string) []string {
 	var gens []string
-	// Newest first: the release before the Standing Orders section.
+	// Newest first: the release before ASK lines. Every older generation is
+	// reconstructed from it.
+	if noAsk := preAskConductorInstructionsTemplate(template); noAsk != template {
+		gens = append(gens, noAsk)
+		template = noAsk
+	}
+	// Then the release before the Standing Orders section.
 	if noOrders := preStandingOrdersConductorInstructionsTemplate(template); noOrders != template {
 		gens = append(gens, noOrders)
 		template = noOrders
@@ -342,9 +374,9 @@ automatically when your agent supports hooks (Claude Code): at the start of ever
 for urgent records, so this heartbeat drain is the fallback — together they guarantee no
 completion is missed. Agents without hooks (Codex, Hermes) get the records only from this drain.
 
-Records are tiered and carry the child's own text (issue #2469): ` + "`" + `urgent` + "`" + ` (a completion
-sentinel, an error, or an explicit question to you) wakes you;
-` + "`" + `info` + "`" + ` (progress in a turn a background task started) waits for your next turn or a
+Records are tiered and carry the child's own text (issue #2469): ` + "`" + `urgent` + "`" + ` (a child
+stopped: it asks, is blocked, is done, failed or went silent) wakes you;
+` + "`" + `info` + "`" + ` (a notice, such as a restart) waits for your next turn or a
 digest. Act on the text in the record. Do NOT run ` + "`" + `session output` + "`" + ` on a child whose
 record you already have unless the text is clipped and you need the rest.` + conductorNoOpNoticeRule + `
 
@@ -362,7 +394,7 @@ or:
 [STATUS] Auto-responded to 1 session. 1 needs your attention.
 
 AUTO: frontend - told it to use the existing auth middleware
-NEED: api-fix - asking whether to run integration tests against staging or prod
+ASK question: api-fix - run its integration tests against staging or prod? [Staging | Prod]
 ` + conductorHeartbeatReplyDoc + conductorStandingOrdersSection + `
 
 ## State Management
@@ -462,7 +494,7 @@ When messages arrive from Slack, the bridge tags them with sender and channel co
 Use these tags to:
 - **Identify the requester** when logging actions or escalating
 - **Route by channel** — messages from #bugs are likely bug reports, #ideas are feature requests
-- **Include sender context in escalations** — e.g., "NEED: @alice (#bugs): login button broken"
+- **Include sender context in escalations** — e.g., "ASK question: @alice (#bugs): the login button is broken, fix it now?"
 
 If the bridge cannot resolve a name (temporary API failure), the raw Slack ID appears alone (e.g., ` + "`" + `[from:U12345 (U12345)]` + "`" + `, ` + "`" + `[channel:C99999]` + "`" + `). Failed lookups are retried automatically after 5 minutes.
 

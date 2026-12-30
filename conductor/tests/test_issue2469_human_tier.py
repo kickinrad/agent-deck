@@ -1,6 +1,6 @@
 """Regression tests for issue #2469 (conductor -> human tier).
 
-The bridge used to forward only heartbeat NEED: lines, with retire counters
+The bridge used to forward only heartbeat ASK lines, with retire counters
 held in memory. Now:
   * heartbeat / scanned replies go through `agent-deck conductor tier-filter`
     (urgent now, info queued, retire counts on disk), falling back to the
@@ -34,7 +34,7 @@ def _fresh_send_locks():
     yield
     bridge._HUMAN_SEND_LOCKS.clear()
 
-NEED = "NEED: api-fix - staging or prod?"
+NEED = "ASK question: api-fix - staging or prod?"
 
 
 def _ok(payload) -> subprocess.CompletedProcess:
@@ -355,7 +355,7 @@ class StatefulCLI:
         if args[:2] == ("conductor", "outbox"):
             return _ok(pending)
         if args[:2] == ("conductor", "tier-filter"):
-            send = [l for l in (input_text or "").splitlines() if l.startswith("NEED:")]
+            send = [l for l in (input_text or "").splitlines() if l.startswith("ASK ")]
             info = [i for i in pending if i["tier"] == "info"]
             return _ok({"send_now": send, "queued": 0, "digest_due": bool(send and info),
                         "digest": info if send else []})
@@ -389,7 +389,7 @@ class TestOneSenderPerConductor2469:
             )
 
         with mock.patch.object(bridge, "discover_conductors", return_value=OPS), \
-             mock.patch.object(bridge, "get_session_output", return_value="NEED: dup needs a key"), \
+             mock.patch.object(bridge, "get_session_output", return_value="ASK question: dup needs a key"), \
              mock.patch.object(bridge, "_human_outbox_signature", return_value=(1, 1)), \
              mock.patch.object(bridge, "run_cli", cli):
             _run(both())
@@ -438,7 +438,7 @@ class TestRefusedMessageNeverBlocks2469:
     def test_other_telegram_errors_still_fail_the_send(self):
         bot = mock.MagicMock()
         bot.send_message = mock.AsyncMock(side_effect=RuntimeError("Forbidden: bot was blocked by the user"))
-        assert _run(bridge._deliver_need_alert("NEED: x", 42, bot, None, None, None, None)) is False
+        assert _run(bridge._deliver_need_alert("ASK question: x", 42, bot, None, None, None, None)) is False
         assert bot.send_message.await_count == 1
 
     def test_need_alert_with_unbalanced_digest_reaches_a_telegram_only_human(self):

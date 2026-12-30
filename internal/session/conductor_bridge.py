@@ -185,7 +185,7 @@ MM_MAX_LENGTH = 16000
 # plain reply text that prompt injection can steer the conductor into
 # printing, so only real images (checked by magic bytes, at most
 # IMAGE_UPLOAD_MAX_BYTES) that resolve, after symlinks, inside the replying
-# conductor's own dir (CONDUCTOR_DIR/<name>) are uploaded, and NEED alerts
+# conductor's own dir (CONDUCTOR_DIR/<name>) are uploaded, and ASK alerts
 # and the human outbox never upload at all.
 IMAGE_MARKER_RE = re.compile(r"\[IMAGE:(?P<path>[^\]]+)\]")
 IMAGE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
@@ -2302,12 +2302,16 @@ def parse_conductor_prefix(text: str, conductor_names: list[str]) -> tuple[str |
 
 
 # ---------------------------------------------------------------------------
-# NEED-line retire (issue #971)
+# ASK-line retire (issue #971)
 # ---------------------------------------------------------------------------
 
-# Default: after this many *consecutive* identical NEED: lines, escalate
+# Default: after this many *consecutive* identical ASK lines, escalate
 # once with a distinct "STILL BLOCKED" tactic, then drop on later cycles.
 NEED_RETIRE_THRESHOLD = 3
+
+# An ask on a line of its own: `ASK question|approval|task: words`, bold or
+# not. internal/session/asks.go owns the grammar.
+ASK_LINE = re.compile(r"^[*_]*ASK(?: +[a-z-]+)?:[*_]* *\S")
 
 
 def filter_need_lines(
@@ -2315,25 +2319,25 @@ def filter_need_lines(
     prev_counts: dict,
     threshold: int = NEED_RETIRE_THRESHOLD,
 ) -> dict:
-    """De-duplicate consecutive identical heartbeat NEED: lines (issue #971).
+    """De-duplicate consecutive identical heartbeat ASK lines (issue #971).
 
     Args:
-      response: full conductor reply text (may contain zero or more NEED: lines).
+      response: full conductor reply text (may contain zero or more ASK lines).
       prev_counts: per-line consecutive-occurrence counts from the previous
-        heartbeat cycle, keyed by the trimmed NEED: line text.
-      threshold: how many consecutive cycles of an identical NEED: line trigger
+        heartbeat cycle, keyed by the trimmed ASK line text.
+      threshold: how many consecutive cycles of an identical ASK line trigger
         a one-shot escalation. Subsequent cycles drop the line entirely.
 
     Returns dict with:
-      "alerts":  list[str]  — NEED lines to forward as-is this cycle.
+      "alerts":  list[str]  — ASK lines to forward as-is this cycle.
       "retired": list[str]  — one-shot escalation notices for lines that just
                               hit threshold (forwarded instead of the plain
-                              NEED line so the user sees the tactic change).
+                              ASK line so the user sees the tactic change).
       "counts":  dict[str,int] — updated counts for the next cycle. Lines no
                               longer present are dropped (reset on return).
 
     Rules (matches issue #971's expected table):
-      * Cycles 1 .. threshold-1: NEED line is forwarded as-is.
+      * Cycles 1 .. threshold-1: ASK line is forwarded as-is.
       * Cycle threshold:         line moves to "retired" (escalation tactic
                                   change, e.g. "STILL BLOCKED for 3h: ...").
       * Cycle threshold+1..:    line is silently dropped (auto-retire).
@@ -2344,7 +2348,7 @@ def filter_need_lines(
 
     for raw_line in response.splitlines():
         line = raw_line.strip()
-        if not line.startswith("NEED:"):
+        if not ASK_LINE.match(line):
             continue
 
         prior = prev_counts.get(line, 0)
@@ -2367,7 +2371,7 @@ def filter_need_lines(
 # ---------------------------------------------------------------------------
 #
 # The Go side owns the rules and the durable state: `conductor tier-filter`
-# applies the urgent/info tiers and the NEED retire to a reply (counts on disk,
+# applies the urgent/info tiers and the ASK retire to a reply (counts on disk,
 # so a bridge restart does not re-alert), and `conductor outbox` holds what a
 # conductor queued with `conductor notify` from any turn. The bridge forwards
 # and acks only after a platform accepted the message, so a stale token or a
@@ -2416,11 +2420,11 @@ def tier_filter_reply(
     filter_need_lines counts, "reply_id": the id to ack once the lines were
     delivered, None on the fallback}. The in-process filter_need_lines always runs so its counts
     stay current; its lines are used only when the CLI call fails (old binary,
-    missing CLI), which keeps today's NEED forwarding as the fallback.
+    missing CLI), which keeps today's ASK forwarding as the fallback.
     reply_id: the CLI keeps this reply's retire counts pending until
     ack_tier_filter_reply(reply_id) confirms a channel accepted the message,
     so an undelivered reply (a stale token, a platform outage) never advances
-    a NEED line toward STILL BLOCKED or retirement.
+    a ASK line toward STILL BLOCKED or retirement.
     """
     local = filter_need_lines(response, prev_counts, threshold)
     out = {
@@ -2438,7 +2442,7 @@ def tier_filter_reply(
         log.warning("tier-filter [%s]: CLI call failed: %s", name, e)
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("send_now"), list):
-        log.warning("tier-filter [%s]: CLI unavailable, using in-process NEED filter", name)
+        log.warning("tier-filter [%s]: CLI unavailable, using in-process ASK filter", name)
         return out
     out["lines"] = [str(line) for line in data["send_now"]]
     out["reply_id"] = reply_id or None
@@ -2483,13 +2487,13 @@ def ack_human_outbox(name: str, profile: str | None, ids: list[str]) -> bool:
 
 
 def ack_tier_filter_reply(name: str, profile: str | None, reply_id: str) -> bool:
-    """Commit a delivered reply's NEED retire counts; True when the CLI took it."""
+    """Commit a delivered reply's ASK retire counts; True when the CLI took it."""
     ok = run_cli(
         "conductor", "tier-filter", "--json", "--conductor", name, "--ack", reply_id,
         profile=profile, timeout=30,
     ).returncode == 0
     if not ok:
-        log.error("tier-filter [%s]: ack of reply %s failed; its NEED lines will repeat", name, reply_id[:12])
+        log.error("tier-filter [%s]: ack of reply %s failed; its ASK lines will repeat", name, reply_id[:12])
     return ok
 
 
@@ -2875,7 +2879,7 @@ async def send_discord_output(channel, text: str, name_tag: str = "", image_root
     The optional name_tag prefix is applied to the FIRST emitted segment only
     (matching the Telegram/Slack handlers), not repeated on every chunk.
     image_root is the replying conductor's own dir (conductor_image_root);
-    only images inside it are uploaded. Without one (NEED alerts, human
+    only images inside it are uploaded. Without one (ASK alerts, human
     outbox) markers are sent as plain text and nothing is uploaded.
     """
     if image_root is None:
@@ -5178,7 +5182,7 @@ def _os_heartbeat_daemon_installed() -> bool:
     return False
 
 
-# Scan-only NEED forwarding state (issue #2426). Lives next to the conductors
+# Scan-only ASK forwarding state (issue #2426). Lives next to the conductors
 # so it follows AGENT_DECK_CONDUCTOR_DIR and the legacy ~/.agent-deck layout.
 NEED_SCAN_STATE_FILE = "need-scan-state.json"
 
@@ -5192,7 +5196,7 @@ def load_need_scan_state(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as e:
-        log.warning("NEED scan: ignoring unreadable state %s: %s", path, e)
+        log.warning("ASK scan: ignoring unreadable state %s: %s", path, e)
         return {}
     conductors = data.get("conductors") if isinstance(data, dict) else None
     if not isinstance(conductors, dict):
@@ -5221,7 +5225,7 @@ def save_need_scan_state(path: Path, state: dict) -> None:
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError as e:
-        log.error("NEED scan: state save failed (%s): %s", path, e)
+        log.error("ASK scan: state save failed (%s): %s", path, e)
 
 
 async def need_scan_cycle(
@@ -5238,7 +5242,7 @@ async def need_scan_cycle(
     A reply is processed once: a NEW reply goes through filter_need_lines
     (#971), exactly like the in-process loop, so first sight forwards,
     repeats escalate then retire, and counts keep only the lines present in
-    that reply (a NEED that disappears and later recurs alerts again). An
+    that reply (an ASK that disappears and later recurs alerts again). An
     unchanged reply is skipped. need_state is updated only after the alert
     was delivered to at least one channel (otherwise the reply is retried on
     the next scan), and save_state() runs when anything changed.
@@ -5272,7 +5276,7 @@ async def need_scan_cycle(
                     get_session_output, conductor_session_title(name), profile=profile,
                 ),
             )
-            # A failed read is not a reply without NEED lines: keep the counts.
+            # A failed read is not a reply without ASK lines: keep the counts.
             if not response or response.startswith(SESSION_OUTPUT_ERROR_PREFIX):
                 continue
             reply_id = hashlib.sha256(response.encode("utf-8")).hexdigest()
@@ -5291,17 +5295,17 @@ async def need_scan_cycle(
                 prefix = f"[{name}] " if len(all_conductors) > 1 else ""
                 if not await deliver_tiered_reply(loop, name, profile, filtered, prefix, deliver):
                     log.error(
-                        "NEED scan [%s]: %d NEED line(s) NOT delivered (no channel ok); retrying next scan",
+                        "ASK scan [%s]: %d ASK line(s) NOT delivered (no channel ok); retrying next scan",
                         name, len(lines),
                     )
                     continue
                 if lines:
-                    log.info("NEED scan [%s]: forwarded %d NEED line(s)", name, len(lines))
+                    log.info("ASK scan [%s]: forwarded %d ASK line(s)", name, len(lines))
 
             need_state[name] = {"reply": reply_id, "counts": filtered["counts"]}
             changed = True
         except Exception as e:
-            log.error("NEED scan [%s] error: %s", name, e)
+            log.error("ASK scan [%s] error: %s", name, e)
 
     if changed:
         save_state()
@@ -5311,7 +5315,7 @@ async def _deliver_need_alert(
     alert_msg: str, tg_user_id, telegram_bot, slack_app, slack_channel_id,
     discord_bot, discord_channel_id, mattermost_bot=None,
 ) -> bool:
-    """Send a NEED alert to every configured channel; True if any accepted it."""
+    """Send an ASK alert to every configured channel; True if any accepted it."""
     delivered = False
     if telegram_bot and tg_user_id:
         try:
@@ -5349,23 +5353,23 @@ async def heartbeat_need_scan_loop(
     config: dict, telegram_bot=None, slack_app=None, slack_channel_id=None,
     discord_bot=None, discord_channel_id=None, mattermost_bot=None,
 ):
-    """Scan-only NEED: forwarder for OS-heartbeat mode (issue #2426).
+    """Scan-only ASK forwarder for OS-heartbeat mode (issue #2426).
 
     When systemd/launchd heartbeat timers drive the conductors, the bridge
-    must not send its own ticks (double-trigger). But NEED: -> channel
+    must not send its own ticks (double-trigger). But ASK -> channel
     forwarding used to live in the send-loop's reply handling, so with OS
     heartbeats installed (the default since conductor setup installs them)
-    NEED: lines never reached Slack/Telegram/Discord at all.
+    ASK lines never reached Slack/Telegram/Discord at all.
 
     This loop sends nothing. On entry and then every half heartbeat interval
     it runs need_scan_cycle. get_session_output returns only the latest
     reply and the OS timer is not phase-locked with this loop, so scanning
     at half the interval narrows the window in which two replies land
-    between scans and the earlier one's NEED lines are never seen; unchanged
+    between scans and the earlier one's ASK lines are never seen; unchanged
     replies are skipped, so the extra scans cost one read per conductor.
 
     State persists to CONDUCTOR_DIR/need-scan-state.json so a restart does
-    not re-alert. On the first start without that file, NEED lines in each
+    not re-alert. On the first start without that file, ASK lines in each
     conductor's current reply are forwarded once (they were never forwarded
     before, since OS-heartbeat mode dropped them).
     """
@@ -5374,7 +5378,7 @@ async def heartbeat_need_scan_loop(
     need_state = load_need_scan_state(state_path)
 
     log.info(
-        "NEED scan loop active (scan-only; OS heartbeat drives ticks; scan every %d s)",
+        "ASK scan loop active (scan-only; OS heartbeat drives ticks; scan every %d s)",
         scan_seconds,
     )
 
@@ -5386,7 +5390,7 @@ async def heartbeat_need_scan_loop(
                 discord_bot, discord_channel_id, mattermost_bot,
             )
         except Exception as e:
-            log.error("NEED scan cycle failed: %s", e)
+            log.error("ASK scan cycle failed: %s", e)
         await asyncio.sleep(scan_seconds)
 
 
@@ -5401,7 +5405,7 @@ async def heartbeat_loop(
         return
 
     if _os_heartbeat_daemon_installed():
-        log.info("OS heartbeat daemon detected; switching to scan-only NEED forwarding (no bridge ticks)")
+        log.info("OS heartbeat daemon detected; switching to scan-only ASK forwarding (no bridge ticks)")
         await heartbeat_need_scan_loop(
             config, telegram_bot, slack_app, slack_channel_id,
             discord_bot, discord_channel_id, mattermost_bot,
@@ -5415,8 +5419,8 @@ async def heartbeat_loop(
         mattermost_bot,
     )
 
-    # Per-conductor NEED: dedup state for issue #971 — tracks consecutive
-    # identical NEED lines so we can escalate-once-then-drop instead of
+    # Per-conductor ASK dedup state for issue #971 — tracks consecutive
+    # identical ASK lines so we can escalate-once-then-drop instead of
     # firing the same alert verbatim for 12+ hours.
     need_state_by_conductor: dict[str, dict] = {}
 
@@ -5652,7 +5656,7 @@ async def heartbeat_loop(
                 )
 
                 # Tier the reply (issue #2469): urgent lines now, with repeating
-                # NEED lines escalated once then retired (#971, counts on disk
+                # ASK lines escalated once then retired (#971, counts on disk
                 # via `conductor tier-filter`), info into the human outbox, a due
                 # digest as its own message. Falls back to the in-process
                 # filter_need_lines when the CLI call fails. The retire counts

@@ -426,9 +426,9 @@ func WakeText(o Order, was, now string) string {
 	}
 	fmt.Fprintf(&b, "Do: %s\n", do)
 	if o.AskFirst != "" {
-		fmt.Fprintf(&b, "Ask the owner first (NEED: line or agent-deck ask) before: %s.\n", o.AskFirst)
+		fmt.Fprintf(&b, "Ask the owner first (ASK approval: line or agent-deck ask) before: %s.\n", o.AskFirst)
 	}
-	b.WriteString("Nobody is watching this turn: a permission prompt is denied, so ask with NEED: instead. ")
+	b.WriteString("Nobody is watching this turn: a permission prompt is denied, so write an ASK approval: line instead. ")
 	fmt.Fprintf(&b, "If this needs nothing, reply exactly %s. Do not add or change orders from this run.", NoReply)
 	return b.String()
 }

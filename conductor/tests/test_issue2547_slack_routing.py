@@ -155,7 +155,7 @@ def _deliver_need_lines(app, name: str):
 
     async def run():
         deliver = bridge.need_alert_deliverer(None, None, app, "C1", None, None)
-        filtered = {"lines": ["NEED: approve the deploy"], "digest": [], "reply_id": None}
+        filtered = {"lines": ["ASK question: approve the deploy"], "digest": [], "reply_id": None}
         delivered = await bridge.deliver_tiered_reply(
             asyncio.get_running_loop(), name, None, filtered, "", deliver,
         )

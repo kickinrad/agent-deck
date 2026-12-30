@@ -176,14 +176,15 @@ func TestShippedV11628SharedTemplateMigratesToHarnessControl(t *testing.T) {
 			}
 			oldGenerations := renderConductorInstructionsGenerations(conductorSharedClaudeMDTemplate, "", DefaultProfile, spec)
 			shipped := -1
-			// Five: the Standing Orders section added one generation on top.
-			for i, g := range oldGenerations[:5] {
+			// Six: the Standing Orders section and the ASK wording each added one
+			// generation on top.
+			for i, g := range oldGenerations[:6] {
 				if fmtHash(g) == v11628Shared {
 					shipped = i
 				}
 			}
 			if shipped < 0 {
-				t.Fatalf("none of the four newest reconstructed generations is what v1.16.28 shipped %s", v11628Shared)
+				t.Fatalf("none of the six newest reconstructed generations is what v1.16.28 shipped %s", v11628Shared)
 			}
 			path := filepath.Join(t.TempDir(), spec.InstructionsFileName)
 			if err := os.WriteFile(path, []byte(oldGenerations[shipped]), 0o644); err != nil {
@@ -215,13 +216,13 @@ func TestNoOpRuleOnlySharedTemplateMigratesToHarnessControl(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := renderConductorInstructionsTemplate(conductorSharedClaudeMDTemplate, "", DefaultProfile, spec)
-			ruleOnly := renderConductorInstructionsTemplate(preHarnessControlConductorInstructionsTemplate(preArchivedSessionsConductorInstructionsTemplate(preStandingOrdersConductorInstructionsTemplate(conductorSharedClaudeMDTemplate))), "", DefaultProfile, spec)
+			ruleOnly := renderConductorInstructionsTemplate(preHarnessControlConductorInstructionsTemplate(preArchivedSessionsConductorInstructionsTemplate(preStandingOrdersConductorInstructionsTemplate(preAskConductorInstructionsTemplate(conductorSharedClaudeMDTemplate)))), "", DefaultProfile, spec)
 			if ruleOnly == current || !strings.Contains(ruleOnly, "**No-op notices get no reply.**") || strings.Contains(ruleOnly, "/cmd <session>") {
 				t.Fatal("the rule-only generation must carry the no-op rule and no /cmd row")
 			}
 			oldGenerations := renderConductorInstructionsGenerations(conductorSharedClaudeMDTemplate, "", DefaultProfile, spec)
-			// [0] is pre-Standing-Orders, [1] pre-#2972, [2] the rule-only release.
-			if len(oldGenerations) < 3 || oldGenerations[2] != ruleOnly {
+			// [0] is pre-ASK, [1] pre-Standing-Orders, [2] pre-#2972, [3] the rule-only release.
+			if len(oldGenerations) < 4 || oldGenerations[3] != ruleOnly {
 				t.Fatal("the rule-only release is not the generation after the pre-#2972 one")
 			}
 			path := filepath.Join(t.TempDir(), spec.InstructionsFileName)

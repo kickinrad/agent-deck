@@ -693,7 +693,7 @@ func TestIdentityRemote_SizeCapDegradesInsteadOfBreaking(t *testing.T) {
 		wantFile, wantCl bool
 	}{
 		{"small", 0, true, true, true},
-		{"near limit: one copy only", 90, false, true, true},
+		{"near limit: one copy only", 78, false, true, true},
 		{"over the cap: env-only", 200, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -728,6 +728,7 @@ func TestIdentityRemote_SizeCapDegradesInsteadOfBreaking(t *testing.T) {
 func TestBuildIdentityPrompt_SkillNamesAreOneLine(t *testing.T) {
 	identityTestEnv(t)
 	inst := identityTestInstance("claude")
+	inst.ProjectPath = t.TempDir() // /tmp/proj is shared by every identity test
 	writeSkills(t, inst.ProjectPath, 2, func(k int) string { return []string{"bad\x00name\rx", "\n"}[k] })
 	got := inst.BuildIdentityPrompt()
 	if strings.ContainsAny(got, "\x00\r") || !strings.Contains(got, "Attached to this session now: bad name x (") {

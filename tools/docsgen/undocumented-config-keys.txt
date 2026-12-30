@@ -26,7 +26,6 @@ conductors.<name>.hermes.yolo_mode
 conductors.<name>.inbox.info_digest_minutes
 conductors.<name>.inbox.journal_keep
 conductors.<name>.inbox.max_text_bytes
-conductors.<name>.inbox.question_wakes
 conductors.<name>.inbox.wake_parents
 conductors.<name>.sessions.wait_timeout
 copilot.allow_all

@@ -57,7 +57,7 @@ func TestOrders_OrderTurnCannotChangeOrdersAndPromptIsDenied(t *testing.T) {
 		t.Fatalf("permission prompt in an order turn must be denied, hook printed %q", denied)
 	}
 	outbox, errOut, code := run("", "conductor", "outbox", "--conductor", "ops")
-	if code != 0 || !strings.Contains(outbox, "NEED:") || !strings.Contains(outbox, "gh pr merge 12") {
+	if code != 0 || !strings.Contains(outbox, "ASK approval:") || !strings.Contains(outbox, "gh pr merge 12") {
 		t.Fatalf("owner must get a NEED for the denied prompt: exit %d out %q err %q", code, outbox, errOut)
 	}
 
@@ -216,12 +216,12 @@ func TestHookHandler_HeartbeatTurnPermissionPromptIsDenied(t *testing.T) {
 	}
 	hook(`{"hook_event_name":"UserPromptSubmit","session_id":"s2","prompt":"[HEARTBEAT] [ops] Status: 1 waiting, 0 running."}`)
 	out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push origin main"}}`)
-	if !strings.Contains(out, `"behavior":"deny"`) || !strings.Contains(out, "NEED:") {
+	if !strings.Contains(out, `"behavior":"deny"`) || !strings.Contains(out, "ASK approval:") {
 		t.Fatalf("permission prompt in a heartbeat turn must be denied with a NEED hint, hook printed %q", out)
 	}
 	outbox, errOut, code := runAgentDeckEnv(t, home, "", env, "conductor", "outbox", "--conductor", "ops")
-	if code != 0 || !strings.Contains(outbox, "NEED:") || !strings.Contains(outbox, "git push origin main") {
-		t.Fatalf("owner must get a NEED: exit %d out %q err %q", code, outbox, errOut)
+	if code != 0 || !strings.Contains(outbox, "ASK approval:") || !strings.Contains(outbox, "git push origin main") {
+		t.Fatalf("owner must get an ASK: exit %d out %q err %q", code, outbox, errOut)
 	}
 	hook(`{"hook_event_name":"UserPromptSubmit","session_id":"s2","prompt":"owner: please push it"}`)
 	if out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push origin main"}}`); strings.Contains(out, `"deny"`) {

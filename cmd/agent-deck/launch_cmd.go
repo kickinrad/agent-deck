@@ -19,10 +19,7 @@ import (
 // assertDoneInstruction is appended to a child's initial message so it ends its
 // final turn with the #1186 completion sentinel. The completion ledger and the
 // parent inbox both key off this line; without it "done" is never trustworthy.
-const assertDoneInstruction = "\n\n## Final step — assert completion\n" +
-	"When the task is fully done, print exactly this as the last line of your final message:\n" +
-	"  ===AGENTDECK_DONE=== status=<ok|fail> summary=<what you accomplished, one line>\n" +
-	"Write ok when it is done, or fail if you could not complete it and put the blocker in the summary."
+const assertDoneInstruction = "\n\n## Final step — assert completion\n" + session.DoneLineInstruction
 
 // applyAssertDone appends the completion-sentinel instruction when enabled and
 // there is an initial message to attach it to. A no-op for an empty message

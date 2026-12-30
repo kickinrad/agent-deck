@@ -139,8 +139,7 @@ inbox-only inputs listed under "Not in P1" are the known differences. Every othe
 what its hook carried: the prompt gives the trigger (a `[agent-deck from:]`
 envelope is `send`, `[INBOX`/`[HEARTBEAT]`/`[agent-deck msg]` is `inbox`,
 else `human`; no prompt seen is `unknown`), the text gives the hash, the
-sentinel and the question (urgent only for a sentinel, an error or a
-question, as the inbox since #2478). The tier rule is
+sentinel and the asks (every stop is urgent, as in the inbox). The tier rule is
 `ClassifyTurnTier` from #2469 against the child's previous ledger turn.
 
 Not in P1 (notes):

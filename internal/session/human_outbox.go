@@ -363,11 +363,11 @@ func HumanDigest(conductor string, now time.Time, windowMinutes int, withUrgent 
 	return due, items, err
 }
 
-// humanLineTier classifies one reply line: urgent (NEED:, [urgent], URGENT:),
+// humanLineTier classifies one reply line: urgent (an ASK line, [urgent], URGENT:),
 // info ([info], INFO:) or "" (status and prose, never forwarded). Info text is
 // returned without its marker.
 func humanLineTier(line string) (tier, text string) {
-	if strings.HasPrefix(line, "NEED:") {
+	if _, ok := ParseAskLine(line); ok {
 		return TurnTierUrgent, line
 	}
 	upper := strings.ToUpper(line)

@@ -33,7 +33,7 @@ A **conductor** is just a long-running coding-agent session (Claude Code, Codex,
 ```text
 ~/.local/share/agent-deck/conductor/<name>/
   CLAUDE.md      # (or AGENTS.md) its standing instructions
-  POLICY.md      # what it may answer on its own vs. escalate with NEED:
+  POLICY.md      # what it may answer on its own vs. escalate with ASK
   state.json     # working memory that survives context compaction
   task-log.md    # running log of what happened
 ```
@@ -46,13 +46,13 @@ Here is the loop:
          ▼  status transitions + stop-hook inbox records
    notify-daemon ──► conductor tmux session
                           ▲           │
-        heartbeat timer ──┘           ▼ (only on NEED: escalation)
+        heartbeat timer ──┘           ▼ (only on an ASK line)  
       (systemd / launchd)     Telegram / Slack / Discord / Mattermost
 ```
 
 1. **You give the conductor a job** — from the terminal or from your phone over Telegram, Slack, Discord, or Mattermost.
 2. **It launches or watches child sessions** across your local machine or SSH remotes using the same `agent-deck` CLI you use (`launch`, `session send`, `session output`).
-3. **It absorbs the noise.** When a worker finishes, hits an error, or waits for input, `notify-daemon` nudges the conductor and writes the completion to its inbox. Routine status stays local; if a worker needs a real human decision — say, approving a destructive command or resolving an ambiguous requirement — the conductor escalates with `NEED:` straight to your chat app.
+3. **It absorbs the noise.** When a worker finishes, hits an error, or waits for input, `notify-daemon` nudges the conductor and writes the completion to its inbox. Routine status stays local; if a worker needs a real human decision — say, approving a destructive command or resolving an ambiguous requirement — the conductor escalates with an `ASK` line straight to your chat app.
 4. **If it dies or compacts, it picks back up.** Because it lives in tmux and keeps its state on disk, a restart doesn't wipe out what it was supervising.
 
 Think of it like an air-traffic controller for your coding agents, except the planes are Claude and Codex asking whether they can run `docker compose up -d redis`.

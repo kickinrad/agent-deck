@@ -100,11 +100,11 @@ or:
 [STATUS] Auto-responded to 1 session. 1 needs your attention.
 
 AUTO: frontend - told it to use the existing auth middleware
-NEED: api-fix - asking whether to run integration tests against staging or prod
+ASK question: api-fix - run its integration tests against staging or prod? [Staging | Prod]
 [info] docs-lane merged its PR
 ```
 
-Your response is parsed by tier: `NEED:` / `[urgent]` lines reach the user now (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, everything else (`[STATUS]`, `AUTO:`) stays local.
+Your response is parsed by tier: `ASK` / `[urgent]` lines reach the user now (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, everything else (`[STATUS]`, `AUTO:`) stays local.
 
 Outside a heartbeat (a wake-nudge or Stop-block turn) nothing you write reaches the user, so for a decision the user must act on now run `agent-deck conductor notify --tier urgent "<one line>"`, and `--tier info "<one line>"` for progress worth a digest. At most one urgent per decision.
 
@@ -204,7 +204,7 @@ When messages arrive from Slack, the bridge tags them with sender and channel co
 Use these tags to:
 - **Identify the requester** when logging actions or escalating
 - **Route by channel** — messages from #bugs are likely bug reports, #ideas are feature requests
-- **Include sender context in escalations** — e.g., "NEED: @alice (#bugs): login button broken"
+- **Include sender context in escalations** — e.g., "ASK question: @alice (#bugs): the login button is broken, fix it now?"
 
 If the bridge cannot resolve a name (temporary API failure), the raw Slack ID appears alone (e.g., `[from:U12345 (U12345)]`, `[channel:C99999]`). Failed lookups are retried automatically after 5 minutes.
 

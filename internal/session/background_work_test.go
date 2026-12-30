@@ -505,7 +505,7 @@ func TestBackgroundWork2473_ConductorTemplateMigratesV1624(t *testing.T) {
 	// Rebuilt from what shipped: the /cmd quick command, the no-op notice
 	// rule, the plain (non -q) reads and the #2972 archived-skip clause came
 	// after this sentence, so the old file has none of them.
-	v1624 := renderConductorInstructionsTemplate(preBackgroundWorkConductorInstructionsTemplate(preNoOpNoticeRuleConductorInstructionsTemplate(prePlainReadConductorInstructionsTemplate(preHarnessControlConductorInstructionsTemplate(preArchivedSessionsConductorInstructionsTemplate(preStandingOrdersConductorInstructionsTemplate(conductorSharedClaudeMDTemplate)))))), "", DefaultProfile, spec)
+	v1624 := renderConductorInstructionsTemplate(preBackgroundWorkConductorInstructionsTemplate(preNoOpNoticeRuleConductorInstructionsTemplate(prePlainReadConductorInstructionsTemplate(preHarnessControlConductorInstructionsTemplate(preArchivedSessionsConductorInstructionsTemplate(preStandingOrdersConductorInstructionsTemplate(preAskConductorInstructionsTemplate(conductorSharedClaudeMDTemplate))))))), "", DefaultProfile, spec)
 	if v1624 == current || strings.Contains(v1624, "background-work") {
 		t.Fatal("reconstructed v1.16.24 template still carries the new sentence")
 	}
@@ -558,11 +558,11 @@ func TestBackgroundWork2473_JSONShape(t *testing.T) {
 // a plain summary is info (it never wakes the parent), and only a completion
 // sentinel or an explicit question to the parent is urgent. Background work
 // changes WHEN the record is written, never its tier.
-func TestBackgroundWork2473_WorkflowEndRecordFollowsUrgentRule(t *testing.T) {
+func TestBackgroundWork2473_WorkflowEndIsOneUrgentRecord(t *testing.T) {
 	cases := []struct {
 		name, text, tier string
 	}{
-		{"plain summary", "comms-followon-round3 finished: 5/5 lanes merged.", TurnTierInfo},
+		{"plain summary", "comms-followon-round3 finished: 5/5 lanes merged.", TurnTierUrgent},
 		{"question to the parent", "comms-followon-round3 finished: 4/5 lanes merged.\nShould I retry lane 3 or skip it?", TurnTierUrgent},
 		{"completion sentinel", "All lanes merged.\n===AGENTDECK_DONE=== status=ok summary=5/5 merged", TurnTierUrgent},
 	}

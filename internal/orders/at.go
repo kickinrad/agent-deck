@@ -332,9 +332,9 @@ func reminderText(o Order, due, now time.Time) string {
 		fmt.Fprintf(&b, "Do: remind the owner about %s.\n", o.Name)
 	}
 	if o.AskFirst != "" {
-		fmt.Fprintf(&b, "Before %s, ask the owner with a NEED: line.\n", o.AskFirst)
+		fmt.Fprintf(&b, "Before %s, ask the owner with an ASK approval: line.\n", o.AskFirst)
 	}
 	b.WriteString("Use agent-deck conductor notify to reach the owner. Nobody is watching this turn. ")
-	b.WriteString("Use NEED: for permission. Do not add or change orders from this run.")
+	b.WriteString("Use an ASK approval: line for permission. Do not add or change orders from this run.")
 	return b.String()
 }

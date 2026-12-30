@@ -172,7 +172,7 @@ func TestReminderRetriesUntilConfirmed(t *testing.T) {
 	if !strings.HasPrefix(h.sent[0], "[ORDER x] Late reminder") {
 		t.Fatal(h.sent[0])
 	}
-	for _, want := range []string{"Do: $(false)", "posting", "agent-deck conductor notify", "NEED:", "Do not add or change orders"} {
+	for _, want := range []string{"Do: $(false)", "posting", "agent-deck conductor notify", "ASK approval:", "Do not add or change orders"} {
 		if !strings.Contains(h.sent[0], want) {
 			t.Errorf("missing %q in %s", want, h.sent[0])
 		}

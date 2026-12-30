@@ -119,7 +119,7 @@ gh-watcher repo=example-org/example-repo mode=log last_poll_age=12s liveness=fre
 ```
 
 A heartbeat rule can call it and raise a NEED line on exit 2, for example:
-`NEED: gh-watcher stale (last poll 412s ago); check launchctl list com.agentdeck.gh-watcher`.
+`ASK task: gh-watcher stale (last poll 412s ago); check launchctl list com.agentdeck.gh-watcher`.
 
 ## Files
 

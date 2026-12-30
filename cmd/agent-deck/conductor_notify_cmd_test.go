@@ -143,7 +143,7 @@ func TestIssue2469_OutboxListAndAck(t *testing.T) {
 
 func TestIssue2469_TierFilterCLI(t *testing.T) {
 	withTempHomeAndConfig(t, "")
-	reply := "[STATUS] 1 needs you.\nNEED: api-fix - staging or prod?\n[info] docs lane merged\n"
+	reply := "[STATUS] 1 needs you.\nASK question: api-fix - staging or prod?\n[info] docs lane merged\n"
 	var out bytes.Buffer
 	if err := runConductorTierFilter(&out, strings.NewReader(reply), []string{"--json", "--conductor", "ops"}, ""); err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func TestIssue2469_TierFilterCLI(t *testing.T) {
 // delivery, every one of them must keep returning the plain line.
 func TestIssue2469_TierFilterCLIReplyIDRetry(t *testing.T) {
 	withTempHomeAndConfig(t, "")
-	const need = "NEED: api-fix - staging or prod?"
+	const need = "ASK question: api-fix - staging or prod?"
 	filter := func(id string) []string {
 		t.Helper()
 		var out bytes.Buffer

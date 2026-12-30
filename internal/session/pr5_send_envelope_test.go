@@ -343,14 +343,14 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 		t.Fatalf("no-notify identity prompt must ask for an explicit reply:\n%s", got)
 	}
 	// Its completion sentinel is recorded, not delivered.
-	if strings.Contains(got, "Your parent then receives one urgent record") ||
+	if strings.Contains(got, "Your parent then gets one record") ||
 		!strings.Contains(got, "the completion is still recorded and shows in `agent-deck session children`") {
 		t.Fatalf("no-notify identity prompt must say the completion is recorded, not delivered:\n%s", got)
 	}
 	// Its questions and progress are not delivered either.
 	if strings.Contains(got, "that wakes it") || strings.Contains(got, "delivered as progress") ||
 		!strings.Contains(got, "Questions and progress do not reach your parent either. To ask it something, use `agent-deck session send <parent-id> \"...\"`") {
-		t.Fatalf("no-notify identity prompt must not promise NEED:/progress delivery:\n%s", got)
+		t.Fatalf("no-notify identity prompt must not promise ASK/progress delivery:\n%s", got)
 	}
 	// The global switch mutes every session the same way.
 	home := t.TempDir()
@@ -367,7 +367,7 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 	}
 	ClearUserConfigCache()
 	globalOff := inst.BuildIdentityPrompt()
-	if strings.Contains(globalOff, "the sender is notified") || strings.Contains(globalOff, "Your parent then receives one urgent record") ||
+	if strings.Contains(globalOff, "the sender is notified") || strings.Contains(globalOff, "Your parent then gets one record") ||
 		strings.Contains(globalOff, "that wakes it") || !strings.Contains(globalOff, "the completion is still recorded") {
 		t.Fatalf("transition_events = false must give the muted wording:\n%s", globalOff)
 	}
@@ -377,8 +377,8 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 	ClearUserConfigCache()
 	t.Cleanup(ClearUserConfigCache)
 	loud := inst.BuildIdentityPrompt()
-	if !strings.Contains(loud, "Your parent then receives one urgent record") || !strings.Contains(loud, "start a line with NEED:") {
-		t.Fatal("notifying session keeps the delivery and NEED: sentences")
+	if !strings.Contains(loud, "Your parent then gets one record") || !strings.Contains(loud, "ASK question|approval|task: ") {
+		t.Fatal("notifying session keeps the delivery and ASK sentences")
 	}
 }
 

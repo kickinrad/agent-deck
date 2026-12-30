@@ -64,7 +64,7 @@ What each key does, defaults and examples: the [config reference](../../skills/a
 | `conductor.mattermost.listen_mode` | `string` | controls what the bot responds to in ChannelID: "all" (every message from User) or "mentions" (only @mentions). Ignored in a direct message. Default: "all" |
 | `conductor.mattermost.server_url` | `string` | is the Mattermost server's base URL (https://mattermost.example.com) |
 | `conductor.mattermost.user` | `string` | is the one person the bot obeys: a username or a user ID |
-| `conductor.need_retire_cycles` | `int` | is the heartbeat cycle on which an unanswered urgent line (NEED:, [urgent], URGENT:) is escalated once as STILL BLOCKED and then dropped (issue #971). &lt;= 0 = 3. |
+| `conductor.need_retire_cycles` | `int` | is the heartbeat cycle on which an unanswered urgent line (ASK, [urgent], URGENT:) is escalated once as STILL BLOCKED and then dropped (issue #971). &lt;= 0 = 3. |
 | `conductor.permission_ask` | `*bool` | controls whether setup writes the mutating agent-deck commands into a Claude conductor's permissions.ask (#1358). Ask rules prompt even in auto mode. nil/absent = true; false = no ask list, and setup removes the entries it wrote before. |
 | `conductor.profiles` | `[]string` | is the list of agent-deck profiles to manage Kept for backward compat but ignored after migration to meta.json-based discovery |
 | `conductor.recovery_turn` | `*bool` | controls the one bounded recovery prompt a Claude or Codex conductor receives after an actual start or restart (issue #2518). nil = true (default on); false skips it for operators who would rather wake conductors themselves. Use RecoveryTurnEnabled to read it. |
@@ -105,7 +105,6 @@ What each key does, defaults and examples: the [config reference](../../skills/a
 | `conductors.<name>.inbox.info_digest_minutes` | `*int` | is how long info may wait for a turn the parent takes anyway before a digest wakes an idle parent (default 15; 0 = never wake for info). |
 | `conductors.<name>.inbox.journal_keep` | `int` | bounds each child's turn journal (default 256 lines). |
 | `conductors.<name>.inbox.max_text_bytes` | `int` | caps the child text carried on a record (default 600, hard max 2048). |
-| `conductors.<name>.inbox.question_wakes` | `*bool` | treats a trailing "?" / NEED: / QUESTION: line as urgent (default true). |
 | `conductors.<name>.inbox.wake_on` | `[]string` | lists the tiers that wake an idle parent immediately. Default ["urgent"]. ["urgent","info"] restores a wake per recorded turn. |
 | `conductors.<name>.inbox.wake_parents` | `*bool` | lets a record whose tier is in wake_on wake an idle Claude-compatible parent that is not a conductor (issue #3131), or an idle parent running the codex tool, whose wake line names its inbox drain (issue #3165). Default false: only a conductor, or a parent whose own tagged send the child answered, is… |
 | `conductors.<name>.sessions` | `SessionsSettings` | opts this conductor into [sessions] auto_refresh_idle_builds, which skips conductors unless this says true. |
@@ -262,7 +261,6 @@ What each key does, defaults and examples: the [config reference](../../skills/a
 | `inbox.info_digest_minutes` | `*int` | is how long info may wait for a turn the parent takes anyway before a digest wakes an idle parent (default 15; 0 = never wake for info). |
 | `inbox.journal_keep` | `int` | bounds each child's turn journal (default 256 lines). |
 | `inbox.max_text_bytes` | `int` | caps the child text carried on a record (default 600, hard max 2048). |
-| `inbox.question_wakes` | `*bool` | treats a trailing "?" / NEED: / QUESTION: line as urgent (default true). |
 | `inbox.wake_on` | `[]string` | lists the tiers that wake an idle parent immediately. Default ["urgent"]. ["urgent","info"] restores a wake per recorded turn. |
 | `inbox.wake_parents` | `*bool` | lets a record whose tier is in wake_on wake an idle Claude-compatible parent that is not a conductor (issue #3131), or an idle parent running the codex tool, whose wake line names its inbox drain (issue #3165). Default false: only a conductor, or a parent whose own tagged send the child answered, is… |
 | `instances` | `InstanceSettings` | defines multiple instance behavior settings |
@@ -412,6 +410,7 @@ What each key does, defaults and examples: the [config reference](../../skills/a
 | `opencode.default_model` | `string` | is the model to use for new OpenCode sessions Format: "provider/model" (e.g., "anthropic/claude-sonnet-4-5-20250929") If empty, OpenCode uses its own default |
 | `opencode.disable_sse_status` | `bool` | turns off SSE-based status tracking (issue #1614). By default agent-deck launches OpenCode with an explicit --port so its /event SSE stream can drive real-time status (green while busy, yellow when waiting) instead of tmux content sniffing. Set true if your OpenCode version predates the top-level --… |
 | `opencode.env_file` | `string` | is a .env file specific to OpenCode sessions Sourced AFTER global [shell].env_files Path can be absolute, ~ for home, $HOME/${VAR} for env vars, or relative to session working directory |
+| `palette` | `string` | sets the TUI's colours: "tokyo-night" (default) or "tokyo-mono". Theme still picks the dark or light variant. |
 | `performance` | `PerformanceSettings` | holds opt-in resource tuning for multi-instance setups. |
 | `performance.claim_polling` | `*bool` | enables per-session ownership claims in state.db: each session is actively polled by exactly one instance; others render its status from the DB. Default false (every instance polls everything, today's behavior). [performance] claim_polling = true |
 | `performance.status_interval_seconds` | `int` |  |

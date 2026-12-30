@@ -19,6 +19,7 @@ For task-oriented examples see the [CLI guide](../../skills/agent-deck/reference
 - [`codex-hooks`](#agent-deck-codex-hooks)
 - [`completion`](#agent-deck-completion)
 - [`conductor`](#agent-deck-conductor)
+  - [`conductor adopt`](#agent-deck-conductor-adopt)
   - [`conductor heartbeat-tick`](#agent-deck-conductor-heartbeat-tick)
   - [`conductor list`](#agent-deck-conductor-list)
   - [`conductor migrate-dir`](#agent-deck-conductor-migrate-dir)
@@ -890,6 +891,7 @@ Multiple conductors can exist per profile.
 
 Commands:
   setup <name>     Set up a named conductor
+  adopt <name>     Make the existing session <name> the conductor <name>
   teardown <name>  Stop and optionally remove a conductor (or --all)
   status [name]    Show conductor health (all or specific)
   list             List all configured conductors
@@ -912,6 +914,15 @@ Examples:
   agent-deck conductor move ryan --to-profile march
   agent-deck conductor migrate-dir ~/vault/conductors          # dry-run plan
   agent-deck conductor migrate-dir ~/vault/conductors --apply  # perform
+```
+
+## agent-deck conductor adopt
+
+```text
+Usage: agent-deck [-p profile] conductor adopt <name>
+
+Make the existing session titled <name> or conductor-<name> the conductor <name>,
+titled <name>. The conductor must already be set up (conductor setup <name>).
 ```
 
 ## agent-deck conductor heartbeat-tick
@@ -1025,7 +1036,7 @@ Arguments:
 
 Options:
   -agent string
-        Conductor agent runtime: claude, codex, hermes, or pi (default "claude")
+        Conductor agent runtime: claude, codex, hermes, pi, or antigravity (default "claude")
         A re-run without -agent keeps the conductor's current agent
   -description string
         Description for this conductor
@@ -1308,7 +1319,7 @@ or, with --url, over HTTP (POST <url>/mcp). Prints ok and the session count.
 ## agent-deck costs
 
 ```text
-Usage: agent-deck costs <sync|summary|projects|accounts|recompute|daily|sessions|models|groups|budgets>
+Usage: agent-deck costs <sync|summary|projects|accounts|recompute|reprice|daily|sessions|models|groups|budgets>
 ```
 
 ## agent-deck cursor-hooks
@@ -1715,6 +1726,8 @@ Options:
   -q	Minimal output (short)
   -quiet
     	Minimal output
+  -session-id value
+    	Only consider this exact session ID (repeatable)
   -spacing duration
     	Gap between consecutive boots (0 disables spacing — not recommended) (default 5s)
   -verify-poll duration
@@ -2174,7 +2187,7 @@ Options:
   -ignore-budget
     	Send even when an enforced [costs.budgets] limit is spent (for messages a person starts)
   -inherit-group
-    	Place the child in the parent session's group instead of the cwd-derived group (auto-applied for git worktree children; use this to force it for non-worktree paths)
+    	Deprecated compatibility flag; children already inherit their parent group unless --group is supplied
   -inherit-telegram-env
     	Keep TELEGRAM_* env vars in the child (#1133); off by default to prevent duplicate plugin pollers
   -install-codex-hooks
@@ -2216,7 +2229,7 @@ Options:
   -p string
     	Parent session (short)
   -parent string
-    	Parent session (creates sub-session; group is cwd-derived by default — auto-inherits the parent's group for git worktree children or with --inherit-group)
+    	Parent session (creates a child in the parent's group unless --group is supplied)
   -plugin value
     	Catalog plugin to enable for this session (can specify multiple times); requires -c claude
   -q	Minimal output (short)
@@ -3284,7 +3297,7 @@ Frames: row, update, remove, status, delivery, resync_required (docs/recall-time
   -after string
     	Resume cursor from timeline or a prior follow frame; 'end' starts at the current end
   -harness string
-    	With --transcript: claude, codex or pi
+    	With --transcript: claude, codex, pi or antigravity
   -jsonl
     	Stream newline-delimited JSON frames
   -status
@@ -3512,7 +3525,7 @@ With --kinds or --skip-empty-body, --tail and --limit count kept rows. A native 
   -before string
     	Return older rows before this before_cursor (requires --limit N)
   -harness string
-    	With --transcript: claude, codex or pi
+    	With --transcript: claude, codex, pi or antigravity
   -json
     	Output canonical JSON
   -kinds string
@@ -3776,19 +3789,21 @@ unset or "default".
 ## agent-deck remove
 
 ```text
-Usage: agent-deck remove <id|title> [--force]
+Usage: agent-deck remove <id|title> [--force] [--prune-worktree]
 
-Remove a session by ID or title: kills its process, removes its
-worktree (unless another session still uses it) and deletes it from
-the registry. A session whose process is still alive (and that is not
-stopped or errored) is refused (exit 1) unless --force is given, the
-same guard as 'session remove'.
+Remove a session by ID or title: kills its process and deletes it from
+the registry. Its git worktree is kept unless --prune-worktree is given
+and no other session still uses it. A session whose process is still
+alive (and that is not stopped or errored) is refused (exit 1) unless
+--force is given, the same guard as 'session remove'.
 
 Options:
   -force
     	Kill and remove a session whose process is still alive (destructive)
   -json
     	Output as JSON
+  -prune-worktree
+    	Also remove the git worktree if no other session uses it (destructive)
   -q	Minimal output (short)
   -quiet
     	Minimal output
@@ -3815,19 +3830,21 @@ Examples:
 ## agent-deck rm
 
 ```text
-Usage: agent-deck remove <id|title> [--force]
+Usage: agent-deck remove <id|title> [--force] [--prune-worktree]
 
-Remove a session by ID or title: kills its process, removes its
-worktree (unless another session still uses it) and deletes it from
-the registry. A session whose process is still alive (and that is not
-stopped or errored) is refused (exit 1) unless --force is given, the
-same guard as 'session remove'.
+Remove a session by ID or title: kills its process and deletes it from
+the registry. Its git worktree is kept unless --prune-worktree is given
+and no other session still uses it. A session whose process is still
+alive (and that is not stopped or errored) is refused (exit 1) unless
+--force is given, the same guard as 'session remove'.
 
 Options:
   -force
     	Kill and remove a session whose process is still alive (destructive)
   -json
     	Output as JSON
+  -prune-worktree
+    	Also remove the git worktree if no other session uses it (destructive)
   -q	Minimal output (short)
   -quiet
     	Minimal output
@@ -4241,7 +4258,7 @@ Options:
   -quiet
     	Minimal output
   -until-done
-    	With --follow: exit 0 once live state shows every child needs input or is terminal (waiting, idle with completion history, error, or stopped)
+    	With --follow: exit 0 once every child has asserted completion or stopped with an error
 
 --follow emits JSONL events: snapshot (initial state per child), added,
 status (from/to transition), done (completion sentinel), removed, error,
@@ -4251,7 +4268,7 @@ Examples:
   agent-deck session children --json
   agent-deck session children --all --json               # include archived children
   agent-deck session children --follow                    # live fleet event stream
-  agent-deck session children --follow --until-done      # exits when every child needs input or finishes
+  agent-deck session children --follow --until-done      # waits for completion, including children added while following
 ```
 
 ## agent-deck session cleanup
@@ -6233,7 +6250,7 @@ A remote that is too old or unreachable shows as "unknown" in hosts, never guess
 
 Options:
   -all
-    	Also show session-to-session and shell (cli) senders
+    	Also show session-to-session, shell (cli) and retired systemd senders
   -health string
     	Only this health (ok, failing, dead-target, never-fired, unknown) or problems
   -host string

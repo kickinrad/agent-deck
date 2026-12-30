@@ -154,9 +154,8 @@ hook holds `waiting` without looking at the pane for its first 5 s (the
 dialog is drawn just after the hook fires); after that the frame decides,
 because a dialog dismissed with Esc fires no further hook. The daemon still
 emits that event's `waiting` record (the child is blocked on input). The
-record written when the work ends keeps its tier under the urgent rule: a
-plain summary is `info`; only a sentinel, an error or a question to the
-parent is `urgent`. The whole lifecycle (launch, running / background-work
+record written when the work ends is a stop like any other, so it is
+`urgent`. The whole lifecycle (launch, running / background-work
 with task and n/m on every poll, the notification turn, `waiting` on the
 first poll after it, `idle` once acknowledged) is pinned end to end by
 `TestAcceptance2473_SmallWorkflowLifecycle` (cmd/agent-deck) through the

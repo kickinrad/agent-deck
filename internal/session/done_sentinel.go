@@ -12,6 +12,11 @@ import "strings"
 //	===AGENTDECK_DONE=== status=<ok|fail> summary=<text to end of line>
 const DoneSentinelMarker = "===AGENTDECK_DONE==="
 
+// DoneLineInstruction teaches the done line. The identity block carries it;
+// `launch` adds it to the first message only of a session without that block.
+const DoneLineInstruction = "When the task you were given is fully done, end your final message with exactly one line, with fail and the blocker as the summary if you could not finish it:\n" +
+	DoneSentinelMarker + " status=<ok|fail> summary=<one line>\n"
+
 // DoneSignal is the parsed payload of a completion sentinel.
 type DoneSignal struct {
 	Status  string // "ok" or "fail"

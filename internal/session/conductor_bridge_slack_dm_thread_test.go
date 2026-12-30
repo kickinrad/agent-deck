@@ -72,7 +72,7 @@ class Client:
         return {"ok": True, "ts": "9.1"}
 with bridge._delivering_for("alpha"):
     assert await bridge._deliver_need_alert(
-        "[alpha] Conductor alert:\nNEED: x", None, None,
+        "[alpha] Conductor alert:\nASK question: x", None, None,
         types.SimpleNamespace(client=Client()), "D_DM", None, None,
     )
 assert await dm("still there?", "5.5") == ("gamma", {None})

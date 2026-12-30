@@ -2811,7 +2811,7 @@
    "file": "references/config-reference.md",
    "heading": "[inbox] Section",
    "anchor": "Tiers that type a wake into an idle parent the moment a record lands.",
-   "summary": "[inbox] wake_on/question_wakes/max_text_bytes; [comms] ledger; [send] tag_sends.",
+   "summary": "[inbox] wake_on/max_text_bytes; [comms] ledger; [send] tag_sends.",
    "kind": "reference",
    "checked_by": [
     "cli-drift",

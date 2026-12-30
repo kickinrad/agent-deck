@@ -103,7 +103,7 @@ type ConductorSettings struct {
 	HumanDigestMinutes *int `toml:"human_digest_minutes,omitempty"`
 
 	// NeedRetireCycles is the heartbeat cycle on which an unanswered urgent
-	// line (NEED:, [urgent], URGENT:) is escalated once as STILL BLOCKED and
+	// line (ASK, [urgent], URGENT:) is escalated once as STILL BLOCKED and
 	// then dropped (issue #971). <= 0 = 3.
 	NeedRetireCycles int `toml:"need_retire_cycles,omitzero"`
 

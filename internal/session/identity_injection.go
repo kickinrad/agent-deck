@@ -663,8 +663,7 @@ func (i *Instance) buildBaseIdentityPrompt() string {
 	id := identityField(i.ID)
 	fmt.Fprintf(&b, "Pool skills exist for many tasks. List them: `agent-deck skill list`. Attached to this session now: %s (`agent-deck skill attached %s`). Attach one: `agent-deck skill attach %s <skill>`, then restart.\n", i.attachedSkillNamesForBlock(), id, id)
 	b.WriteString("\n## Completion sentinel\n")
-	b.WriteString("When a task you were given by a parent is fully done, end your final message with exactly one line:\n")
-	b.WriteString("===AGENTDECK_DONE=== status=<ok|fail> summary=<one line>\n")
+	b.WriteString(DoneLineInstruction)
 	if !turnsReported {
 		b.WriteString("Notifications are off for this session, so your parent is not sent a record; the completion is still recorded and shows in `agent-deck session children`.\n")
 		if i.identityReportsToLine() != "" {
@@ -673,8 +672,10 @@ func (i *Instance) buildBaseIdentityPrompt() string {
 			b.WriteString("Questions and progress do not reach your parent either. To ask it something, use `agent-deck session send <parent-id> \"...\"` with the parent session id above.\n")
 		}
 	} else {
-		b.WriteString("Your parent then receives one urgent record with that status and summary; without it the parent only sees that you are waiting.\n")
-		b.WriteString("To ask your parent something, start a line with NEED: or end your message with the question (a trailing ?); that makes the record urgent. An urgent record wakes an idle parent that is a conductor, that sent you the message you are answering, or that set `[inbox] wake_parents`; any other parent reads it on its next turn. Anything else you print is delivered as progress on its next turn.\n")
+		b.WriteString("Your parent then gets one record with that status and summary. Every other stop is reported too: a turn that ends with neither this line nor an open ask is reported as silent. A record wakes an idle parent that is a conductor, that sent you the message you are answering, or that set `[inbox] wake_parents`; any other parent reads it on its next turn.\n")
+	}
+	if turnsReported {
+		b.WriteString("\n## Asking\n" + askInstruction)
 	}
 	if i.fanoutHintApplies() {
 		b.WriteString("\n## Working style\n")
@@ -696,6 +697,11 @@ func (i *Instance) turnsReportedToParent() bool {
 // package: `launch` tags a kickoff only for a child whose turns reach its
 // parent (issue #3131).
 func (i *Instance) TurnsReportedToParent() bool { return i.turnsReportedToParent() }
+
+// askInstruction teaches the ASK line (asks.go).
+const askInstruction = "When you need something from whoever you answer to, write an ask on a line of its own, outside quotes, lists and code blocks, at any point in a turn, and keep working on everything that does not depend on it:\n" +
+	"ASK question|approval|task: <words> [choice | choice]\n" +
+	"Leave out the brackets when there are no fixed choices. agent-deck sends the ask to your parent, or to the owner when you have none; you never pick who. An answer comes back as `Re \"<the ask>\": <answer>`. After any other message, end your next reply by repeating every ask that is still open, word for word: one you do not repeat counts as closed. Never open a question menu.\n"
 
 // identityNoOpNoticeRule is the child-side form of the conductor's no-op
 // notice rule: an acknowledgement or a status ping that needs no

@@ -673,6 +673,7 @@ func TestBuildIdentityPrompt_HostAndSkillsSection(t *testing.T) {
 func TestBuildIdentityPrompt_SkillsSectionListsAttachedSkills(t *testing.T) {
 	identityTestEnv(t)
 	inst := identityTestInstance("claude")
+	inst.ProjectPath = t.TempDir() // /tmp/proj is shared by every identity test
 	if err := os.MkdirAll(inst.ProjectPath, 0o755); err != nil {
 		t.Fatal(err)
 	}

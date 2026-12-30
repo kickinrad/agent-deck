@@ -113,7 +113,7 @@ func runOrders(stdout io.Writer, profile string, args []string) error {
 type errOrderTurn struct{ origin string }
 
 func (e errOrderTurn) Error() string {
-	return fmt.Sprintf("refused: this turn was started by %s; orders cannot be added, changed or removed from an order-started turn (ask the owner with NEED:)", e.origin)
+	return fmt.Sprintf("refused: this turn was started by %s; orders cannot be added, changed or removed from an order-started turn (ask the owner with an ASK approval: line)", e.origin)
 }
 
 // refuseFromOrderTurn enforces "jobs can't make jobs": the calling session's

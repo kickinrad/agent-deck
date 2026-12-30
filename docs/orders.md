@@ -98,8 +98,8 @@ For each order that is active, inside its active hours, not expired and due:
    Was: success
    Now: failure
    Do: if main is red, start one worker to fix it fail-first; tell me in one line
-   Ask the owner first (NEED: line or agent-deck ask) before: merge, push, posting anywhere.
-   Nobody is watching this turn: a permission prompt is denied, so ask with NEED: instead. If this needs nothing, reply exactly NO_REPLY. Do not add or change orders from this run.
+   Ask the owner first (ASK approval: line or agent-deck ask) before: merge, push, posting anywhere.
+   Nobody is watching this turn: a permission prompt is denied, so write an ASK approval: line instead. If this needs nothing, reply exactly NO_REPLY. Do not add or change orders from this run.
    ```
 
    The new value is saved only after the send was delivered. A failed send is
@@ -125,7 +125,7 @@ In such a turn:
 - `agent-deck orders add|pause|resume|rm` refuse with exit 2: an order cannot make
   or change orders.
 - A Claude permission prompt is denied at once (nobody is there to answer it) and
-  an urgent `NEED:` is queued for the owner on the conductor's human outbox.
+  an urgent `ASK approval:` line is queued for the owner on the conductor's human outbox.
 
 ## Commands
 

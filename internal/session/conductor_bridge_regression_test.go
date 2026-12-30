@@ -133,12 +133,12 @@ assert not evaluated, "annotations evaluated at definition time (crash on Python
 `)
 }
 
-// Regression for #971: an unanswered heartbeat NEED: line was forwarded
+// Regression for #971: an unanswered heartbeat ASK question: line was forwarded
 // verbatim every cycle for 12-21h. The same line must be forwarded on cycles
 // 1-2, escalate once as STILL BLOCKED on cycle 3, then retire, while a fresh
 // NEED line, or one that went away and came back, still alerts.
 func TestRegression_Issue971_RepeatedNeedLinesEscalateThenRetire(t *testing.T) {
-	A, B := "NEED: approve the deploy", "NEED: rotate the API key"
+	A, B := "ASK question: approve the deploy", "ASK question: rotate the API key"
 	still := "STILL BLOCKED (3 cycles, no reply): " + A
 	tests := []struct {
 		name string
@@ -411,7 +411,7 @@ assert bool(sent) is `+wantSend+`, "heartbeat sends %r for pane %r" % (sent, pan
 }
 
 // Regression for #2426: with the OS heartbeat timer installed (the default),
-// the bridge's heartbeat loop returned at once, so a conductor's NEED: lines
+// the bridge's heartbeat loop returned at once, so a conductor's ASK lines
 // never reached any chat platform. It must scan replies and forward each
 // reply's NEED lines once, without sending heartbeats of its own.
 func TestRegression_Issue2426_NeedForwardedInOSHeartbeatMode(t *testing.T) {
@@ -422,7 +422,7 @@ os.makedirs(timers)
 open(os.path.join(timers, "agent-deck-conductor-heartbeat-demo.timer"), "w").close()
 assert bridge._os_heartbeat_daemon_installed()
 bridge.discover_conductors = lambda: [{"name": "demo", "profile": "default"}]
-bridge.get_session_output = lambda session, profile=None: "Checked 3 workers.\nNEED: approve the deploy of api"
+bridge.get_session_output = lambda session, profile=None: "Checked 3 workers.\nASK question: approve the deploy of api"
 sent = []
 bridge.send_to_conductor = lambda *a, **k: sent.append(a) or (True, "", {})
 app = slack_app()
@@ -431,7 +431,7 @@ try:
     await bridge.heartbeat_loop(CONFIG, slack_app=app, slack_channel_id="C1")
 except Stop:
     pass
-assert app.client.posts == ["Conductor alert:\nNEED: approve the deploy of api"], app.client.posts
+assert app.client.posts == ["Conductor alert:\nASK question: approve the deploy of api"], app.client.posts
 assert sent == [], "OS-heartbeat mode must not send bridge heartbeats: %r" % sent
 `)
 }

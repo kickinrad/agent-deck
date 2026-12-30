@@ -70,7 +70,7 @@ Files to read first:
 
 ### Completion sentinel (trustworthy "worker finished" signal, #1186)
 
-A worker's `Stop` hook fires at the end of *every* turn, so "waiting" never means "done" — the conductor would otherwise have to poll RESULTS files / `gh pr` / `session output` to know a task actually finished. Instead, instruct every worker to **assert completion** by ending its final turn with a single machine-greppable line:
+A worker's `Stop` hook fires at the end of *every* turn, so "waiting" never means "done" — the conductor would otherwise have to poll RESULTS files / `gh pr` / `session output` to know a task actually finished. Instead, every worker **asserts completion** by ending its final turn with a single machine-greppable line:
 
 ```
 ===AGENTDECK_DONE=== status=<ok|fail> summary=<one line to end of line>
@@ -84,14 +84,7 @@ agent-deck detects this on the `Stop` edge (scanning the transcript tail) and em
 
 instead of the generic `[EVENT] … is waiting`. This is by-construction: completion is asserted by the only party that knows (the worker), not inferred from terminal cosmetics.
 
-**Bake this line into every worker prompt's final instruction:**
-
-```
-## Final step — assert completion
-When the task is fully done, print exactly this as the last line of your final message:
-  ===AGENTDECK_DONE=== status=<ok|fail> summary=<what you accomplished, one line>
-Write ok when it is done, or fail if you could not complete it and put the blocker in the summary.
-```
+**Leave the instruction out of your worker prompts.** The identity block teaches the line to every session that gets one, and `launch` adds it to the first message of a Claude child that gets none.
 
 Notes:
 - Fires once per distinct completion (idempotent per task): re-reading the same sentinel across polls — or repeating an identical sentinel on a later `Stop` — does not re-emit. A genuinely new completion (different summary) emits again.

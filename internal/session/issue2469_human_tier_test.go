@@ -57,7 +57,7 @@ func TestIssue2469_TierFilterTable(t *testing.T) {
 		{"status and auto lines stay local", "[STATUS] Auto-responded to 1.\nAUTO: fe - used the middleware", nil, 0},
 		{"urgent marker now", "[STATUS] x\n[urgent] prod deploy failed", []string{"[urgent] prod deploy failed"}, 0},
 		{"URGENT: prefix now", "URGENT: disk full on build host", []string{"URGENT: disk full on build host"}, 0},
-		{"NEED now", "  NEED: api-fix - staging or prod?  ", []string{"NEED: api-fix - staging or prod?"}, 0},
+		{"NEED now", "  ASK question: api-fix - staging or prod?  ", []string{"ASK question: api-fix - staging or prod?"}, 0},
 		{"info queued, not sent", "[STATUS] ok\n[info] lane C merged\nINFO: docs refreshed", nil, 2},
 		{"duplicate urgent line in one reply is one alert", "[urgent] once\n[urgent] once", []string{"[urgent] once"}, 0},
 	}
@@ -80,7 +80,7 @@ func TestIssue2469_TierFilterTable(t *testing.T) {
 // previous one persisted, exactly like a bridge that restarted between ticks.
 func TestIssue2469_NeedRetirePersistsAcrossRestart(t *testing.T) {
 	humanTierHome(t, "")
-	const need = "NEED: api-fix - staging or prod?"
+	const need = "ASK question: api-fix - staging or prod?"
 	reply := "[STATUS] 1 needs you.\n" + need
 	now := time.Now()
 	want := [][]string{
@@ -223,7 +223,7 @@ func TestIssue2469_ConductorHumanSettingsDefaults(t *testing.T) {
 func TestIssue2469_IdentitySentinelWording(t *testing.T) {
 	inst := &Instance{ID: "c1", Title: "worker", Tool: "claude"}
 	got := inst.BuildIdentityPrompt()
-	if strings.Contains(got, "[DONE] event") || !strings.Contains(got, "one urgent record with that status and summary") {
+	if strings.Contains(got, "[DONE] event") || !strings.Contains(got, "one record with that status and summary") {
 		t.Fatalf("sentinel section must describe the urgent record the parent gets:\n%s", got)
 	}
 }
@@ -278,7 +278,7 @@ func mustAckTierFilterReply(t *testing.T, id string) bool {
 // as STILL BLOCKED) without ever reaching the human.
 func TestIssue2469_RetriedReplyDoesNotAdvanceRetire(t *testing.T) {
 	humanTierHome(t, "")
-	const need = "NEED: api-fix - staging or prod?"
+	const need = "ASK question: api-fix - staging or prod?"
 	reply := "[STATUS] 1 needs you.\n" + need
 	for attempt := 1; attempt <= 5; attempt++ { // 4 failed sends, then the one that lands
 		if send := mustTierFilterReply(t, "r1", reply); !reflect.DeepEqual(send, []string{need}) {
@@ -317,7 +317,7 @@ func TestIssue2469_FailedDistinctRepliesDoNotAdvanceRetire(t *testing.T) {
 	for _, failed := range []int{2, 3, 6} {
 		t.Run(fmt.Sprintf("%d failed heartbeats", failed), func(t *testing.T) {
 			humanTierHome(t, "")
-			const need = "NEED: api-fix - staging or prod?"
+			const need = "ASK question: api-fix - staging or prod?"
 			reply := func(n int) string {
 				return fmt.Sprintf("[STATUS] heartbeat %d\n%s", n, need)
 			}
@@ -350,7 +350,7 @@ func TestIssue2469_FailedDistinctRepliesDoNotAdvanceRetire(t *testing.T) {
 // from the counts that reply started with.
 func TestIssue2469_TierFilterReplyCommitRules(t *testing.T) {
 	humanTierHome(t, "")
-	const need = "NEED: api-fix - staging or prod?"
+	const need = "ASK question: api-fix - staging or prod?"
 	mustTierFilterReply(t, "a", need)
 	mustAckTierFilterReply(t, "a")
 	mustTierFilterReply(t, "b", need) // cycle 2, delivery fails
@@ -389,7 +389,7 @@ func TestIssue2469_HumanOutboxIsOwnerOnly(t *testing.T) {
 	if _, _, err := AppendHumanOutbox("ops", TurnTierUrgent, "prod is down"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := TierFilterReply("ops", "r1", "NEED: x", time.Now()); err != nil {
+	if _, _, err := TierFilterReply("ops", "r1", "ASK question: x", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	assertMode := func(path string, want os.FileMode) {

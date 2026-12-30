@@ -3,7 +3,7 @@
 With the OS heartbeat daemon installed (the default: `conductor setup`
 installs systemd/launchd timers), the bridge disabled its own heartbeat loop
 to avoid double-triggering — but that loop was the only code path that read
-conductor replies and forwarded `NEED:` lines to Slack/Telegram/Discord.
+conductor replies and forwarded `ASK` lines to Slack/Telegram/Discord.
 Result: on a default install, proactive conductor alerts were silently
 dropped forever.
 
@@ -36,7 +36,7 @@ _CANONICAL = (
     Path(__file__).resolve().parents[2] / "internal" / "session" / "conductor_bridge.py"
 )
 
-NEED = "NEED: TM-5430 pick the MR target branch"
+NEED = "ASK question: TM-5430 pick the MR target branch"
 
 
 def _run(coro):
@@ -79,7 +79,7 @@ def _scan(mod, state, reply, slack_app, save=None, config=None):
 
 
 class TestNeedScanCycleForwards2426:
-    """Pin #2426: OS-heartbeat mode must still forward fresh NEED: lines."""
+    """Pin #2426: OS-heartbeat mode must still forward fresh ASK lines."""
 
     def test_fresh_need_forwarded_to_slack(self):
         slack_app = _slack_app()
@@ -120,7 +120,7 @@ class TestNeedScanCycleForwards2426:
         ]
         outputs = {
             "conductor-jenkins": NEED + "\n",
-            "conductor-sanity": "NEED: frel-1 sanity red on t268\n",
+            "conductor-sanity": "ASK question: frel-1 sanity red on t268\n",
         }
         with mock.patch.object(bridge, "discover_conductors", return_value=two), \
              mock.patch.object(bridge, "get_session_output",
@@ -185,14 +185,14 @@ class TestNeedScanCycleForwards2426:
         slack_app = _slack_app()
         state: dict = {}
 
-        _scan(bridge, state, "NEED: a\nNEED: b", slack_app)
-        _scan(bridge, state, "later\nNEED: b\nNEED: c", slack_app)
+        _scan(bridge, state, "ASK question: a\nASK question: b", slack_app)
+        _scan(bridge, state, "later\nASK question: b\nASK question: c", slack_app)
 
-        assert state["jenkins"]["counts"] == {"NEED: b": 2, "NEED: c": 1}
+        assert state["jenkins"]["counts"] == {"ASK question: b": 2, "ASK question: c": 1}
 
     def test_removed_conductor_state_is_dropped(self):
         state: dict = {
-            "gone": {"reply": "x", "counts": {"NEED: old": 1}},
+            "gone": {"reply": "x", "counts": {"ASK question: old": 1}},
         }
         saves = []
         _scan(bridge, state, "no needs here", _slack_app(), save=lambda: saves.append(1))

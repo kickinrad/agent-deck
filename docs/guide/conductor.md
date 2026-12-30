@@ -142,7 +142,7 @@ agent-deck session set-transition-notify worker on
 
 Suppression only affects dispatch — the parent link itself is unchanged. Deferred/retried events also honour the flag (guard is in `transition_notifier.dispatch` as well as both daemon entry points). A muted child's completion (`===AGENTDECK_DONE===`) is still recorded, so `agent-deck session children` shows it, and logged as `done_suppressed`; it is neither delivered to the parent nor exported.
 
-**Heartbeat-driven monitoring**: heartbeats still run on the configured interval (default 15 minutes) as a secondary safety net. The bridge reads a conductor reply by tier: `NEED:` / `[urgent]` lines go to Telegram and/or Slack at once, `[info]` lines are batched into a digest, and everything else (`[STATUS]`, `AUTO:`) stays local.
+**Heartbeat-driven monitoring**: heartbeats still run on the configured interval (default 15 minutes) as a secondary safety net. The bridge reads a conductor reply by tier: `ASK` / `[urgent]` lines go to Telegram and/or Slack at once, `[info]` lines are batched into a digest, and everything else (`[STATUS]`, `AUTO:`) stays local.
 
 **The bridge keeps the conductor itself alive (by design)**: `bridge.py` runs `agent-deck session start` on the conductor session unless it reads `waiting`, `running`, `idle` or `starting`. So a `stopped` or `error` conductor is started again when the bridge starts, when a chat message arrives for it, and on a heartbeat tick that has something to deliver (a waiting or error child, or pending inbox records). A `/exit` in the conductor is therefore undone on the next such event: to keep a conductor down, stop the bridge too. Workers are different: the bridge never starts them, and worker recovery leaves `stopped` sessions alone. The conductor's heartbeat rules and the [watchdog](../../documentation/WATCHDOG.md) restart `error` sessions only, and `agent-deck fleet recover` skips `stopped` sessions and any session whose hook file records the user's exit. A worker the user quit with `/exit` now reads `stopped`, not `error`, so it stays down.
 
@@ -192,7 +192,7 @@ agent-deck orders add watch-prs --every 30m \
 agent-deck orders list            # also: orders pause|resume|rm <name>
 ```
 
-Each order has a daily wake cap (`max_wakes_per_day`, default 6), optional active hours and an expiry date. A conductor turn started by an order cannot add or change orders, and a permission prompt in that turn is denied and sent to you as a `NEED:`. `conductor setup` installs the timer (`--no-orders` skips it; `agent-deck orders install` adds it later). Example file: [examples/standing-orders/ORDERS.md](../../examples/standing-orders/ORDERS.md); details: [docs/orders.md](../orders.md).
+Each order has a daily wake cap (`max_wakes_per_day`, default 6), optional active hours and an expiry date. A conductor turn started by an order cannot add or change orders, and a permission prompt in that turn is denied and sent to you as an `ASK approval:` line. `conductor setup` installs the timer (`--no-orders` skips it; `agent-deck orders install` adds it later). Example file: [examples/standing-orders/ORDERS.md](../../examples/standing-orders/ORDERS.md); details: [docs/orders.md](../orders.md).
 
 ### See also
 
