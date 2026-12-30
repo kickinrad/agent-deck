@@ -49,8 +49,8 @@ type wakeNudgeWiring struct {
 	send func(parent *Instance, profile, message string) error
 	// look checks the parent's pane before a send (paneTakesWake); nil skips it.
 	look func(parent *Instance) bool
-	// passStatuses is what the daemon's current pass read of every session.
-	passStatuses atomic.Pointer[map[string]string]
+	// pass is what the daemon's current pass knows, nil outside one.
+	pass atomic.Pointer[wakePass]
 	// tries tracks the wakes on their way (inbox_owed_wakes.go).
 	tries wakeTries
 	// legs counts the wake doorbells (pi and typed) this wiring's dispatch has in flight.

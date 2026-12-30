@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
@@ -134,8 +135,17 @@ func paneTakesWake(parent *Instance) bool {
 	if !ok || ridesPiSocket(parent) {
 		return true
 	}
-	if PaneMenuOpen(parent.Tool, raw) || PaneBusy(parent.Tool, raw) {
+	if PaneBusy(parent.Tool, raw) {
 		return false
+	}
+	return !paneOccupied(parent, raw) || ridesClaudeSocket(parent)
+}
+
+// paneOccupied reports a menu or a half-written message, which a typed line
+// would run into.
+func paneOccupied(parent *Instance, raw string) bool {
+	if PaneMenuOpen(parent.Tool, raw) {
+		return true
 	}
 	draft := ""
 	switch {
@@ -144,23 +154,50 @@ func paneTakesWake(parent *Instance) bool {
 	case IsCodexCompatible(parent.Tool):
 		draft, _ = send.CodexComposerDraft(raw, tmux.StripANSI)
 	}
-	return draft == ""
+	return draft != ""
+}
+
+// ridesClaudeSocket reports whether the wake goes over Claude's messaging
+// socket (send_transport = "auto"), as `session send` chooses it: it joins
+// Claude's own queue and enters no input box and no menu. A seam for tests.
+var ridesClaudeSocket = func(parent *Instance) bool {
+	cfg, err := LoadUserConfig()
+	if err != nil || cfg == nil || cfg.GetSendTransport() != "auto" ||
+		!IsClaudeCompatible(parent.Tool) || parent.ClaudeSessionID == "" || parent.IsSSH() {
+		return false
+	}
+	_, err = ClaudeSocketTargetFor(parent)
+	return err == nil
+}
+
+// wakePass is what the daemon's current pass knows of every session.
+type wakePass struct {
+	statuses  map[string]string // what it probed itself
+	besideTUI bool              // the TUI probes, and its rows can be stale
+	probes    atomic.Int32
 }
 
 // setPassStatuses gives the wakes of one daemon pass the statuses it probed.
-func (w *wakeNudgeWiring) setPassStatuses(statuses map[string]string) {
-	w.passStatuses.Store(&statuses)
+func (w *wakeNudgeWiring) setPassStatuses(probed map[string]string, besideTUI bool) {
+	w.pass.Store(&wakePass{statuses: probed, besideTUI: besideTUI})
 }
 
-// free reports whether the parent can be woken now. The pass that read its
-// status is not asked to probe it again.
+func (w *wakeNudgeWiring) endPass() { w.pass.Store(nil) }
+
+// free reports whether the parent can be woken now. A pass that probes asks
+// nothing again, and a parent it could not read waits for the next one. Beside
+// the TUI a pass probes one parent, so that hung ones cannot add up.
 func (w *wakeNudgeWiring) free(parent *Instance, targetKind string) bool {
-	if known := w.passStatuses.Load(); known != nil {
-		if status, ok := (*known)[parent.ID]; ok {
-			return isWakeTarget(parent, targetKind) && atItsPrompt(status)
-		}
+	pass := w.pass.Load()
+	switch {
+	case w.isIdle == nil:
+		return false
+	case pass == nil:
+		return w.isIdle(parent, targetKind)
+	case !pass.besideTUI:
+		return isWakeTarget(parent, targetKind) && atItsPrompt(pass.statuses[parent.ID])
 	}
-	return w.isIdle != nil && w.isIdle(parent, targetKind)
+	return isWakeTarget(parent, targetKind) && pass.probes.Add(1) == 1 && w.isIdle(parent, targetKind)
 }
 
 func atItsPrompt(status string) bool {

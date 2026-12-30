@@ -942,13 +942,12 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	}
 
 	if d.notifier != nil && d.notifier.wake != nil {
-		// Only what this pass probed itself: a row the TUI wrote can be stale.
 		probed := make(map[string]string, len(substates))
 		for id := range substates {
 			probed[id] = statuses[id]
 		}
-		d.notifier.wake.setPassStatuses(probed)
-		defer d.notifier.wake.setPassStatuses(nil)
+		d.notifier.wake.setPassStatuses(probed, tuiAlive)
+		defer d.notifier.wake.endPass()
 	}
 
 	// Self-heal Stage 1 (observe-only): evaluate every instance through the

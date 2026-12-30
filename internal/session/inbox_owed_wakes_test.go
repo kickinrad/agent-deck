@@ -184,7 +184,7 @@ func TestOwedWake_WaitGrowsToFiveMinutes(t *testing.T) {
 // The pass has read the parent's status: the wake does not probe it again.
 func TestOwedWake_UsesTheStatusOfThePass(t *testing.T) {
 	f := newOwedWakeFixture(t)
-	f.d.notifier.wake.setPassStatuses(f.statuses)
+	f.d.notifier.wake.setPassStatuses(f.statuses, false)
 	f.stop(t, "1", "Built.")
 	f.wantSends(t, 1, "with the status known")
 	if f.probes != 0 {
@@ -223,5 +223,55 @@ func TestOwedWake_TypedPiDoorbellIsSettledByItsSend(t *testing.T) {
 	wakeDispatch(&legs, w.parent, "default", "[INBOX] x", func(err error) { outcome <- err })
 	if err := <-outcome; !wakeRefusedUntyped(err) {
 		t.Fatalf("outcome %v, want the refusal of the send", err)
+	}
+}
+
+// A parent this pass could not read is left for the next one, unprobed.
+func TestOwedWake_ParentThePassCouldNotReadIsNotProbed(t *testing.T) {
+	f := newOwedWakeFixture(t)
+	w := f.d.notifier.wake
+	w.setPassStatuses(map[string]string{f.child.ID: "waiting"}, false)
+	f.stop(t, "1", "Built.")
+	f.pass()
+	f.wantSends(t, 0, "with the parent unread")
+	if f.probes != 0 {
+		t.Fatalf("probed the parent %d times", f.probes)
+	}
+	w.setPassStatuses(f.statuses, false)
+	f.pass()
+	f.wantSends(t, 1, "in the next pass")
+}
+
+// With the TUI open the daemon reads no pane itself, so a wake probes its
+// parent: one parent per pass.
+func TestOwedWake_OneProbePerPassBesideTheTUI(t *testing.T) {
+	f := newOwedWakeFixture(t)
+	w := f.d.notifier.wake
+	other := NewInstanceWithTool("conductor-two", f.parent.ProjectPath, "claude")
+	f.byID[other.ID], f.statuses[other.ID] = other, "waiting"
+	for _, id := range []string{f.parent.ID, other.ID} {
+		commitTestRecord(t, id, TransitionNotificationEvent{ChildSessionID: f.child.ID, Tier: TurnTierUrgent, Text: "Built.", LastOutputHash: "turn:x"})
+	}
+	for pass := 1; pass <= 2; pass++ {
+		w.setPassStatuses(nil, true)
+		f.pass()
+		if f.probes != pass {
+			t.Fatalf("pass %d: %d probes", pass, f.probes)
+		}
+	}
+	f.wantSends(t, 2, "after two passes")
+}
+
+// A wake that goes over Claude's own socket enters no input box and no menu.
+func TestPaneTakesWake_ClaudeSocketNeedsNoFreePane(t *testing.T) {
+	prevPane, prevRides := stopPane, ridesClaudeSocket
+	t.Cleanup(func() { stopPane, ridesClaudeSocket = prevPane, prevRides })
+	stopPane = func(*Instance) (string, bool) { return recordedStop(t, "claude-blocked.pane"), true }
+	parent := &Instance{ID: "p", Title: "conductor-ops", Tool: "claude"}
+	for _, socket := range []bool{false, true} {
+		ridesClaudeSocket = func(*Instance) bool { return socket }
+		if got := paneTakesWake(parent); got != socket {
+			t.Fatalf("socket %v: takes the wake = %v", socket, got)
+		}
 	}
 }
