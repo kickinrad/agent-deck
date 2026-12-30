@@ -225,3 +225,12 @@ func openAsks(rows []askRow, reportsTo string, working bool) []openAsk {
 	}
 	return open
 }
+
+// line is the ask as an agent writes it.
+func (a Ask) line() string {
+	out := "ASK " + a.Kind + ": " + a.Text
+	if len(a.Options) > 0 {
+		out += " [" + strings.Join(a.Options, " | ") + "]"
+	}
+	return out
+}

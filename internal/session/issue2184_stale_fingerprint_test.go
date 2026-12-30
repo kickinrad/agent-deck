@@ -245,10 +245,8 @@ func TestIssue2184_DaemonDeliversSecondTurnWithUnchangedTranscriptSignal(t *test
 	if err != nil || len(delivered) != 1 {
 		t.Fatalf("second drain must deliver the new completion: delivered=%d err=%v", len(delivered), err)
 	}
-	// The first turn is a plain reply (info, no wake); the stale-signal
-	// re-flip is forced urgent, so exactly one wake in total.
-	if n := f.nudges(); n != 1 {
-		t.Fatalf("expected one nudge (the stale-flagged turn), got %d", n)
+	if n := f.nudges(); n != 2 {
+		t.Fatalf("expected one nudge per turn, got %d", n)
 	}
 }
 
@@ -278,14 +276,14 @@ func TestIssue2184_RestartSeedingUnchangedWithStableTranscriptSignal(t *testing.
 	if got := readInboxLines(t, f.parent.ID); len(got) != 0 {
 		t.Fatalf("restart re-committed an already-notified turn: %+v", got)
 	}
-	if n := f.nudges(); n != 0 {
-		t.Fatalf("restart fired a phantom wake-nudge: total nudges %d, want 0 (a plain reply is info)", n)
+	if n := f.nudges(); n != 1 {
+		t.Fatalf("restart fired a phantom wake-nudge: total nudges %d, want 1 (the turn itself)", n)
 	}
 
 	// A waiting->idle flip while the daemon was down with the transcript
 	// untouched is the same turn settling, not news (issue #2469): no record,
 	// counted as noise. A turn whose transcript grew is covered by
-	// TestIssue2469_BackgroundTurnsAreOneInfoRecordAndNeverWake.
+	// TestIssue2469_BackgroundTurnsAreOneRecordAndOneWake.
 	f.setChildStatus(t, "idle")
 	d3 := f.newDaemon()
 	d3.syncProfile(f.profile)

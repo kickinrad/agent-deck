@@ -166,7 +166,7 @@ func TestLedgerConsumer_AnErroredPiRunIsTheInboxErrorOnce(t *testing.T) {
 		t.Fatalf("an errored run is no ledger turn: %+v", turns)
 	}
 	dl, _ := LedgerPromptContext(f.parent.ID, "hi", "", f.parent.Tool == "pi")
-	if n := strings.Count(dl.Text, f.child.Title); n != 1 || !strings.Contains(dl.Text, "error") {
+	if n := strings.Count(dl.Text, f.child.Title); n != 1 || !strings.Contains(dl.Text, "failed") {
 		t.Fatalf("the error once, from the inbox: %q", dl.Text)
 	}
 	dl.Done(true)

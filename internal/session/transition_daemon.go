@@ -130,6 +130,10 @@ type TransitionDaemon struct {
 	// (fresh_start.go), so a quiet boot costs one capture per bootPaneRecheck.
 	bootPanes map[string]bootPaneSample
 
+	// stops is the last stop read per (profile, session)
+	// (transition_daemon_stops.go).
+	stops map[string]map[string]seenStop
+
 	// lastSelfTurn is the last turn emitTurn skipped per top-level conductor
 	// (issue #2481). Those turns are not journaled, so this is what tells a
 	// re-observation of the same turn from a new one.
@@ -958,9 +962,11 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	if !d.initialized[profile] {
 		d.seedTurnBaseline(profile, byID, statuses)
 	}
+	d.updateStops(profile, instances, statuses, hookStatuses, time.Now())
 	// Runs on EVERY pass, the first scan included — see the FIRST SCAN note on
 	// recordTerminalTurns for why suppressing it would recreate the field bug.
 	d.recordTerminalTurns(profile, byID, statuses, hookStatuses)
+	d.tellAsks(profile, byID, time.Now())
 	// Comms Ledger: a second, independent store fed from the producers'
 	// spool. Runs after the inbox path so nothing above changes.
 	d.ingestCommsSpool(profile, byID)
@@ -1017,6 +1023,7 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	d.emitCodexTurnFallbacks(profile, byID, statuses, notifyEnabled, time.Now())
 	d.emitDoneSignals(profile, byID, hookStatuses)
 	d.wakeForInfoDigests(profile, byID, statuses)
+	d.retryOwedWakes(profile, byID, statuses)
 
 	// Last, after this pass's own sends and wakes: idle sessions on an
 	// outdated Claude/Codex build restart onto the new one ([sessions]
@@ -1369,6 +1376,14 @@ func (d *TransitionDaemon) recordTerminalTurns(
 			} else if s := d.bootPanes[id]; !s.clearAt.IsZero() {
 				d.notifier.markAttentionClear(id, s.since, s.clearAt)
 			}
+		}
+		switch s := d.stops[profile][id].Stop; {
+		case s.Reason == StopBlocked:
+			// The prompt opened with no new turn: it is part of the key too.
+			key += "|" + s.blockedSignal()
+		case signal == "" && pi == nil && s.Text != "":
+			// A CLI that names no turns: its last words do.
+			key = to + "|" + s.wordsSignal()
 		}
 		previous, known := seen[id]
 		if known && previous == key {
@@ -1761,8 +1776,6 @@ func (d *TransitionDaemon) shutdown() {
 	// Flush any in-flight async dispatches before closing storage so their
 	// logEvent/logMissed writes aren't lost when the process exits.
 	d.Flush()
-	// Stop and join the wake retry loops (they run past the counted legs).
-	stopWakeRetries(wakeLegBound)
 	d.closeCommsLedgers()
 	for _, s := range d.storages {
 		if s != nil {

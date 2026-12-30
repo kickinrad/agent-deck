@@ -89,7 +89,7 @@ func TestCommsIngest_PiTurnTiersFromThePromptAndSentinel(t *testing.T) {
 	spoolTurn(t, piTurn(pi, "entry-2", "Built and tested.", "[agent-deck from:"+sender+"] build it again"))
 	f.d.ingestCommsSpool("default", f.byID)
 	recs = f.ledgerRecords(t)
-	if len(recs) != 2 || recs[1].Tier != comms.TierInfo || recs[1].Trigger != TurnTriggerSend {
+	if len(recs) != 2 || recs[1].Tier != comms.TierUrgent || recs[1].Trigger != TurnTriggerSend {
 		t.Fatalf("repeated text after a send: %+v", recs)
 	}
 

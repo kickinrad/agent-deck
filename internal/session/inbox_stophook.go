@@ -223,6 +223,9 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if ev.Kind == transitionKindFinished && ev.DoneStatus != "" {
 			status = ev.DoneStatus
 		}
+		if ev.Reason != StopNone && (ev.Kind != transitionKindFinished || ev.needsAnswer()) {
+			status = string(ev.Reason)
+		}
 		title := ev.ChildTitle
 		if title == "" {
 			title = ev.ChildSessionID
@@ -254,6 +257,13 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if text := strings.TrimSpace(ev.Text); text != "" && text != strings.TrimSpace(ev.DoneSummary) {
 			b.WriteString(indentLines(text, "    "))
 			b.WriteByte('\n')
+		}
+		for _, ask := range ev.Asks {
+			b.WriteString(indentLines("open: "+ask.line(), "    "))
+			b.WriteByte('\n')
+		}
+		if len(ev.Asks) > 0 {
+			fmt.Fprintf(&b, "    answer each with: agent-deck session send %s 'Re \"<the ask>\": <answer>'\n", ev.ChildSessionID)
 		}
 	}
 	return b.String()

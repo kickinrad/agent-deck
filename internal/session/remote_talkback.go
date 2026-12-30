@@ -534,7 +534,7 @@ func renderJournalTurns(lines []TurnJournalEntry, last *committedTurn) (out []Tr
 			out[i] = journalTurnEvent(l, false)
 			continue
 		}
-		sig := TurnFacts{UUID: l.UUID, TextHash: l.TextHash}.Signal()
+		sig := l.signal()
 		stale := false
 		if last != nil && sig != "" && sig == last.sig {
 			if attentionClass(last.to) == attentionClass(l.Status) && l.TS.Unix()-last.at <= ttl {
@@ -548,6 +548,14 @@ func renderJournalTurns(lines []TurnJournalEntry, last *committedTurn) (out []Tr
 		last = &committedTurn{to: l.Status, sig: sig, at: l.TS.Unix()}
 	}
 	return out, dropped
+}
+
+// signal is the turn signal the producer committed the entry's record with.
+func (e TurnJournalEntry) signal() string {
+	if e.Signal != "" {
+		return e.Signal
+	}
+	return TurnFacts{UUID: e.UUID, TextHash: e.TextHash}.Signal()
 }
 
 // journalTurnEvent renders one journaled turn as the record the producer
@@ -566,10 +574,14 @@ func journalTurnEvent(e TurnJournalEntry, stale bool) TransitionNotificationEven
 		TurnUUID:       e.UUID,
 		TextHash:       e.TextHash,
 		Text:           e.Text,
-		Question:       e.Question,
+		Reason:         e.Reason,
+		Asks:           e.Asks,
 		Seq:            e.Seq,
 		FromID:         e.FromID,
-		LastOutputHash: TurnFacts{UUID: e.UUID, TextHash: e.TextHash}.Signal(),
+		LastOutputHash: e.signal(),
+	}
+	if e.Status == string(StatusRunning) {
+		ev.Kind = transitionKindAsk
 	}
 	if e.DoneStatus != "" {
 		ev.Kind = transitionKindFinished

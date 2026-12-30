@@ -128,16 +128,18 @@ type TransitionNotificationEvent struct {
 	// is the child's new final assistant text, capped at [inbox]
 	// max_text_bytes, so the parent acts on the record instead of re-reading
 	// the child. TextHash identifies the text; TurnUUID the transcript record.
-	// Question marks a parent-facing question. Seq is the child's turn-journal
-	// sequence for this turn, FromID the sender of a tagged send.
-	Tier     string `json:"tier,omitempty"`
-	Trigger  string `json:"trigger,omitempty"`
-	TurnUUID string `json:"turn_uuid,omitempty"`
-	TextHash string `json:"text_hash,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Question bool   `json:"question,omitempty"`
-	Seq      int64  `json:"seq,omitempty"`
-	FromID   string `json:"from_id,omitempty"`
+	// Reason says why the child stopped and Asks what it still wants (stop.go).
+	// Seq is the child's turn-journal sequence for this turn, FromID the
+	// sender of a tagged send.
+	Tier     string     `json:"tier,omitempty"`
+	Trigger  string     `json:"trigger,omitempty"`
+	TurnUUID string     `json:"turn_uuid,omitempty"`
+	TextHash string     `json:"text_hash,omitempty"`
+	Text     string     `json:"text,omitempty"`
+	Reason   StopReason `json:"reason,omitempty"`
+	Asks     []Ask      `json:"asks,omitempty"`
+	Seq      int64      `json:"seq,omitempty"`
+	FromID   string     `json:"from_id,omitempty"`
 	// TurnTextInterim marks a record built while the turn's final text was
 	// not in the transcript yet (a tool call or result newer than Text,
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
@@ -166,6 +168,15 @@ type TransitionNotificationEvent struct {
 func (e TransitionNotificationEvent) IsUrgent() bool {
 	return e.Tier == "" || e.Tier == TurnTierUrgent
 }
+
+// needsAnswer reports a record somebody has to answer.
+func (e TransitionNotificationEvent) needsAnswer() bool {
+	return (&Stop{Reason: e.Reason}).NeedsAnswer()
+}
+
+// transitionKindAsk marks a child that asks something while it works on:
+// there is no status edge behind the record.
+const transitionKindAsk = "ask"
 
 // transitionKindFinished marks a TransitionNotificationEvent as a worker-
 // asserted task-completion signal rather than a status transition.
@@ -414,7 +425,7 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 		event.Timestamp = time.Now()
 	}
 
-	if !ShouldNotifyTransition(event.FromStatus, event.ToStatus) {
+	if event.Kind != transitionKindAsk && !ShouldNotifyTransition(event.FromStatus, event.ToStatus) {
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
@@ -435,7 +446,7 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
-	if n.isDuplicate(event) {
+	if event.Kind != transitionKindAsk && n.isDuplicate(event) {
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
@@ -445,7 +456,9 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 	// of gating delivery on the parent being idle.
 	committed, transient, reason := n.commitEventToInbox(event)
 	if committed {
-		n.markNotified(event)
+		if event.Kind != transitionKindAsk { // no turn of the child's was notified
+			n.markNotified(event)
+		}
 		event.DeliveryResult = transitionDeliveryCommitted
 		return event
 	}
@@ -619,7 +632,7 @@ func (n *TransitionNotifier) isDuplicate(event TransitionNotificationEvent) bool
 // inside the dedup TTL is a duplicate, not a stale signal.
 func (n *TransitionNotifier) outputHashIsStale(event TransitionNotificationEvent) bool {
 	hash := strings.TrimSpace(event.LastOutputHash)
-	if hash == "" {
+	if hash == "" || isStopSignal(hash) {
 		return false
 	}
 	n.mu.Lock()

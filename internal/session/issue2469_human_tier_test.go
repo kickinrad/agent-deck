@@ -223,8 +223,8 @@ func TestIssue2469_ConductorHumanSettingsDefaults(t *testing.T) {
 func TestIssue2469_IdentitySentinelWording(t *testing.T) {
 	inst := &Instance{ID: "c1", Title: "worker", Tool: "claude"}
 	got := inst.BuildIdentityPrompt()
-	if strings.Contains(got, "[DONE] event") || !strings.Contains(got, "one record with that status and summary") {
-		t.Fatalf("sentinel section must describe the urgent record the parent gets:\n%s", got)
+	if strings.Contains(got, "[DONE] event") || !strings.Contains(got, "hears of every stop") {
+		t.Fatalf("sentinel section must describe what the parent gets:\n%s", got)
 	}
 }
 

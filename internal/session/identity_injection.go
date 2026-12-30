@@ -672,7 +672,7 @@ func (i *Instance) buildBaseIdentityPrompt() string {
 			b.WriteString("Questions and progress do not reach your parent either. To ask it something, use `agent-deck session send <parent-id> \"...\"` with the parent session id above.\n")
 		}
 	} else {
-		b.WriteString("Your parent then gets one record with that status and summary. Every other stop is reported too: a turn that ends with neither this line nor an open ask is reported as silent. A record wakes an idle parent that is a conductor, that sent you the message you are answering, or that set `[inbox] wake_parents`; any other parent reads it on its next turn.\n")
+		b.WriteString("Your parent hears of every stop: a turn that ends with neither this line nor an open ask counts as silent.\n")
 	}
 	if turnsReported {
 		b.WriteString("\n## Asking\n" + askInstruction)
@@ -699,9 +699,9 @@ func (i *Instance) turnsReportedToParent() bool {
 func (i *Instance) TurnsReportedToParent() bool { return i.turnsReportedToParent() }
 
 // askInstruction teaches the ASK line (asks.go).
-const askInstruction = "When you need something from whoever you answer to, write an ask on a line of its own, outside quotes, lists and code blocks, at any point in a turn, and keep working on everything that does not depend on it:\n" +
+const askInstruction = "When you need something, write one line of its own, outside quotes, lists and code blocks, at any point in a turn, and go on with what does not depend on it:\n" +
 	"ASK question|approval|task: <words> [choice | choice]\n" +
-	"Leave out the brackets when there are no fixed choices. agent-deck sends the ask to your parent, or to the owner when you have none; you never pick who. An answer comes back as `Re \"<the ask>\": <answer>`. After any other message, end your next reply by repeating every ask that is still open, word for word: one you do not repeat counts as closed. Never open a question menu.\n"
+	"Leave the brackets out when any answer will do. It goes to your parent, or to the owner when you have none. The answer comes back as `Re \"<the ask>\": <answer>`. After any other message, end your next reply by repeating every open ask word for word, or it is closed. Never open a question menu.\n"
 
 // identityNoOpNoticeRule is the child-side form of the conductor's no-op
 // notice rule: an acknowledgement or a status ping that needs no

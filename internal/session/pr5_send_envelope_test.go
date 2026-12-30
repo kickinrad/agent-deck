@@ -93,7 +93,7 @@ func TestPR5_SiblingReplyIsCommittedUrgentToSenderAndToParent(t *testing.T) {
 
 	parentRecs := f.inboxRecords(t)
 	if len(parentRecs) != 1 || parentRecs[0].Trigger != TurnTriggerSend || parentRecs[0].FromID != sib.ID ||
-		parentRecs[0].TargetKind != "parent" || parentRecs[0].Tier != TurnTierInfo {
+		parentRecs[0].TargetKind != "parent" || parentRecs[0].Tier != TurnTierUrgent {
 		t.Fatalf("parent must keep exactly its own copy (info: a plain reply): %+v", parentRecs)
 	}
 	replies, err := ReadInboxEvents(sib.ID)

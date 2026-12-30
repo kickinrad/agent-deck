@@ -275,24 +275,24 @@ func TestIssue2481R2_DigestEscalationWakesThroughDaemon(t *testing.T) {
 	fillPendingTurns(t, f.parent.ID, f.child.ID, maxPendingTurnsPerChild)
 	f.appendTurn(t, fxHuman("u1", "run it"), fxAssistantText("a1", "Running the migration now."))
 	f.d.emitTurn("default", f.child, f.byID, "running", "waiting", time.Now(), false)
-	if *f.sends != 0 {
-		t.Fatalf("info woke parent %d times", *f.sends)
+	if *f.sends != 1 {
+		t.Fatalf("the stop woke the parent %d times", *f.sends)
 	}
 	f.d.emitTurn("default", f.child, f.byID, "running", "error", time.Now(), false)
 	recs := f.inboxRecords(t)
 	if len(recs) != 65 || recs[64].OverflowTurns != 1 || recs[64].Tier != TurnTierUrgent {
 		t.Fatalf("escalated digest: %+v", recs)
 	}
-	if *f.sends != 1 {
-		t.Fatalf("escalation wakes=%d want 1", *f.sends)
+	if *f.sends != 2 {
+		t.Fatalf("escalation wakes=%d want 2", *f.sends)
 	}
 	st, err := ReadInboxStats(f.parent.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Both the original info and its urgent upgrade durably committed. These
+	// Both the original record and its upgrade durably committed. These
 	// counters count commits by tier, not the current number of inbox rows.
-	if st.RecordsInfo != 1 || st.RecordsUrgent != 1 {
+	if st.RecordsInfo != 0 || st.RecordsUrgent != 2 {
 		t.Fatalf("committed upgrades=%+v", st)
 	}
 }

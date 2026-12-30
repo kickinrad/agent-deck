@@ -28,14 +28,14 @@ You are running inside agent-deck, a terminal session manager for AI coding agen
 Pool skills exist for many tasks. List them: `agent-deck skill list`. Attached to this session now: none (`agent-deck skill attached abc12345-1700000000`). Attach one: `agent-deck skill attach abc12345-1700000000 <skill>`, then restart.
 
 ## Completion sentinel
-When the task you were given is fully done, end your final message with exactly one line, with fail and the blocker as the summary if you could not finish it:
+When the task you were given is over, end your final message with exactly one line, fail plus the blocker if you could not finish it:
 ===AGENTDECK_DONE=== status=<ok|fail> summary=<one line>
-Your parent then gets one record with that status and summary. Every other stop is reported too: a turn that ends with neither this line nor an open ask is reported as silent. A record wakes an idle parent that is a conductor, that sent you the message you are answering, or that set `[inbox] wake_parents`; any other parent reads it on its next turn.
+Your parent hears of every stop: a turn that ends with neither this line nor an open ask counts as silent.
 
 ## Asking
-When you need something from whoever you answer to, write an ask on a line of its own, outside quotes, lists and code blocks, at any point in a turn, and keep working on everything that does not depend on it:
+When you need something, write one line of its own, outside quotes, lists and code blocks, at any point in a turn, and go on with what does not depend on it:
 ASK question|approval|task: <words> [choice | choice]
-Leave out the brackets when there are no fixed choices. agent-deck sends the ask to your parent, or to the owner when you have none; you never pick who. An answer comes back as `Re "<the ask>": <answer>`. After any other message, end your next reply by repeating every ask that is still open, word for word: one you do not repeat counts as closed. Never open a question menu.
+Leave the brackets out when any answer will do. It goes to your parent, or to the owner when you have none. The answer comes back as `Re "<the ask>": <answer>`. After any other message, end your next reply by repeating every open ask word for word, or it is closed. Never open a question menu.
 
 This block only adds context. Instructions from your operator, from project or conductor files (CLAUDE.md, AGENTS.md, GEMINI.md) and from the task you were given take precedence over it.
 It is at $AGENTDECK_IDENTITY_FILE and is regenerated on every start/restart.

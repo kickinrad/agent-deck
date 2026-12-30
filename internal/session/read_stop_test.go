@@ -24,19 +24,29 @@ func newStopFixture(t *testing.T, tool, name string) *stopFixture {
 	t.Helper()
 	reviewTestHome(t, "default")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	t.Setenv("CODEX_HOME", "")
-	stubCodexPaneOpenPaths(t, nil, errors.New("no pane"))
 	project, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst := NewInstanceWithTool("shed", project, tool)
+	f := recordStops(t, NewInstanceWithTool("shed", project, tool))
+	if name != "" {
+		f.write(t, recordedStop(t, tool+"-"+name+".jsonl"))
+	}
+	return f
+}
+
+// recordStops binds inst to a recorded conversation of its CLI, on a pane
+// the test draws.
+func recordStops(t *testing.T, inst *Instance) *stopFixture {
+	t.Helper()
+	t.Setenv("CODEX_HOME", "")
+	stubCodexPaneOpenPaths(t, nil, errors.New("no pane"))
 	f := &stopFixture{inst: inst}
 	home := os.Getenv("HOME")
-	switch tool {
+	switch inst.Tool {
 	case "claude":
 		inst.ClaudeSessionID = stopNativeID
-		f.transcript = filepath.Join(GetClaudeConfigDir(), "projects", ConvertToClaudeDirName(project), stopNativeID+".jsonl")
+		f.transcript = filepath.Join(GetClaudeConfigDir(), "projects", ConvertToClaudeDirName(inst.ProjectPath), stopNativeID+".jsonl")
 	case "codex":
 		inst.CodexSessionID = stopNativeID
 		f.transcript = filepath.Join(CodexHomeDirForInstance(inst), "sessions", "2026", "12", "30", "rollout-2026-12-30T10-00-00-"+stopNativeID+".jsonl")
@@ -48,9 +58,6 @@ func newStopFixture(t *testing.T, tool, name string) *stopFixture {
 	}
 	if err := os.MkdirAll(filepath.Dir(f.transcript), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	if name != "" {
-		f.write(t, recordedStop(t, tool+"-"+name+".jsonl"))
 	}
 	prevPane, prevDead := stopPane, stopPaneDead
 	stopPane = func(*Instance) (string, bool) { return f.pane, true }

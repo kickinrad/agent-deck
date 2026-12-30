@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,10 @@ func (s *Stop) NeedsOwner(reportTarget string) bool {
 type storedStop struct {
 	Key  string `json:"key"`
 	Stop Stop   `json:"stop"`
+	// Told is the open asks the parent already has, by their words, and
+	// ToldText the hash of the message it got with them.
+	Told     []string `json:"told,omitempty"`
+	ToldText string   `json:"told_text,omitempty"`
 }
 
 func stopPath(id string) string {
@@ -109,10 +114,14 @@ func LoadStop(id string) *Stop {
 
 // StoreStop saves why a session stopped. key names the evidence it was read from.
 func StoreStop(id, key string, stop Stop) error {
-	if stop.Asks == nil {
-		stop.Asks = []Ask{}
+	return writeStoredStop(id, storedStop{Key: key, Stop: stop})
+}
+
+func writeStoredStop(id string, stored storedStop) error {
+	if stored.Stop.Asks == nil {
+		stored.Stop.Asks = []Ask{}
 	}
-	data, err := json.Marshal(storedStop{Key: key, Stop: stop})
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return err
 	}
@@ -130,4 +139,52 @@ func RemoveStop(id string) {
 	stopCacheMu.Lock()
 	delete(stopCache, path)
 	stopCacheMu.Unlock()
+}
+
+// Signals that name a stop with no turn identity behind it: a prompt on the
+// screen, an ask in the middle of a turn, or the last words of a CLI that names
+// no turns. They carry the moment, so they never go stale.
+const (
+	blockedSignalPrefix = "blocked:"
+	askSignalPrefix     = "ask:"
+	wordsSignalPrefix   = "words:"
+)
+
+func isStopSignal(signal string) bool {
+	return strings.HasPrefix(signal, blockedSignalPrefix) || strings.HasPrefix(signal, askSignalPrefix) || strings.HasPrefix(signal, wordsSignalPrefix)
+}
+
+func (s Stop) blockedSignal() string {
+	return blockedSignalPrefix + turnTextHash(s.Text) + "@" + strconv.FormatInt(s.At.UnixNano(), 10)
+}
+
+func (s Stop) wordsSignal() string {
+	if s.Text == "" {
+		return ""
+	}
+	return wordsSignalPrefix + turnTextHash(s.Text) + "@" + strconv.FormatInt(s.At.UnixNano(), 10)
+}
+
+// reasonOfRecord names the stop of a record no ReadStop is behind: a one-shot
+// worker's completion, a dead process, an older producer.
+func reasonOfRecord(event TransitionNotificationEvent) StopReason {
+	switch {
+	case event.Kind == transitionKindFinished && event.DoneStatus == "ok":
+		return StopDone
+	case event.Kind == transitionKindFinished, event.ToStatus == string(StatusError):
+		return StopFailed
+	}
+	return StopSilent
+}
+
+// stopHeadline is the words of a stop that needs an answer, for one line.
+func stopHeadline(event TransitionNotificationEvent) string {
+	if event.Reason == StopAsking && len(event.Asks) > 0 {
+		words := make([]string, len(event.Asks))
+		for i, ask := range event.Asks {
+			words[i] = ask.Text
+		}
+		return strings.Join(words, " / ")
+	}
+	return strings.Join(strings.Fields(event.Text), " ")
 }

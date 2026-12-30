@@ -382,7 +382,7 @@ func TestLedgerConsumer_AFailedPassFallsBackToTheInbox(t *testing.T) {
 func TestLedgerConsumer_RemoteUrgentStillBlocksAtStop(t *testing.T) {
 	f := newDeliverFixture(t)
 	remote := TransitionNotificationEvent{ChildSessionID: "r1:kid", ChildTitle: "kid", ToStatus: "waiting", Tier: TurnTierUrgent,
-		Text: "remote question?", Question: true, TargetKind: "parent", Profile: "default", SourceRemote: "r1"}
+		Text: "remote question?", Reason: StopAsking, TargetKind: "parent", Profile: "default", SourceRemote: "r1"}
 	if err := CommitToInbox(f.parent.ID, remote); err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestLedgerConsumer_TheInboxIsUntouchedAndTurnsAreShownOnce(t *testing.T) {
 	f := newDeliverFixture(t)
 	uuid := "aaaaaaaa-0000-4000-8000-000000000042"
 	f.commit(t, comms.Record{Kind: comms.KindTurn, Tier: comms.TierUrgent, Q: true, Text: "which way?", Key: comms.Key(comms.KindTurn, f.child.ID, uuid)})
-	twin := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent, Question: true,
+	twin := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent, Reason: StopAsking,
 		Text: "which way?", TurnUUID: uuid, LastOutputHash: (TurnFacts{UUID: uuid}).Signal(), Profile: "default"}
 	completion := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent,
 		Kind: transitionKindFinished, DoneStatus: "ok", DoneSummary: "run-task finished", Profile: "default"}

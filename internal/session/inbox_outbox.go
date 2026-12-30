@@ -176,6 +176,9 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 	// Issue #2469: the carried child text has a hard ceiling too, whatever
 	// the producer's configured cap was.
 	event.Text = CapTurnText(event.Text, MaxTurnTextBytes)
+	if event.Reason == StopNone && event.IsUrgent() {
+		event.Reason = reasonOfRecord(event)
+	}
 	if event.TurnFingerprint == "" {
 		event.TurnFingerprint = TurnFingerprint(event)
 	}
@@ -278,7 +281,11 @@ func foldIntoOverflowDigest(event TransitionNotificationEvent, prev *TransitionN
 	if prev.IsUrgent() && !event.IsUrgent() {
 		event.Tier = prev.Tier
 	}
-	event.Question = event.Question || prev.Question
+	for _, ask := range prev.Asks {
+		if !slices.ContainsFunc(event.Asks, func(a Ask) bool { return a.Text == ask.Text }) {
+			event.Asks = append(event.Asks, ask)
+		}
+	}
 	return event
 }
 

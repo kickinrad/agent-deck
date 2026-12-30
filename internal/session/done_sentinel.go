@@ -14,7 +14,7 @@ const DoneSentinelMarker = "===AGENTDECK_DONE==="
 
 // DoneLineInstruction teaches the done line. The identity block carries it;
 // `launch` adds it to the first message only of a session without that block.
-const DoneLineInstruction = "When the task you were given is fully done, end your final message with exactly one line, with fail and the blocker as the summary if you could not finish it:\n" +
+const DoneLineInstruction = "When the task you were given is over, end your final message with exactly one line, fail plus the blocker if you could not finish it:\n" +
 	DoneSentinelMarker + " status=<ok|fail> summary=<one line>\n"
 
 // DoneSignal is the parsed payload of a completion sentinel.

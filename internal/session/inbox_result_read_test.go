@@ -259,7 +259,7 @@ func TestResultRead_QuestionIsNeverWithdrawn(t *testing.T) {
 	child := f.children[0]
 	writeResultReadForTest(t, f.parentID, child.ID, "uuid-q1")
 	ev := TransitionNotificationEvent{ChildSessionID: child.ID, ChildTitle: child.Title, Profile: "_test-result-read",
-		FromStatus: "running", ToStatus: "waiting", Timestamp: f.finished, Tier: TurnTierUrgent, Question: true,
+		FromStatus: "running", ToStatus: "waiting", Timestamp: f.finished, Tier: TurnTierUrgent, Reason: StopAsking,
 		Text: "should I merge?", TurnUUID: "uuid-q1", TurnFingerprint: child.ID + "@q1"}
 	if _, _, err := commitToInbox(f.parentID, ev); err != nil {
 		t.Fatal(err)

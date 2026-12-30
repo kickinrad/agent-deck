@@ -28,19 +28,19 @@ func TestIssue2481_SnapshotEdgeAfterHookRecordJournalsTurnOnce(t *testing.T) {
 	if len(journal) != 1 {
 		t.Fatalf("one turn uuid must be ONE journal entry, got %d: %+v", len(journal), journal)
 	}
-	if journal[0].Tier != TurnTierInfo || journal[0].UUID != "a1" {
-		t.Fatalf("the plain reply stays info: %+v", journal[0])
+	if journal[0].Tier != TurnTierUrgent || journal[0].UUID != "a1" {
+		t.Fatalf("the plain reply's line: %+v", journal[0])
 	}
 	recs := f.inboxRecords(t)
-	if len(recs) != 1 || recs[0].Tier != TurnTierInfo {
-		t.Fatalf("want one info record, got %+v", recs)
+	if len(recs) != 1 || recs[0].Tier != TurnTierUrgent {
+		t.Fatalf("want one record, got %+v", recs)
 	}
 	st, _ := ReadInboxStats(f.parent.ID)
-	if st.RecordsUrgent != 0 || st.RecordsInfo != 1 {
+	if st.RecordsUrgent != 1 || st.RecordsInfo != 0 {
 		t.Fatalf("stats must count the one committed record, not observations: urgent=%d info=%d", st.RecordsUrgent, st.RecordsInfo)
 	}
-	if *f.sends != 0 {
-		t.Fatalf("an info turn must not wake, sends=%d", *f.sends)
+	if *f.sends != 1 {
+		t.Fatalf("one turn wakes once, sends=%d", *f.sends)
 	}
 }
 
@@ -80,8 +80,8 @@ func TestIssue2481_EscalationUpgradesSingleEntryAndWakes(t *testing.T) {
 	statuses := map[string]string{f.child.ID: "waiting", f.parent.ID: "waiting"}
 
 	f.d.recordTerminalTurns("default", f.byID, statuses, nil)
-	if *f.sends != 0 {
-		t.Fatalf("precondition: info does not wake, sends=%d", *f.sends)
+	if *f.sends != 1 {
+		t.Fatalf("precondition: the stop wakes once, sends=%d", *f.sends)
 	}
 	f.d.emitTurn("default", f.child, f.byID, "running", "error", time.Now(), false)
 
@@ -94,9 +94,9 @@ func TestIssue2481_EscalationUpgradesSingleEntryAndWakes(t *testing.T) {
 	}
 	recs := f.inboxRecords(t)
 	if len(recs) != 1 || recs[0].Tier != TurnTierUrgent || recs[0].TurnUUID != "a1" {
-		t.Fatalf("the pending info record must be upgraded to one urgent record, got %+v", recs)
+		t.Fatalf("the pending record must be upgraded, not doubled, got %+v", recs)
 	}
-	if *f.sends != 1 {
-		t.Fatalf("the escalation must wake the parent once, sends=%d", *f.sends)
+	if *f.sends != 2 {
+		t.Fatalf("the escalation must wake the parent once more, sends=%d", *f.sends)
 	}
 }

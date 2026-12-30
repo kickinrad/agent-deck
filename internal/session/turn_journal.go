@@ -39,8 +39,12 @@ type TurnJournalEntry struct {
 	Text        string    `json:"text,omitempty"`
 	DoneStatus  string    `json:"done,omitempty"`
 	DoneSummary string    `json:"summary,omitempty"`
-	Question    bool      `json:"q,omitempty"`
-	FromID      string    `json:"from_id,omitempty"`
+	// Reason and Asks are the stop this turn ended in (stop.go).
+	Reason StopReason `json:"reason,omitempty"`
+	Asks   []Ask      `json:"asks,omitempty"`
+	FromID string     `json:"from_id,omitempty"`
+	// Signal names a stop with no turn of its own (isStopSignal); empty on a turn.
+	Signal string `json:"sig,omitempty"`
 }
 
 // DefaultTurnJournalKeep bounds a child's journal when [inbox] journal_keep
@@ -147,6 +151,23 @@ func LastTurnJournalEntry(childID string) *TurnJournalEntry {
 	defer turnJournalMu.Unlock()
 	last, _ := lastTurnJournalEntryLocked(TurnJournalPath(childID))
 	return last
+}
+
+// lastJournaledTurn is the newest journaled line that is a turn: last, or the
+// one before the stops (isStopSignal) that follow it.
+func lastJournaledTurn(last *TurnJournalEntry) *TurnJournalEntry {
+	if last == nil || last.Signal == "" {
+		return last
+	}
+	turnJournalMu.Lock()
+	defer turnJournalMu.Unlock()
+	entries, _ := readTurnJournalLocked(TurnJournalPath(last.Child))
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Signal == "" {
+			return &entries[i]
+		}
+	}
+	return nil
 }
 
 // RemoveTurnJournal deletes a child's journal (session removal sweep).
@@ -264,14 +285,11 @@ type InboxConfig struct {
 	// anyway before a digest wakes an idle parent (default 15; 0 = never
 	// wake for info).
 	InfoDigestMinutes *int `toml:"info_digest_minutes,omitempty"`
-	// QuestionWakes treats a trailing "?" / NEED: / QUESTION: line as urgent
-	// (default true).
-	QuestionWakes *bool `toml:"question_wakes,omitempty"`
 	// JournalKeep bounds each child's turn journal (default 256 lines).
 	JournalKeep int `toml:"journal_keep,omitzero"`
 	// WakeParents lets a record whose tier is in wake_on wake an idle
 	// Claude-compatible parent that is not a conductor (issue #3131), or an
-	// idle parent running the codex tool, whose wake line names its inbox drain
+	// idle parent running the codex tool or agy, whose wake line names its inbox drain
 	// (issue #3165). Default false: only a conductor, or a parent whose own tagged send the
 	// child answered, is woken. The info digest stays conductor-only.
 	WakeParents *bool `toml:"wake_parents,omitempty"`
@@ -290,9 +308,6 @@ func (c InboxConfig) merged(o *InboxConfig) InboxConfig {
 	}
 	if o.InfoDigestMinutes != nil {
 		c.InfoDigestMinutes = o.InfoDigestMinutes
-	}
-	if o.QuestionWakes != nil {
-		c.QuestionWakes = o.QuestionWakes
 	}
 	if o.JournalKeep > 0 {
 		c.JournalKeep = o.JournalKeep
@@ -336,11 +351,6 @@ func (c InboxConfig) GetInfoDigestMinutes() int {
 		return 0
 	}
 	return *c.InfoDigestMinutes
-}
-
-// GetQuestionWakes returns whether questions are urgent (default true).
-func (c InboxConfig) GetQuestionWakes() bool {
-	return c.QuestionWakes == nil || *c.QuestionWakes
 }
 
 // GetWakeParents reports whether an idle non-conductor Claude or Codex parent is

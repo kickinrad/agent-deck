@@ -59,6 +59,7 @@ func SweepInboxesForChildSession(childSessionID string) (int, error) {
 	RemoveTurnJournal(childSessionID)                // issue #2469 per-child turn journal
 	RemoveStop(childSessionID)                       // why it last stopped
 	ForgetConsumedTurnsForChild(childSessionID)      // consumed-turn ledgers (this id as a CHILD)
+	_ = os.Remove(wokenPath(childSessionID))         // records it was woken for (if it was a parent)
 	ResetStopBlockBudget(childSessionID)             // Stop-hook block budget (if it was a parent)
 	sweepParentSideArtifacts(childSessionID)         // audit B5: this id's OWN parent-side files
 

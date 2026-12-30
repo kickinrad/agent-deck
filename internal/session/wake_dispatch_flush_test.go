@@ -20,7 +20,9 @@ func TestWakeDispatch_FlushWaitsForATypedWakeLeg(t *testing.T) {
 		dispatch func(w *wakeNudgeWiring, parent *Instance) error
 	}{
 		{"wiring dispatch", func(w *wakeNudgeWiring, parent *Instance) error {
-			return w.dispatch(parent, "default", "wake up")
+			w.isIdle = func(*Instance, string) bool { return true }
+			_, err := w.nudge(parent, "parent", "default", "wake up")
+			return err
 		}},
 		{"package-level sendWakeNudge", func(_ *wakeNudgeWiring, parent *Instance) error {
 			return sendWakeNudge(parent, "default", "wake up")

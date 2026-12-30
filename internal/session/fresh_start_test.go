@@ -252,7 +252,7 @@ func TestIssue2954_FreshStartBoot(t *testing.T) {
 			f.appendTurn(t, fxHuman("u1", "reply pong"), fxAssistantText("a1", "pong"))
 			f.bootSeen()
 			f.d.emitTurn("default", f.child, f.byID, "running", "waiting", time.Now(), true)
-		}, []string{freshStartLine, "info: pong"}, false},
+		}, []string{freshStartLine, "urgent: pong"}, false},
 		"a prompt submitted (hook file)": {func(t *testing.T, f *turnTestFixture, st *pidStub) {
 			st.hook = &HookStatus{Status: "running", Event: "UserPromptSubmit", UpdatedAt: time.Now().Add(time.Second)}
 			f.d.emitTurn("default", f.child, f.byID, "running", "waiting", time.Now(), true)

@@ -1,19 +1,15 @@
 package session
 
 import (
-	"context"
-	"errors"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Rework round 2 of PR 3487 (sealed review of cc454f93): unattended sends keep
-// the messaging socket, and the wake retry is joined, narrowed to untyped
-// refusals, debounced and open to reply targets.
+// the messaging socket.
 
 // F1: the heartbeat script's send runs with AGENTDECK_SEND_UNATTENDED=1, so
 // under send_transport = "auto" its --require-input-prompt guard covers only a
@@ -86,155 +82,5 @@ print("OK")
 `
 	if out, err := osexec.Command(py, "-c", script, dir).CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
-	}
-}
-
-// F2: the daemon's shutdown stops and joins a wake retry loop that is
-// sleeping out its backoff.
-func TestRework2DaemonShutdownJoinsWakeRetry(t *testing.T) {
-	conductor := &Instance{ID: "c", Title: "conductor-ops", Tool: "claude", Status: StatusIdle}
-	prodSleep := wakeRetrySleep // the production sleep, before the fixture swaps it
-	execs, _ := reworkRetryFixture(t, 1000)
-	wakeRetrySleep = prodSleep
-	wakeRetryBackoff = []time.Duration{time.Hour}
-	dispatchAndWait(t, conductor)
-	reworkWaitFor(t, wakeRetryActive)
-
-	done := make(chan struct{})
-	go func() { (&TransitionDaemon{}).shutdown(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon shutdown did not return")
-	}
-	if wakeRetryActive() {
-		t.Fatal("a wake retry loop outlived the daemon's shutdown")
-	}
-	if got := execs.Load(); got != 1 {
-		t.Fatalf("sends = %d, want 1 (the stopped loop typed nothing)", got)
-	}
-}
-
-// F3: only a refusal that typed nothing starts the retry. A timeout, a killed
-// child or a send that may have typed is not retried.
-func TestRework2WakeNotRetriedAfterSendThatMayHaveTyped(t *testing.T) {
-	conductor := &Instance{ID: "c", Title: "conductor-ops", Tool: "claude", Status: StatusIdle}
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{"timeout", context.DeadlineExceeded},
-		{"typed not submitted", wakeRefusalErr(1)},
-		{"killed", wakeRefusalErr(-1)},
-		{"plain error", errors.New("boom")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			execs, _ := reworkRetryFixture(t, 0)
-			wakeNudgeExec = func(context.Context, string, ...string) error {
-				execs.Add(1)
-				return tc.err
-			}
-			dispatchAndWait(t, conductor)
-			settle(t)
-			if got := execs.Load(); got != 1 {
-				t.Fatalf("sends = %d, want 1 (no retry after a send that may have typed)", got)
-			}
-		})
-	}
-}
-
-// F3: a retry step that comes up later than a fresh retry-able failure stops
-// the loop: only untyped refusals continue it.
-func TestRework2WakeRetryStopsAfterATypedFailure(t *testing.T) {
-	conductor := &Instance{ID: "c", Title: "conductor-ops", Tool: "claude", Status: StatusIdle}
-	execs, _ := reworkRetryFixture(t, 0)
-	wakeNudgeExec = func(context.Context, string, ...string) error {
-		if execs.Add(1) == 1 {
-			return wakeRefusalErr(3)
-		}
-		return wakeRefusalErr(1)
-	}
-	dispatchAndWait(t, conductor)
-	settle(t)
-	if got := execs.Load(); got != 2 {
-		t.Fatalf("sends = %d, want 2 (refused, then one retry that may have typed, then stop)", got)
-	}
-}
-
-// F3: a retry goes through the wiring nudger's debounce, so it never types a
-// second wake line next to a fresh one.
-func TestRework2WakeRetryGoesThroughNudgerDebounce(t *testing.T) {
-	conductor := &Instance{ID: "c", Title: "conductor-ops", Tool: "claude", Status: StatusIdle}
-	execs, _ := reworkRetryFixture(t, 1000)
-	w := defaultWakeNudgeWiring()
-	w.nudger = NewWakeNudger(time.Hour) // the fresh wake's window covers every retry step
-	w.isIdle = func(*Instance, string) bool { return true }
-	if sent, err := w.nudge(conductor, "", "work", wakeNudgeMessage); !sent || err != nil {
-		t.Fatalf("sent=%v err=%v, want the first wake dispatched", sent, err)
-	}
-	w.legs.Wait(5 * time.Second)
-	settle(t)
-	if got := execs.Load(); got != 1 {
-		t.Fatalf("sends = %d, want 1 (every retry step falls in the debounce window)", got)
-	}
-}
-
-// F4: a refused reply wake to an ordinary Claude session (not a conductor,
-// no wake_parents) is retried: the retry re-probes only the pane's state.
-func TestRework2ReplyTargetWakeRetryProbesIdle(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
-	ClearUserConfigCache()
-	t.Cleanup(ClearUserConfigCache)
-	orig := updateInstanceStatus.Load()
-	t.Cleanup(func() { updateInstanceStatus.Store(orig) })
-	updateInstanceStatus.Store(statusProbeFunc(func(*Instance) error { return nil }))
-
-	worker := &Instance{ID: "w", Title: "worker", Tool: "claude", Status: StatusIdle}
-	if isWakeTarget(worker, "") {
-		t.Fatal("fixture: an ordinary session must not be a wake target without a kind")
-	}
-	if !wakeRetryReady(worker) {
-		t.Fatal("an idle reply target is never retried")
-	}
-	worker.Status = StatusRunning
-	if wakeRetryReady(worker) {
-		t.Fatal("a retry must not type into a running turn")
-	}
-}
-
-// N2 (review of 45e071b9): a refused wake's retry loop is claimed before its
-// counted leg is released. Otherwise a Flush could return while the loop was
-// not yet claimed, stopWakeRetries would find nothing to stop, and the loop
-// would start on the fresh stop channel, unjoined. The test holds the retry
-// lock, so a claim cannot happen: the leg must not be released meanwhile.
-func TestRework3WakeRetryClaimedBeforeLegReleased(t *testing.T) {
-	conductor := &Instance{ID: "c", Title: "conductor-ops", Tool: "claude", Status: StatusIdle}
-	execs, _ := reworkRetryFixture(t, 1000)
-	var legs legTracker
-	wakeRetryMu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			locked = false
-			wakeRetryMu.Unlock()
-		}
-	}
-	defer unlock()
-	if err := wakeDispatch(&legs, conductor, "work", wakeNudgeMessage); err != nil {
-		t.Fatal(err)
-	}
-	reworkWaitFor(t, func() bool { return execs.Load() >= 1 })
-	legs.Wait(300 * time.Millisecond)
-	drained := legs.n.Load() == 0
-	unlock()
-	if drained {
-		t.Fatal("the leg was released before the retry loop was claimed: a shutdown in that gap leaves the loop unjoined")
-	}
-	legs.Wait(5 * time.Second)
-	stopWakeRetries(5 * time.Second)
-	if wakeRetryActive() {
-		t.Fatal("the retry loop outlived stopWakeRetries")
 	}
 }

@@ -15,9 +15,8 @@ import (
 // its next heartbeat. The trigger is event-driven (fired synchronously from the
 // commit chokepoint, commitEventToInbox), NOT a poll loop.
 //
-// Everything here is best-effort: a nil wiring, a busy/non-conductor parent, or
-// a failed send is harmless because the durable record is still drained on the
-// parent's next Stop/heartbeat. Wake ≠ deliver.
+// A wake that misses (a busy parent, a refused send) is still owed: the daemon
+// sends it when the parent can take it (inbox_owed_wakes.go). Wake ≠ deliver.
 
 // defaultWakeNudgeDebounce bounds how often a single idle parent is woken by a
 // write-triggered nudge. A burst of N children completing near-simultaneously
@@ -44,7 +43,11 @@ type wakeNudgeWiring struct {
 	nudger *WakeNudger
 	now    func() time.Time
 	isIdle func(target *Instance, targetKind string) bool
-	send   func(parent *Instance, profile, message string) error
+	// send types the wake and returns its outcome. nil in production, where
+	// dispatch sends in the background and settles the wake when it ends.
+	send func(parent *Instance, profile, message string) error
+	// tries tracks the wakes on their way (inbox_owed_wakes.go).
+	tries wakeTries
 	// legs counts the wake doorbells (pi and typed) this wiring's dispatch has in flight.
 	legs legTracker
 }
@@ -53,13 +56,11 @@ type wakeNudgeWiring struct {
 // clock, the conductor-scoped idle probe, and a best-effort non-blocking pane
 // send.
 func defaultWakeNudgeWiring() *wakeNudgeWiring {
-	w := &wakeNudgeWiring{
+	return &wakeNudgeWiring{
 		nudger: NewWakeNudger(defaultWakeNudgeDebounce),
 		now:    time.Now,
 		isIdle: parentIsNudgeableIdle,
 	}
-	w.send = w.dispatch
-	return w
 }
 
 // nudge runs one debounced, idle-gated wake send of message to parent through
@@ -73,12 +74,23 @@ func (w *wakeNudgeWiring) nudge(parent *Instance, targetKind, profile, message s
 	}
 	isIdle := func() bool { return w.isIdle != nil && w.isIdle(parent, targetKind) }
 	send := func() error {
+		waiting := pendingFingerprints(parent.ID)
 		if w.send == nil {
+			wakeDispatch(&w.legs, parent, profile, message, func(err error) { w.wakeEnded(parent, waiting, err) })
 			return nil
 		}
-		return w.send(parent, profile, message)
+		err := w.send(parent, profile, message)
+		w.wakeEnded(parent, waiting, err)
+		return err
 	}
-	return w.nudger.Nudge(parent.ID, now, isIdle, send)
+	if !w.tries.begin(parent.ID, time.Now()) {
+		return false, nil // one is on its way, or was refused moments ago: still owed
+	}
+	sent, err := w.nudger.Nudge(parent.ID, now, isIdle, send)
+	if !sent {
+		w.tries.end(parent.ID, false, 0, time.Now())
+	}
+	return sent, err
 }
 
 // fireWakeNudge invokes the Tier-2 wake-nudge for a parent that just had a
@@ -95,6 +107,7 @@ func (n *TransitionNotifier) fireWakeNudge(parent *Instance, event TransitionNot
 	defer func() {
 		if r := recover(); r != nil {
 			woke = false
+			w.tries.end(parent.ID, false, unsureWakeRetry, time.Now())
 			commsLog.Warn("wake_nudge_panic_recovered",
 				slog.String("parent", parent.ID), slog.Any("panic", r))
 		}
@@ -106,8 +119,8 @@ func (n *TransitionNotifier) fireWakeNudge(parent *Instance, event TransitionNot
 	line := NudgeHeadline(event)
 	sent, err := w.nudge(parent, event.TargetKind, event.Profile, line)
 	if err != nil {
-		// Best-effort: a failed wake is harmless. Log once at debug-ish level so
-		// the operator can see WHY a pane wasn't woken without it being an error.
+		// The wake is still owed. Log it, so the operator can see why a pane
+		// wasn't woken.
 		commsLog.Warn("wake_nudge_send_failed",
 			slog.String("parent", parent.ID), slog.String("error", err.Error()))
 		return false
@@ -191,10 +204,10 @@ func isWakeTarget(target *Instance, targetKind string) bool {
 
 // wakeParentsHarness reports whether [inbox] wake_parents may wake a parent
 // running tool: a Claude-compatible one (its prompt-time drain injects the
-// records) or the codex tool itself (the wake line tells it to drain). A
+// records), the codex tool itself or agy (the wake line tells it to drain). A
 // shell or an unknown harness could run a typed line as a command.
 func wakeParentsHarness(tool string) bool {
-	return IsClaudeCompatible(tool) || isWakeableCodexTool(tool)
+	return IsClaudeCompatible(tool) || wakeDrainHarness(tool)
 }
 
 // isWakeableCodexTool reports whether tool is the Codex harness this wake
@@ -252,13 +265,8 @@ func wakeLineFor(target *Instance, message string) string {
 // only reached for an IDLE pane means the send won't sit in tmux's busy-queue.
 // A failed send is harmless (the record still drains on the next turn).
 func sendWakeNudge(parent *Instance, profile, message string) error {
-	return wakeDispatch(&strayLegs, parent, profile, message)
-}
-
-// dispatch is the wiring's own sendWakeNudge: its doorbells are counted on
-// this wiring, so its notifier's Flush waits for them and for no one else's.
-func (w *wakeNudgeWiring) dispatch(parent *Instance, profile, message string) error {
-	return wakeDispatchVia(&w.legs, w.nudger, parent, profile, message)
+	wakeDispatch(&strayLegs, parent, profile, message, func(error) {})
+	return nil
 }
 
 // wakeNeedsInputPrompt reports whether a typed wake into target is sent with
@@ -274,7 +282,7 @@ func (w *wakeNudgeWiring) dispatch(parent *Instance, profile, message string) er
 // (composerDraftReaderFor). Any other harness (a pi doorbell fallback with no
 // extension listening, a Hermes or other non-Claude, non-Codex conductor)
 // keeps an unguarded send: the guard cannot read their prompts, so a wake's
-// Enter can reach a dialog there. A refused wake is retried (runWakeRetry).
+// Enter can reach a dialog there. A refused wake is still owed (retryOwedWakes).
 func wakeNeedsInputPrompt(target *Instance) bool {
 	if target == nil {
 		return false
@@ -353,9 +361,8 @@ const UnattendedSendEnv = "AGENTDECK_SEND_UNATTENDED"
 // WakeRefusedExitCode is the exit status of a wake send (MachineSendEnv)
 // refused before any key reached the pane: an open menu or dialog, no input
 // prompt, a draft in the input box, or another sender holding the target.
-// Only this status starts the wake retry (runWakeRetry); a send that may
-// have typed (a timeout, typed-not-submitted, no evidence) is not retried,
-// so a submitted line is never typed twice.
+// Only this status says that nothing was typed, so the wake is tried again
+// soon; after any other failure the line may be in the pane (wakeEnded).
 const WakeRefusedExitCode = 3
 
 // sendWakeNudgeCmd is sendWakeNudgeNoWait with the input-prompt guard

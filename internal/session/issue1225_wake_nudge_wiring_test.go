@@ -162,7 +162,7 @@ func TestIssue1225_NudgeSendErrorIsHarmless(t *testing.T) {
 func TestIssue1225_DefaultWiringUsesConductorIdleGate(t *testing.T) {
 	withNoopStatusProbe(t)
 	w := defaultWakeNudgeWiring()
-	if w == nil || w.nudger == nil || w.now == nil || w.isIdle == nil || w.send == nil {
+	if w == nil || w.nudger == nil || w.now == nil || w.isIdle == nil {
 		t.Fatalf("default wiring must populate every hook, got %+v", w)
 	}
 	if !w.isIdle(&Instance{ID: "c", Title: "conductor-x", Status: StatusIdle}, "parent") {

@@ -298,15 +298,18 @@ func dialogLine(line string) string {
 }
 
 // stopKey names the evidence a stop is read from: while it stays the same,
-// so does the stop.
-func stopKey(inst *Instance, peers []*Instance, ev stopEvidence) string {
-	key := normalizeStatusString(ev.status) + "|" + string(turnCachedSubstate(inst)) + "|" + inst.ReportTargetID()
+// so does the stop. size is the transcript's.
+func stopKey(inst *Instance, path string, ev stopEvidence) (key string, size int64) {
+	key = normalizeStatusString(ev.status) + "|" + string(turnCachedSubstate(inst)) + "|" + inst.ReportTargetID()
 	if hookBlocks(ev.hook) {
 		key += fmt.Sprintf("|%s@%d", ev.hook.Event, hookReceivedAt(ev.hook).UnixNano())
 	}
-	path := LiveTranscriptPath(inst, peers)
-	if info, err := os.Stat(path); path != "" && err == nil {
-		key += fmt.Sprintf("|%s|%d|%d", path, info.Size(), info.ModTime().UnixNano())
+	if path == "" {
+		return key, 0
 	}
-	return key
+	info, err := os.Stat(path)
+	if err != nil {
+		return key, 0
+	}
+	return key + fmt.Sprintf("|%s|%d|%d", path, info.Size(), info.ModTime().UnixNano()), info.Size()
 }
