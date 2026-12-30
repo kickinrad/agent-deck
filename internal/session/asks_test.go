@@ -75,6 +75,11 @@ func TestOpenAsks(t *testing.T) {
 		{"automated messages close nothing", []askRow{said("ASK task: Plug it in"), told("[INBOX] 1 new"), said("Nothing for you."), told("<task-notification>done"), said("Built.")}, "", false, plug},
 		{"a parent's answer by name closes it", []askRow{two, told("[agent-deck from:p1]\nRe \"Which room?\": Porch")}, "p1", false, plug},
 		{"a parent's message counts like the owner's", []askRow{two, told("[agent-deck from:p1]\nPorch"), said("Done.")}, "p1", false, []string{}},
+		{"nor does one stored as a paste", []askRow{two, told("<pasted_content id=\"1\">\n[agent-deck from:p2]\nPorch\n</pasted_content>"), said("Done.")}, "", false, both},
+		{"nor an automated one stored as a paste", []askRow{two, told("<pasted_content id=\"1\">\n[INBOX] 1 new\n</pasted_content>"), said("Done.")}, "", false, both},
+		{"a parent's pasted answer closes it", []askRow{two, told("<pasted_content id=\"1\">\n[agent-deck from:p1]\nRe \"Which room?\": Porch\n</pasted_content>")}, "p1", false, plug},
+		{"what the owner pastes is the owner's", []askRow{two, told("<pasted_content id=\"1\">\nPorch\n</pasted_content>"), said("Done.")}, "", false, []string{}},
+		{"a send that names nobody closes nothing", []askRow{two, told("[agent-deck from:]\nPorch"), said("Done.")}, "", false, both},
 		{"another session's message closes nothing", []askRow{two, told("[agent-deck from:p2]\nPorch"), said("Done.")}, "p1", false, both},
 	} {
 		t.Run(c.name, func(t *testing.T) {

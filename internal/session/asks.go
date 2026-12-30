@@ -146,7 +146,7 @@ type askRow struct {
 // automatedPrompts start the messages a timer, a tool or another agent put
 // in the owner's place. They close no ask.
 var automatedPrompts = []string{
-	sendEnvelopePrefix, "[INBOX", "[ORDER ", "[SYSTEM NOTIFICATION", "[HEARTBEAT", "[Request interrupted",
+	"[INBOX", "[ORDER ", "[SYSTEM NOTIFICATION", "[HEARTBEAT", "[Request interrupted",
 	"<agent-message", "<task-notification>", "<system-reminder>", "<teammate-message", "<local-command", "<command-name>", "<command-message>",
 	"Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation",
 	"Base directory for this skill:", "Caveat:",
@@ -156,10 +156,15 @@ var automatedPrompts = []string{
 // one the asks go to wrote it, else "". That is the owner, or the session it
 // reports to (reportsTo), whose messages carry a send envelope.
 func askReply(row askRow, reportsTo string) string {
-	text := strings.TrimSpace(row.Body)
-	if isSend, from := parseSendEnvelope(text); isSend && from != "" && from == reportsTo {
-		inner, _ := unwrapLeadingPastedContent(text)
-		_, words, _ := strings.Cut(inner, "]")
+	text, ok := unwrapLeadingPastedContent(row.Body)
+	if !ok {
+		text = strings.TrimSpace(row.Body)
+	}
+	if isSend, from := parseSendEnvelope(text); isSend {
+		if from == "" || from != reportsTo {
+			return ""
+		}
+		_, words, _ := strings.Cut(text, "]")
 		return strings.TrimSpace(words)
 	}
 	for _, start := range automatedPrompts {
