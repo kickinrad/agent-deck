@@ -8,22 +8,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Rework round 1 of PR 3487: heartbeat sends are input-prompt guarded. The
 // retry of a refused wake is in inbox_owed_wakes_test.go.
-
-func reworkWaitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not reached")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
 
 // wakeRefusalErr is the error of a `session send` child that exited with a
 // status, as *exec.ExitError reports it.

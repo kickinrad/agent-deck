@@ -493,8 +493,8 @@
    "area": "fleet",
    "file": "references/fleet.md",
    "heading": "1. Fan out (one `launch` per child; loop it)",
-   "anchor": "**`--assert-done` is on by default for `-c claude`**",
-   "summary": "--assert-done default-on for claude children.",
+   "anchor": "**Every child is told to end with the completion sentinel**",
+   "summary": "every child is told to print the done line; --assert-done covers a claude child without the identity block.",
    "kind": "behaviour"
   },
   {
