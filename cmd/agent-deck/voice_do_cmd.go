@@ -265,7 +265,7 @@ func (d *cliVoiceDeck) Sessions(ctx context.Context) ([]voicedesk.Session, []voi
 		}
 		for _, r := range g.rows {
 			s := voicedesk.Session{ID: r.ID, Title: r.Title, Group: r.Group, Profile: r.Profile, Host: g.src.Host,
-				Status: r.Status, Substate: r.Substate, Archived: r.Archived, Tool: r.Tool, Conductor: r.ConductorName != ""}
+				Status: r.Status, Substate: r.Substate, Archived: r.Archived, NeedsOwner: r.NeedsOwner(), Tool: r.Tool, Conductor: r.ConductorName != ""}
 			if r.Profile == "" {
 				s.Profile = g.src.Profile
 			}
@@ -283,7 +283,7 @@ func (d *cliVoiceDeck) NeedsMe(ctx context.Context) ([]voicedesk.Session, []voic
 	out := make([]voicedesk.Session, 0, len(res.Sessions))
 	for _, s := range res.Sessions {
 		out = append(out, voicedesk.Session{ID: s.ID, Title: s.Title, Group: s.Group, Profile: s.Profile, Host: s.Host,
-			Status: s.Status, Substate: s.Substate, Reason: s.Reason, WaitingSeconds: s.WaitingSeconds,
+			Status: s.Status, Substate: s.Substate, Reason: s.Reason, NeedsOwner: true, WaitingSeconds: s.WaitingSeconds,
 			Conductor: s.ConductorName != ""})
 	}
 	errs := make([]voicedesk.HostError, 0, len(res.Errors))
@@ -369,6 +369,9 @@ func (d *cliVoiceDeck) Send(ctx context.Context, s voicedesk.Session, message st
 		return nil
 	case strings.Contains(text, "menu_open") || strings.Contains(text, "menu is open"):
 		return voicedesk.ErrMenuOpen
+	case strings.Contains(text, "is working") && !strings.Contains(text, "typed, not submitted") &&
+		(strings.Contains(text, "no keys typed") || strings.Contains(text, "nothing was typed")):
+		return voicedesk.ErrBusy
 	case strings.Contains(text, "no keys typed") || strings.Contains(text, "input prompt unavailable"):
 		return voicedesk.ErrNoPrompt
 	case strings.Contains(text, "unconfirmed") || strings.Contains(text, "not confirmed") || strings.Contains(text, "unverified"):
@@ -400,7 +403,7 @@ func (d *cliVoiceDeck) Lookup(ctx context.Context, s voicedesk.Session) (voicede
 				continue
 			}
 			x := voicedesk.Session{ID: r.ID, Title: r.Title, Group: r.Group, Profile: r.Profile, Host: s.Host,
-				Status: r.Status, Substate: r.Substate, Archived: r.Archived, Tool: r.Tool, Conductor: r.ConductorName != ""}
+				Status: r.Status, Substate: r.Substate, Archived: r.Archived, NeedsOwner: r.NeedsOwner(), Tool: r.Tool, Conductor: r.ConductorName != ""}
 			if x.Profile == "" {
 				x.Profile = src.Profile
 			}

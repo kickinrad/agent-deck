@@ -49,6 +49,7 @@ func newRestartFixture(t *testing.T, childStatus string) *restartFixture {
 	_, storage := bootstrapDaemonProfile(t, profile)
 	ResetInboxFingerprintCacheForTest()
 	t.Cleanup(ResetInboxFingerprintCacheForTest)
+	t.Cleanup(SetInboxConfigForTest(InboxConfig{WakeParents: boolPtr(true)}))
 
 	now := time.Now()
 	f := &restartFixture{profile: profile, storage: storage}

@@ -23,13 +23,11 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/harness"
 
-	dark "github.com/thiagokokada/dark-mode-go"
-
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
 	"github.com/asheshgoplani/agent-deck/internal/atomicfile"
+	"github.com/asheshgoplani/agent-deck/internal/darkmode"
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
-	"github.com/asheshgoplani/agent-deck/internal/platform"
 	"github.com/asheshgoplani/agent-deck/internal/safeio"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
@@ -74,6 +72,10 @@ func (h HealthSettings) SessionEventsEnabled() bool {
 type UserConfig struct {
 	Health HealthSettings `toml:"health,omitempty"`
 
+	// Secrets configures where `agent-deck secret set` stores values that
+	// env maps refer to as "secret:NAME".
+	Secrets SecretsSettings `toml:"secrets,omitempty"`
+
 	// DefaultTool is the pre-selected AI tool when creating new sessions
 	// Valid values: "claude", "gemini", "opencode", "codex", "pi", "kimi", or any custom tool name
 	// If empty or invalid, defaults to "shell" (no pre-selection)
@@ -94,6 +96,11 @@ type UserConfig struct {
 	// Palette sets the TUI's colours: "tokyo-night" (default) or "tokyo-mono".
 	// Theme still picks the dark or light variant.
 	Palette string `toml:"palette,omitempty"`
+
+	// ThemeColors overrides palette colors per resolved theme, e.g.
+	// [theme_colors.dark] text = "#f0f0f0". Keys: bg, surface, border, text,
+	// text_dim, accent, purple, cyan, green, yellow, orange, red, comment.
+	ThemeColors map[string]map[string]string `toml:"theme_colors,omitempty"`
 
 	// Tools defines custom AI tool configurations
 	Tools map[string]ToolDef `toml:"tools,omitempty"`
@@ -122,9 +129,12 @@ type UserConfig struct {
 
 	// GroupSort controls the order of sessions within a group.
 	//   "creation"   (default) — fixed creation order; honors K/J manual reorder.
+	//   "attention"            — error/waiting/idle tiers, longest-waiting first.
+	//   "started"              — most recently started session first.
 	//   "actionable"           — issue #857 status→recency→Order surfacing.
 	//   "alphabetical"         — issue #2451 title A→Z (case-insensitive)→Order.
-	// Empty or unrecognized values normalize to "creation".
+	// Empty or unrecognized values normalize to "creation". The TUI's sort key
+	// overrides this per machine (ui_state) without touching this file.
 	GroupSort string `toml:"group_sort,omitempty"`
 
 	// SendTransport selects how `agent-deck session send` delivers to a
@@ -171,6 +181,8 @@ type UserConfig struct {
 	// [profiles.work.claude]
 	// config_dir = "~/.claude-work"
 	Profiles map[string]ProfileSettings `toml:"profiles,omitempty"`
+	// TOML declaration order breaks equal-usage ties in automatic selection.
+	profileOrder map[string]int
 
 	// Groups defines optional per-group overrides.
 	// Example:
@@ -305,6 +317,12 @@ type UserConfig struct {
 
 	// Costs defines cost tracking and budget settings
 	Costs CostsSettings `toml:"costs,omitempty"`
+
+	// Observability defines retention for the local observability data
+	// ([observability]): the state.db status history and the trace.db
+	// security signals, session links and errors, and trace spans and
+	// events; and the stats UNSAFE alert window.
+	Observability ObservabilitySettings `toml:"observability,omitempty"`
 
 	// SystemStats defines system stats display settings (CPU, RAM, etc.)
 	SystemStats SystemStatsSettings `toml:"system_stats,omitempty"`
@@ -552,7 +570,7 @@ type PerformanceSettings struct {
 	//	[performance]
 	//	claim_polling = true
 	ClaimPolling          *bool `toml:"claim_polling,omitempty"`
-	StatusIntervalSeconds int   `toml:"status_interval_seconds,omitempty"`
+	StatusIntervalSeconds int   `toml:"status_interval_seconds,omitzero"`
 }
 
 // StatusInterval bounds local TUI sweep frequency while preserving the two-second default.
@@ -695,6 +713,13 @@ type UISettings struct {
 	// (stopped, error, queued) sink below the divider. Default false keeps
 	// today's working-vs-idle split. Issue #2452.
 	ActiveIncludesIdle bool `toml:"active_includes_idle,omitempty"`
+
+	// SearchRemoteSessions adds the sessions of every configured remote to the
+	// TUI's `/` search, ranked with the local results (local first on equal
+	// matches) and shown with the remote's name, and Enter on one jumps to its
+	// row under the remote's group. Valid values:
+	// true, false. Default false: `/` searches local sessions only.
+	SearchRemoteSessions bool `toml:"search_remote_sessions,omitempty"`
 
 	// RemotePreview configures which fields the remote preview panel
 	// (right side, `remotes/<name>` host row selected) shows, and in what
@@ -1093,6 +1118,12 @@ func (u UISettings) GetActiveIncludesIdle() bool {
 	return u.ActiveIncludesIdle
 }
 
+// GetSearchRemoteSessions reports whether the TUI's `/` search includes
+// remote sessions. Default false.
+func (u UISettings) GetSearchRemoteSessions() bool {
+	return u.SearchRemoteSessions
+}
+
 // GetRemoteLatencyRefreshSecs returns the remote latency refresh interval
 // in seconds, clamped to [2, 300]. When the user has not set this value
 // it falls back to fallbackSecs (typically the system_stats refresh
@@ -1140,17 +1171,82 @@ type WebSettings struct {
 	// Setting it false accepts the risk and opens every link directly.
 	ConfirmLinkOpen *bool `toml:"confirm_link_open,omitempty"`
 
+	// OSC52Clipboard decides whether a program in a web-terminal pane may
+	// write the browser clipboard with OSC 52: "off" drops every write,
+	// "gesture" (the default, also used for an empty value) allows a write
+	// only within 2 s of a keypress or click in that terminal, and "on"
+	// allows every write. An unknown value warns at `agent-deck web` start
+	// and acts as "gesture". Clipboard reads (OSC 52 queries) are never
+	// answered in any mode.
+	OSC52Clipboard string `toml:"osc52_clipboard,omitempty"`
+
 	// FileLinkRoots lists directories whose files the web terminal may open
 	// through the deck when a file:// link points into them (issue #2676).
 	// `~` and $VARS expand. Empty (the default) keeps file links off: a click
 	// only copies the path.
 	FileLinkRoots []string `toml:"file_link_roots,omitempty"`
 
+	// PushDenyPrefixes lists extra IP prefixes (CIDR, or a single address)
+	// that web push endpoints may never reach, on top of the built-in
+	// private and special-purpose ranges. For a host behind a NAT64 with a
+	// network-specific prefix (RFC 6052), list that prefix: its addresses
+	// look public but the gateway maps them into the IPv4 LAN. Empty (the
+	// default) adds nothing.
+	PushDenyPrefixes []string `toml:"push_deny_prefixes,omitempty"`
+
 	// PhoneView turns on the phone layout of the web UI: on a phone-sized
 	// screen the browser shows a session list and a Chat or Terminal screen
 	// instead of the desktop panes. nil (omitted) defaults to false. The
 	// --phone-view flag, when given, overrides it for one run.
 	PhoneView *bool `toml:"phone_view,omitempty"`
+
+	// ChatSend lets the web UI's Chat tab send messages to a local session
+	// through the send queue. nil (omitted) defaults to false. It is a
+	// separate switch from mutations_enabled, which must also be on.
+	ChatSend *bool `toml:"chat_send,omitempty"`
+
+	// RemoteControl lets the web UI query remote creation catalogs, create and
+	// manage remote sessions (start/stop/restart/delete), and attach interactive
+	// SSH PTY terminals (/ws/remotes/{name}/sessions/{id}). nil (omitted)
+	// defaults to false so configured remotes remain read-only in the browser
+	// unless explicitly opted in.
+	RemoteControl *bool `toml:"remote_control,omitempty"`
+
+	// QuietRecheckSeconds sets the initial forced-recheck interval in seconds
+	// for quiet sessions in `agent-deck web` (issue #3419). Values <= 0 use the
+	// default 10 s, which backs off exponentially up to 60 s while unchanged.
+	// Values above 86400 (24 h) are clamped to 86400 with a warning at load.
+	QuietRecheckSeconds int `toml:"quiet_recheck_s,omitzero"`
+}
+
+// maxQuietRecheckSeconds caps [web].quiet_recheck_s at 24 h. Larger values
+// are clamped (with a warning at load) so the seconds-to-Duration conversion
+// cannot overflow (#3421 review N1).
+const maxQuietRecheckSeconds = 24 * 60 * 60
+
+// GetQuietRecheckInterval resolves [web].quiet_recheck_s; returns 0 when unset
+// or non-positive so callers use the default backoff floor (10 s).
+func (w WebSettings) GetQuietRecheckInterval() time.Duration {
+	if w.QuietRecheckSeconds <= 0 {
+		return 0
+	}
+	if w.QuietRecheckSeconds > maxQuietRecheckSeconds {
+		return maxQuietRecheckSeconds * time.Second
+	}
+	return time.Duration(w.QuietRecheckSeconds) * time.Second
+}
+
+// normalizeWebQuietRecheck clamps [web].quiet_recheck_s to
+// maxQuietRecheckSeconds at load and logs one warning when it does.
+func normalizeWebQuietRecheck(w *WebSettings) {
+	if w == nil || w.QuietRecheckSeconds <= maxQuietRecheckSeconds {
+		return
+	}
+	registryLog.Warn("web_quiet_recheck_s_clamped",
+		slog.String("key", "web.quiet_recheck_s"),
+		slog.Int("value", w.QuietRecheckSeconds),
+		slog.Int("max", maxQuietRecheckSeconds))
+	w.QuietRecheckSeconds = maxQuietRecheckSeconds
 }
 
 // SecuritySettings is the [security] table.
@@ -1243,7 +1339,8 @@ type OpenClawSettings struct {
 	// --insecure to the openclaw commands). Prefer wss:// instead.
 	AllowInsecure bool `toml:"allow_insecure,omitempty"`
 
-	// AutoSync syncs OpenClaw agents as agent-deck sessions on TUI startup
+	// Ignored (deprecated): AutoSync was never wired to TUI startup and has no effect;
+	// it still parses so existing configs load (see ignoredConfigKeys).
 	AutoSync bool `toml:"auto_sync,omitempty"`
 
 	// GroupName is the agent-deck group name for OpenClaw sessions (default: "openclaw")
@@ -1259,6 +1356,35 @@ type RemoteAttachSettings struct {
 	// session's agent (Claude, Gemini, OpenCode) shows its input composer. Default on;
 	// false leaves Ctrl+V to the remote untouched.
 	PasteImages *bool `toml:"paste_images,omitempty"`
+	// ChatCacheRows is how many transcript rows Chat mode keeps per remote
+	// chat in its local cache (oldest dropped first). Default 2000; values
+	// are kept within 100 to 20000, and 0 or less means the default.
+	ChatCacheRows int `toml:"chat_cache_rows,omitzero"`
+	// ChatRetainDays is how many days Chat mode keeps finished outgoing
+	// messages (delivered, failed, cancelled, or uncertain) in a chat's
+	// local outbox.
+	// Default 7; values are kept within 1 to 365, and 0 or less means the
+	// default. Unsent and in-flight messages are never dropped.
+	ChatRetainDays int `toml:"chat_retain_days,omitzero"`
+}
+
+// ChatCacheRowsOrDefault reports [remote] chat_cache_rows (default 2000,
+// within 100 to 20000).
+func (s RemoteAttachSettings) ChatCacheRowsOrDefault() int {
+	if s.ChatCacheRows <= 0 {
+		return 2000
+	}
+	return min(max(s.ChatCacheRows, 100), 20000)
+}
+
+// ChatRetainOrDefault reports [remote] chat_retain_days as a duration
+// (default 7 days, within 1 to 365 days).
+func (s RemoteAttachSettings) ChatRetainOrDefault() time.Duration {
+	days := s.ChatRetainDays
+	if days <= 0 {
+		days = 7
+	}
+	return time.Duration(min(max(days, 1), 365)) * 24 * time.Hour
 }
 
 // PasteImagesEnabled reports the [remote] paste_images setting (default true).
@@ -1304,9 +1430,20 @@ type VoicePerson struct {
 	Names []string `toml:"names,omitempty"`
 }
 
+// ActiveRemotes selects targets for polling and fleet-wide operations.
+// The full config remains available for listing and explicit named commands.
+func ActiveRemotes(remotes map[string]RemoteConfig) map[string]RemoteConfig {
+	active := maps.Clone(remotes)
+	maps.DeleteFunc(active, func(_ string, rc RemoteConfig) bool { return rc.Paused })
+	return active
+}
+
 type RemoteConfig struct {
 	// Host is the SSH destination (e.g., "user@host" or "user@host:port")
 	Host string `toml:"host,omitempty"`
+
+	// Paused skips polling, automatic updates and scheduled talkback when true (default false).
+	Paused bool `toml:"paused,omitempty"`
 
 	// AgentDeckPath is the path to agent-deck binary on the remote (default: "agent-deck")
 	AgentDeckPath string `toml:"agent_deck_path,omitempty"`
@@ -1318,7 +1455,7 @@ type RemoteConfig struct {
 	// Raise it for remotes whose session fleets make `list --json` slow; the
 	// old hardcoded 10s silently killed fetches from hosts with many sessions,
 	// making the whole remote look unavailable (#1859 family).
-	CommandTimeoutSeconds int `toml:"command_timeout_seconds,omitempty"`
+	CommandTimeoutSeconds int `toml:"command_timeout_seconds,omitzero"`
 
 	// Transport carries interactive attaches: "ssh" (default) or "mosh".
 	// Mosh answers keystrokes locally and survives roaming, which matters on
@@ -1336,7 +1473,7 @@ type RemoteConfig struct {
 	// N seconds (0 = off, the default; 30 is a good value). A conductor is
 	// enrolled once it has drained the remote (`remote drain`), which leaves a
 	// cursor behind.
-	TalkbackIntervalSecs int `toml:"talkback_interval_secs,omitempty"`
+	TalkbackIntervalSecs int `toml:"talkback_interval_secs,omitzero"`
 
 	// RequireSameProfile lets this remote's records reach only a local
 	// conductor whose profile equals Profile (#2831): `remote drain` refuses
@@ -1432,10 +1569,10 @@ type ProviderConfig struct {
 
 	// CreateTimeoutSeconds bounds a create call (default 600: cold VMs can
 	// take several minutes).
-	CreateTimeoutSeconds int `toml:"create_timeout_seconds,omitempty"`
+	CreateTimeoutSeconds int `toml:"create_timeout_seconds,omitzero"`
 
 	// TimeoutSeconds bounds list, status and destroy calls (default 60).
-	TimeoutSeconds int `toml:"timeout_seconds,omitempty"`
+	TimeoutSeconds int `toml:"timeout_seconds,omitzero"`
 
 	// AgentDeckPath is the agent-deck path on this provider's sandboxes
 	// (default "agent-deck"), copied into each registered remote.
@@ -1502,6 +1639,8 @@ func (rc RemoteConfig) GetProfile() string {
 
 // ProfileSettings defines per-profile configuration overrides.
 type ProfileSettings struct {
+	// Antigravity defines Antigravity CLI overrides for a specific profile.
+	Antigravity ProfileAntigravitySettings `toml:"antigravity,omitempty"`
 	// Claude defines Claude Code overrides for a specific profile.
 	Claude ProfileClaudeSettings `toml:"claude,omitempty"`
 	// Codex defines Codex CLI overrides for a specific profile.
@@ -1562,6 +1701,12 @@ func (c *UserConfig) AutoRefreshIdleBuildsEnabled(profile string) bool {
 		return *c.Sessions.AutoRefreshIdleBuilds
 	}
 	return true
+}
+
+// ProfileAntigravitySettings defines profile-specific Antigravity CLI overrides.
+type ProfileAntigravitySettings struct {
+	// DataDir overrides [antigravity].data_dir for this profile or named account slot.
+	DataDir string `toml:"data_dir,omitempty"`
 }
 
 // ProfileClaudeSettings defines profile-specific Claude overrides.
@@ -1667,10 +1812,12 @@ type GroupClaudeSettings struct {
 
 // GroupHermesSettings defines group-specific Hermes overrides.
 type GroupHermesSettings struct {
-	Command      string `toml:"command,omitempty"`
-	EnvFile      string `toml:"env_file,omitempty"`
-	YoloMode     bool   `toml:"yolo_mode,omitempty"`
-	GatewayURL   string `toml:"gateway_url,omitempty"`
+	Command    string `toml:"command,omitempty"`
+	EnvFile    string `toml:"env_file,omitempty"`
+	YoloMode   bool   `toml:"yolo_mode,omitempty"`
+	GatewayURL string `toml:"gateway_url,omitempty"`
+	// Ignored (deprecated): DashboardURL and APITokenEnv have no effect; they still
+	// parse so existing configs load (see ignoredConfigKeys).
 	DashboardURL string `toml:"dashboard_url,omitempty"`
 	APITokenEnv  string `toml:"api_token_env,omitempty"`
 }
@@ -1764,10 +1911,12 @@ type ConductorClaudeSettings struct {
 
 // ConductorHermesSettings defines conductor-specific Hermes overrides.
 type ConductorHermesSettings struct {
-	Command      string `toml:"command,omitempty"`
-	EnvFile      string `toml:"env_file,omitempty"`
-	YoloMode     bool   `toml:"yolo_mode,omitempty"`
-	GatewayURL   string `toml:"gateway_url,omitempty"`
+	Command    string `toml:"command,omitempty"`
+	EnvFile    string `toml:"env_file,omitempty"`
+	YoloMode   bool   `toml:"yolo_mode,omitempty"`
+	GatewayURL string `toml:"gateway_url,omitempty"`
+	// Ignored (deprecated): DashboardURL and APITokenEnv have no effect; they still
+	// parse so existing configs load (see ignoredConfigKeys).
 	DashboardURL string `toml:"dashboard_url,omitempty"`
 	APITokenEnv  string `toml:"api_token_env,omitempty"`
 }
@@ -1777,19 +1926,18 @@ type MCPPoolSettings struct {
 	// Enabled enables HTTP pool mode (default: false)
 	Enabled bool `toml:"enabled,omitempty"`
 
-	// AutoStart starts pool when agent-deck launches (default: true)
+	// Ignored (deprecated): AutoStart, PortStart, PortEnd, StartOnDemand, ShutdownOnExit,
+	// ShowStatus and SocketWaitTimeout have no effect: the pool starts when
+	// Enabled is true and quitting asks whether to stop it. They still parse
+	// so existing configs load (see ignoredConfigKeys).
 	AutoStart *bool `toml:"auto_start,omitempty"`
 
-	// PortStart is the first port in the pool range (default: 8001)
 	PortStart int `toml:"port_start,omitzero"`
 
-	// PortEnd is the last port in the pool range (default: 8050)
 	PortEnd int `toml:"port_end,omitzero"`
 
-	// StartOnDemand starts MCPs lazily on first attach (default: false)
 	StartOnDemand bool `toml:"start_on_demand,omitempty"`
 
-	// ShutdownOnExit stops HTTP servers when agent-deck quits (default: true)
 	ShutdownOnExit *bool `toml:"shutdown_on_exit,omitempty"`
 
 	// PoolMCPs is the list of MCPs to run in pool mode
@@ -1799,7 +1947,6 @@ type MCPPoolSettings struct {
 	// FallbackStdio uses stdio for MCPs without socket support (default: true)
 	FallbackStdio *bool `toml:"fallback_to_stdio,omitempty"`
 
-	// ShowStatus shows pool status in TUI (default: true)
 	ShowStatus *bool `toml:"show_pool_status,omitempty"`
 
 	// PoolAll pools all MCPs by default (default: false)
@@ -1808,22 +1955,7 @@ type MCPPoolSettings struct {
 	// ExcludeMCPs excludes specific MCPs from pool when pool_all = true
 	ExcludeMCPs []string `toml:"exclude_mcps,omitempty"`
 
-	// SocketWaitTimeout is seconds to wait for socket to become ready (default: 5)
 	SocketWaitTimeout int `toml:"socket_wait_timeout,omitzero"`
-}
-
-func (p MCPPoolSettings) GetAutoStart() bool {
-	if p.AutoStart == nil {
-		return true
-	}
-	return *p.AutoStart
-}
-
-func (p MCPPoolSettings) GetShutdownOnExit() bool {
-	if p.ShutdownOnExit == nil {
-		return true
-	}
-	return *p.ShutdownOnExit
 }
 
 func (p MCPPoolSettings) GetFallbackStdio() bool {
@@ -1831,13 +1963,6 @@ func (p MCPPoolSettings) GetFallbackStdio() bool {
 		return true
 	}
 	return *p.FallbackStdio
-}
-
-func (p MCPPoolSettings) GetShowStatus() bool {
-	if p.ShowStatus == nil {
-		return true
-	}
-	return *p.ShowStatus
 }
 
 // LogSettings defines log file management configuration
@@ -1922,9 +2047,16 @@ type UpdateSettings struct {
 	// Default: true (nil = true)
 	AutoRestart *bool `toml:"auto_restart,omitempty"`
 
-	// CheckEnabled enables automatic update checks on startup
-	// Default: true (nil = true)
+	// CheckEnabled enables automatic update checks and installs. False
+	// turns off every automatic path (update.AutomaticUpdatesOff); the
+	// explicit `agent-deck update` still works. Default: true (nil = true)
 	CheckEnabled *bool `toml:"check_enabled,omitempty"`
+
+	// configUnreadable is set by GetUpdateSettings when config.toml exists
+	// but could not be read or parsed, or its path could not be resolved
+	// (config dir not searchable, HOME unknown); the automatic update gate is then
+	// closed (AutomaticUpdatesOff). Never read from or written to TOML.
+	configUnreadable bool
 
 	// CheckIntervalHours is how often the startup remote sweep (see
 	// AutoUpdateRemotes/ShouldAutoUpdateRemotes) throttles itself, in hours.
@@ -1932,13 +2064,10 @@ type UpdateSettings struct {
 	// the near-event-driven GitHub poll every daemon/TUI runs.
 	CheckIntervalHours int `toml:"check_interval_hours,omitzero"`
 
-	// CheckInterval is how often every agent-deck daemon/TUI polls the
-	// GitHub releases endpoint for a new release, as a Go duration string
-	// (e.g. "90s", "2m"). The poll is a conditional GET (ETag /
-	// If-None-Match): a 304 (no new release) does not spend the caller's
-	// GitHub API rate limit, so a short interval is cheap. On error the
-	// caller backs off exponentially with jitter rather than retrying at
-	// this rate (see update.NextRecheck). Default: "90s".
+	// CheckInterval sets how often a daemon or TUI checks GitHub for a new
+	// release. Use a Go duration such as "90s" (the default) or "2m".
+	// Checks use the release redirect and checksums first. A REST rate
+	// limit pauses API calls until reset while web checks can continue.
 	CheckInterval string `toml:"check_interval,omitempty"`
 
 	// SweepRemotes pushes the controller's binary bytes to every configured
@@ -2131,6 +2260,63 @@ type NotificationsConfig struct {
 	// no parent, which the transition path cannot reach at all.
 	Desktop bool `toml:"desktop,omitempty"`
 
+	// DesktopChildren allows desktop alerts for child sessions (default true).
+	DesktopChildren *bool `toml:"desktop_children,omitempty"`
+
+	// Banner shows the built-in desktop banner (default true).
+	Banner *bool `toml:"banner,omitempty"`
+
+	// SkipCommand runs an argv before a desktop alert. Exit zero suppresses it.
+	SkipCommand []string `toml:"skip_command,omitempty"`
+
+	// ReadTerminal opens a terminal for the Linux Read action (default off).
+	ReadTerminal []string `toml:"read_terminal,omitempty"`
+
+	// AppName is sent as the notification's application name
+	// (notify-send --app-name) so a notification daemon can filter, mute or
+	// style agent-deck alerts, e.g. "agent-deck". Empty (default) sends none.
+	// Linux notify-send only; ignored by cmux and macOS (#3628).
+	AppName string `toml:"app_name,omitempty"`
+
+	// Category is the freedesktop notification category, e.g. "im.received"
+	// (notify-send --category). Empty (default) sends none. Linux only.
+	Category string `toml:"category,omitempty"`
+
+	// Sound is played with every desktop alert: a freedesktop sound-theme
+	// name such as "complete" (sent as a sound-name hint), or a file path
+	// (sent as a sound-file hint, or given to sound_command). Empty (default)
+	// means no sound. On macOS only a system sound name (e.g. "Glass") maps.
+	Sound string `toml:"sound,omitempty"`
+
+	// SoundWaiting overrides Sound for the waiting status. Unset uses Sound;
+	// "" turns sound off for waiting alerts only.
+	SoundWaiting *string `toml:"sound_waiting,omitempty"`
+
+	// SoundError overrides Sound for the error status. Unset uses Sound;
+	// "" turns sound off for error alerts only.
+	SoundError *string `toml:"sound_error,omitempty"`
+
+	// SoundCommand is a player argv, e.g. ["pw-play"] or
+	// ["canberra-gtk-play", "-f"]. When set, the resolved sound is appended
+	// as its last argument and played by it (no shell, bounded run), and the
+	// notifier gets no sound hint. Empty (default) uses the notifier's hint.
+	SoundCommand []string `toml:"sound_command,omitempty"`
+
+	// SkipAttached skips the whole alert (banner, sound and command) for a
+	// session that a non-control-mode tmux client is attached to, i.e. one
+	// you are looking at. Asked of the session's own tmux socket with
+	// list-clients. Default: false. If tmux cannot answer, the alert fires.
+	SkipAttached bool `toml:"skip_attached,omitempty"`
+
+	// Command is an argv run on every desktop alert with a JSON event on
+	// stdin (id, title, profile, from, to, parent_session_id, tmux_session,
+	// tool, timestamp, message). Executed directly, never through a shell;
+	// no session text is put in argv; bounded by a 10s timeout; runs off the
+	// daemon's poll loop; output and errors go to the debug log only.
+	// title and message are agent-influenced text: the receiver must treat
+	// them as untrusted. Empty (default) runs nothing. Requires desktop = true.
+	Command []string `toml:"command,omitempty"`
+
 	// Sort picks the order of the notification bar (and so which session each
 	// Ctrl+b 1-9 key jumps to). "waiting" (default) lists the session that
 	// started waiting most recently first. "last_accessed" lists the session
@@ -2163,6 +2349,23 @@ func normalizeNotificationSort(mode string) string {
 // operator outside the TUI, so it must be asked for.
 func (n NotificationsConfig) GetDesktopEnabled() bool {
 	return n.Desktop
+}
+
+// SoundFor returns the sound to play for an alert entering status: the
+// per-status override when set (even to "", which means off), else Sound.
+// Empty means no sound.
+func (n NotificationsConfig) SoundFor(status string) string {
+	var override *string
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "waiting":
+		override = n.SoundWaiting
+	case "error":
+		override = n.SoundError
+	}
+	if override != nil {
+		return strings.TrimSpace(*override)
+	}
+	return strings.TrimSpace(n.Sound)
 }
 
 // GetTransitionEventsEnabled returns whether transition event dispatch is enabled.
@@ -2223,6 +2426,15 @@ func (i *InstanceSettings) GetFollowCwdOnAttach() bool {
 	return *i.FollowCwdOnAttach
 }
 
+// SecretsSettings defines the [secrets] section.
+type SecretsSettings struct {
+	// Backend is where new secret values are stored: "auto" (default:
+	// macOS Keychain when the security command exists, Linux Secret Service
+	// when secret-tool exists and a D-Bus session is running, else "file"),
+	// "file" (a 0600 file in the profile dir), "keychain" or "libsecret".
+	Backend string `toml:"backend,omitempty"`
+}
+
 // ShellSettings defines shell environment configuration for sessions
 type ShellSettings struct {
 	// EnvFiles is a list of .env files to source for ALL sessions
@@ -2236,7 +2448,7 @@ type ShellSettings struct {
 	// (e.g., 'eval "$(direnv hook bash)"')
 	InitScript string `toml:"init_script,omitempty"`
 
-	// IgnoreMissingEnvFiles silently ignores missing .env files (default: true)
+	// IgnoreMissingEnvFiles skips missing .env files with a pane warning instead of failing (default: true)
 	// When false, sessions will error if an env_file doesn't exist
 	IgnoreMissingEnvFiles *bool `toml:"ignore_missing_env_files,omitempty"`
 
@@ -2245,6 +2457,7 @@ type ShellSettings struct {
 	// an interactive shell at the same cwd instead of the pane dying / the TUI
 	// auto-restarting. This restores the pre-#503 workflow: exit → do shell-only
 	// work (aws-vault exec, direnv, …) → `claude --resume` the same session.
+	// Does not apply to conductor sessions, over ssh or in a sandbox.
 	// Default: false (opt-in). Issue #1161, design doc
 	// docs/decisions/1161-exit-to-shell-then-resume.md.
 	ExitToShell *bool `toml:"exit_to_shell,omitempty"`
@@ -2322,6 +2535,46 @@ type LaunchSettings struct {
 	// It rides on identity injection: --no-identity, inject_identity=false
 	// or context_level "none" leave no block to carry it.
 	FanoutHint *bool `toml:"fanout_hint,omitempty"`
+
+	// IdentityAppendFile is an absolute local host path (leading ~/ expanded;
+	// relative paths and env vars are skipped) to a plain-text file whose
+	// contents are appended to the injected identity block for every session.
+	// Missing or unreadable files warn once and skip (never failing a launch).
+	// Files larger than 8 KiB are truncated with a note; inline launches (SSH,
+	// sandbox, and local Codex with codex_identity_append = "inline") trim or
+	// omit the appended text with a note and warning to keep the base
+	// identity block intact. Disabled when identity injection is off.
+	IdentityAppendFile string `toml:"identity_append_file,omitempty"`
+
+	// CodexIdentityAppend decides how a local or SSH Codex session receives the
+	// identity_append_file text and its per-session instruction files.
+	// Codex takes the identity block only as an inline
+	// -c developer_instructions value, which anyone on the host can read in
+	// ps or /proc/<pid>/cmdline while the session runs.
+	//   "pointer" (default): the inline value keeps the identity block and
+	//     replaces that text with one line telling the model to read the
+	//     owner-only (0600) identity file, which holds it.
+	//   "inline": the text rides in the -c value, as before (trimmed to the
+	//     8 KiB inline budget).
+	// Any other value reads as "pointer". Sandboxed Codex always
+	// transfers these files on stdin and uses the pointer.
+	CodexIdentityAppend string `toml:"codex_identity_append,omitempty"`
+}
+
+// Values of [launch] codex_identity_append.
+const (
+	CodexIdentityAppendPointer = "pointer"
+	CodexIdentityAppendInline  = "inline"
+)
+
+// GetCodexIdentityAppend returns the effective codex_identity_append mode:
+// "inline" when set to it (case and surrounding space ignored), else
+// "pointer".
+func (l *LaunchSettings) GetCodexIdentityAppend() string {
+	if l != nil && strings.EqualFold(strings.TrimSpace(l.CodexIdentityAppend), CodexIdentityAppendInline) {
+		return CodexIdentityAppendInline
+	}
+	return CodexIdentityAppendPointer
 }
 
 // GetFanoutHint returns whether the fan-out hint is added to the identity
@@ -2470,14 +2723,11 @@ func (c *UserConfig) GetPushTitle() bool {
 	return *c.PushTitle
 }
 
-// GetGroupSort returns the normalized within-group sort mode: "actionable" or
-// "alphabetical" only when explicitly set, otherwise "creation" (the default).
+// GetGroupSort returns the normalized within-group sort mode. The supported
+// modes are `creation` (default), `attention`, `started`, `alphabetical` and
+// `actionable`; anything else (including an unset key) means `creation`.
 func (c *UserConfig) GetGroupSort() string {
-	switch c.GroupSort {
-	case "actionable", "alphabetical":
-		return c.GroupSort
-	}
-	return "creation"
+	return NormalizeGroupSortMode(c.GroupSort)
 }
 
 // GetSendTransport returns the normalized send transport: "auto" only when
@@ -2495,11 +2745,34 @@ func (c *UserConfig) GetSendTransport() string {
 
 // SendSettings is the [send] section.
 type SendSettings struct {
-	// TagSends prefixes Claude-to-Claude, Pi-to-Pi and Pi-to-Claude sends
-	// with one "[agent-deck from:<sender-id>]" line. Claude reply routing
-	// is automatic; Pi attribution requires an explicit reply. Default true (nil).
+	// TagSends prefixes Claude-to-Claude, Claude-to-Codex, Pi-to-Pi and Pi-to-Claude sends
+	// with one "[agent-deck from:<sender-id>]" line. Claude senders get automatic
+	// replies (Codex needs a verified sender pane, accepted local turn and notify). Pi requires an explicit reply. Default true (nil).
 	TagSends *bool `toml:"tag_sends,omitempty"`
+
+	// EchoWaitMS bounds, in milliseconds, how long an automated send to a
+	// shell session waits for the typed text to finish echoing on the prompt
+	// row before it withholds the Enter and reports the text typed but not
+	// submitted. Values <= 0 mean the default, 2000; values above 30000 are
+	// capped at 30000.
+	EchoWaitMS int `toml:"echo_wait_ms,omitzero"`
 }
+
+// GetSendEchoWait is [send] echo_wait_ms as a duration; 0 means the gate's
+// default (send.EchoWait). It is capped at MaxSendEchoWait, so a typo such
+// as 2000000 cannot hold a send for half an hour (round 4).
+func (c *UserConfig) GetSendEchoWait() time.Duration {
+	if c == nil || c.Send.EchoWaitMS <= 0 {
+		return 0
+	}
+	if ms := c.Send.EchoWaitMS; ms < int(MaxSendEchoWait/time.Millisecond) {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return MaxSendEchoWait
+}
+
+// MaxSendEchoWait caps [send] echo_wait_ms.
+const MaxSendEchoWait = 30 * time.Second
 
 // GetTagSends reports whether `session send` tags agent-originated sends.
 // Default true; only an explicit tag_sends = false turns it off.
@@ -2976,6 +3249,10 @@ func (c *ClaudeSettings) GetAutoResumeSummary() bool {
 type AntigravitySettings struct {
 	// Command is an executable, path, or shell command. Defaults to "agy".
 	Command string `toml:"command,omitempty"`
+	// DataDir tells Agent Deck where to find conversations/ and cache/. Configure
+	// agy or its wrapper to write there too. Default: ~/.gemini/antigravity-cli
+	// (or ANTIGRAVITY_DATA_DIR env var).
+	DataDir string `toml:"data_dir,omitempty"`
 }
 
 // GeminiSettings defines Gemini CLI configuration
@@ -3097,6 +3374,18 @@ type CodexSettings struct {
 	// Sourced AFTER global [shell].env_files
 	// Path can be absolute, ~ for home, $HOME/${VAR} for env vars, or relative to session working directory
 	EnvFile string `toml:"env_file,omitempty"`
+}
+
+// GetProfileAntigravityDataDir returns the profile-specific Antigravity CLI data directory, if configured.
+func (c *UserConfig) GetProfileAntigravityDataDir(profile string) string {
+	if c == nil || profile == "" || c.Profiles == nil {
+		return ""
+	}
+	profileCfg, ok := c.Profiles[profile]
+	if !ok || strings.TrimSpace(profileCfg.Antigravity.DataDir) == "" {
+		return ""
+	}
+	return ExpandPath(strings.TrimSpace(profileCfg.Antigravity.DataDir))
 }
 
 // GetProfileCodexConfigDir returns the profile-specific Codex config directory, if configured.
@@ -3393,14 +3682,14 @@ type HermesSettings struct {
 	// GatewayURL is the WebSocket URL of the Hermes gateway for health checks.
 	// Default: "" (no gateway health check)
 	GatewayURL string `toml:"gateway_url,omitempty"`
-	// DashboardURL is the Hermes dashboard API endpoint.
-	// Default: "" (dashboard integration disabled)
+	// Ignored (deprecated): DashboardURL has no effect (no dashboard integration
+	// exists); it still parses so existing configs load (see ignoredConfigKeys).
 	DashboardURL string `toml:"dashboard_url,omitempty"`
-	// APITokenEnv is the environment variable name containing the Hermes API token.
-	// Default: "" (uses HERMES_API_TOKEN if set)
+	// Ignored (deprecated): APITokenEnv has no effect; it still parses so existing
+	// configs load (see ignoredConfigKeys).
 	APITokenEnv string `toml:"api_token_env,omitempty"`
-	// WorkspaceDir is the base directory for Hermes shared workspace sessions.
-	// Default: "" (uses os.TempDir()/hermes-workspaces)
+	// Ignored (deprecated): WorkspaceDir has no effect (nothing reads it); it
+	// still parses so existing configs load (see ignoredConfigKeys).
 	WorkspaceDir string `toml:"workspace_dir,omitempty"`
 }
 
@@ -4191,6 +4480,10 @@ func (t TmuxSettings) GetInjectStatusLine() bool {
 // every caller — tmux.SetDefaultSocketName at startup, CLI flag merging,
 // Instance creation — sees the same sanitised value.
 func (t TmuxSettings) GetSocketName() string {
+	if name := agentpaths.HomeSocket(); name != "" {
+		return name
+	}
+
 	return strings.TrimSpace(t.SocketName)
 }
 
@@ -4270,15 +4563,6 @@ func isSystemdUserScopeAvailable() bool {
 	return systemdUserScopeAvailable
 }
 
-// resetSystemdDetectionCacheForTest discards the cached detection result
-// so the next call to isSystemdUserScopeAvailable re-probes the host. Used
-// only by tests in package session. Not safe for concurrent use with
-// callers of isSystemdUserScopeAvailable.
-func resetSystemdDetectionCacheForTest() {
-	systemdUserScopeOnce = sync.Once{}
-	systemdUserScopeAvailable = false
-}
-
 // systemdAvailableForLog is a swappable seam so unit tests can deterministically
 // drive both branches of the OBS-01 log decision without manipulating PATH or
 // the systemd user manager. Production callers always read
@@ -4296,13 +4580,6 @@ var cgroupIsolationLog *slog.Logger = logging.ForComponent(logging.CompSession)
 // cgroupIsolationOnce ensures LogCgroupIsolationDecision emits exactly once
 // per process. Tests can reset it via resetCgroupIsolationLogOnceForTest.
 var cgroupIsolationOnce sync.Once
-
-// resetCgroupIsolationLogOnceForTest clears the once-guard so the next
-// LogCgroupIsolationDecision call re-emits. Test-only — never call from
-// production code.
-func resetCgroupIsolationLogOnceForTest() {
-	cgroupIsolationOnce = sync.Once{}
-}
 
 // LogCgroupIsolationDecision emits exactly one structured log line per
 // process describing the cgroup isolation decision the runtime made. The
@@ -4373,7 +4650,7 @@ type DockerSettings struct {
 	// MountSSH mounts ~/.ssh read-only inside the container.
 	MountSSH bool `toml:"mount_ssh,omitempty"`
 
-	// AutoCleanup removes sandbox containers on session kill (default: true).
+	// AutoCleanup removes sandbox containers on session kill (default: true). Maintenance always leaves containers in place.
 	AutoCleanup *bool `toml:"auto_cleanup,omitempty"`
 
 	// SeedCredentialsFromKeychain copies the macOS Keychain Claude token into a
@@ -4732,6 +5009,61 @@ var (
 	userConfigLoads atomic.Uint64
 )
 
+// userConfigHolds counts open HoldUserConfig scopes; userConfigRevalidations
+// counts LoadUserConfig calls that resolved and stat'ed config.toml.
+var (
+	userConfigHolds         atomic.Int32
+	userConfigRevalidations atomic.Uint64
+	// userConfigValidatedAt is when LoadUserConfig last checked config.toml,
+	// as userConfigClock; a hold serves the cache only while that check is
+	// younger than userConfigHoldMaxAge.
+	userConfigValidatedAt atomic.Int64
+	userConfigNow         = time.Now
+	userConfigClockBase   = time.Now()
+)
+
+// userConfigClock is the time since process start on the monotonic clock
+// (time.Time.Sub uses the monotonic reading), so a wall-clock step cannot
+// make a stale check look fresh.
+func userConfigClock() time.Duration {
+	return userConfigNow().Sub(userConfigClockBase)
+}
+
+// userConfigHeldFresh reports whether the last config.toml check is recent
+// enough for a hold to serve the cache: 0 <= age < userConfigHoldMaxAge. A
+// negative age (clock read out of order) counts as stale.
+func userConfigHeldFresh() bool {
+	age := userConfigClock() - time.Duration(userConfigValidatedAt.Load())
+	return age >= 0 && age < userConfigHoldMaxAge
+}
+
+// userConfigHoldMaxAge bounds how stale a held config can be. Holds are
+// process-wide and can overlap (a web server answering several pollers), so
+// without a bound an external edit could wait as long as holds keep
+// overlapping. With it, an edit is read at most this long after it lands,
+// held or not, and a 500-session pass still checks the file only a few times.
+const userConfigHoldMaxAge = 500 * time.Millisecond
+
+// HoldUserConfig validates config.toml once and, until the returned release
+// runs, lets LoadUserConfig answer from that cached config without resolving
+// and stat'ing the file again. Bulk passes over every session (a storage load,
+// a CLI status refresh) read the config through many per-session helpers
+// (tool definitions, tmux settings, status patterns): ~11 reads and ~30 stat
+// calls per session at load, 17,000 for a 500-session list.
+//
+// A hold only skips the mtime re-check, and only for userConfigHoldMaxAge
+// after the last check: a save in this process clears the cache
+// (SaveUserConfigWithIntent -> ClearUserConfigCache) and the next read loads
+// the file again, and an external edit is read by the first read after the
+// last check is older than userConfigHoldMaxAge or after the last open hold
+// is released, whichever comes first. Release is idempotent; holds nest.
+func HoldUserConfig() (release func()) {
+	_, _ = LoadUserConfig()
+	userConfigHolds.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { userConfigHolds.Add(-1) }) }
+}
+
 // UserConfigLoadCount returns how many times LoadUserConfig has been called
 // in this process. It is a diagnostic counter for tests that pin how often a
 // hot path reads config.toml.
@@ -4751,6 +5083,18 @@ func GetUserConfigPath() (string, error) {
 // picked up on the next call without a manual ClearUserConfigCache.
 func LoadUserConfig() (*UserConfig, error) {
 	userConfigLoads.Add(1)
+	if userConfigHolds.Load() > 0 && userConfigHeldFresh() {
+		userConfigCacheMu.RLock()
+		cfg, err := userConfigCache, userConfigCacheErr
+		userConfigCacheMu.RUnlock()
+		if cfg != nil {
+			return cfg, err
+		}
+	}
+	userConfigRevalidations.Add(1)
+	// Whatever this call returns reflects config.toml as of now: stamp it on
+	// the way out, after any reload below has replaced the cache.
+	defer userConfigValidatedAt.Store(int64(userConfigClock()))
 	configPath, pathErr := GetUserConfigPath()
 
 	// Stat the file once up front so both the fast-path and the slow-path
@@ -4809,7 +5153,8 @@ func LoadUserConfig() (*UserConfig, error) {
 	}
 
 	var config UserConfig
-	if _, err := toml.DecodeFile(configPath, &config); err != nil {
+	md, err := toml.DecodeFile(configPath, &config)
+	if err != nil {
 		// Cache default to prevent hot-looping on a broken file, and cache
 		// the error too so every call (not just the first after the mtime
 		// change) can surface that the on-disk config is being ignored.
@@ -4821,6 +5166,14 @@ func LoadUserConfig() (*UserConfig, error) {
 		return userConfigCache, userConfigCacheErr
 	}
 
+	if AutoAccountEnabled(&config) {
+		config.profileOrder = make(map[string]int)
+		for _, key := range md.Keys() {
+			if len(key) >= 2 && key[0] == "profiles" && config.profileOrder[key[1]] == 0 {
+				config.profileOrder[key[1]] = len(config.profileOrder) + 1
+			}
+		}
+	}
 	if config.Tools == nil {
 		config.Tools = make(map[string]ToolDef)
 	}
@@ -4831,8 +5184,10 @@ func LoadUserConfig() (*UserConfig, error) {
 		config.Plugins = make(map[string]PluginDef)
 	}
 
+	warnIgnoredConfigKeys(md)
 	normalizeUIHiddenTools(&config.UI, config.Tools)
 	normalizeUIPreviewFields(&config.UI)
+	normalizeWebQuietRecheck(&config.Web)
 	for _, socket := range misnamedTmuxBinarySockets(config.Tmux.Binaries) {
 		registryLog.Warn("tmux.binaries entry is not named tmux",
 			"socket", socket,
@@ -4857,6 +5212,46 @@ func ReloadUserConfig() (*UserConfig, error) {
 	userConfigCache = nil
 	userConfigCacheMu.Unlock()
 	return LoadUserConfig()
+}
+
+// EditRemoteConfigs serializes remote edits across processes. Reload after
+// acquiring the lock: even the CLI may have cached config during dispatch.
+// The callback edits a private copy and must not do SSH or prompt the user.
+func EditRemoteConfigs(edit func(map[string]RemoteConfig) error) error {
+	path, err := GetUserConfigPath()
+	if err != nil {
+		return fmt.Errorf("resolving config path: %w", err)
+	}
+	// Keep the first write's config directory private before creating the lock.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("creating config directory: %w", err)
+	}
+	lock, err := AcquireConfigFileLock(path)
+	if err != nil {
+		return fmt.Errorf("locking config: %w", err)
+	}
+	defer lock.Release()
+
+	cfg, err := ReloadUserConfig()
+	if err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+	updated := *cfg
+	updated.Remotes = make(map[string]RemoteConfig, len(cfg.Remotes))
+	maps.Copy(updated.Remotes, cfg.Remotes)
+	if err := edit(updated.Remotes); err != nil {
+		return err
+	}
+	if maps.Equal(updated.Remotes, cfg.Remotes) {
+		return nil
+	}
+	if len(updated.Remotes) == 0 {
+		updated.Remotes = nil
+	}
+	if err := SaveUserConfig(&updated); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
+	}
+	return nil
 }
 
 // SaveUserConfig writes the config to config.toml using atomic write pattern.
@@ -4951,11 +5346,12 @@ func SaveUserConfigWithIntent(config *UserConfig, allowSectionDrop bool) error {
 	// ATOMIC + DURABLE WRITE: Prevents data corruption on crash/power loss
 	// and preserves a dotfiles-managed config.toml symlink. The temp file is
 	// fsync'd before the rename and the parent dir is fsync'd after (see
-	// internal/atomicfile.WriteFileDurable). A symlinked config.toml is written
-	// through to its real target rather than replaced with a regular file.
+	// internal/atomicfile.WritePrivate, which also keeps the file at 0600 or
+	// stricter). A symlinked config.toml is written through to its real target
+	// rather than replaced with a regular file.
 	// ═══════════════════════════════════════════════════════════════════
 
-	if err := atomicfile.WriteFileDurable(configPath, buf.Bytes(), 0o600); err != nil {
+	if err := atomicfile.WritePrivate(configPath, buf.Bytes()); err != nil {
 		return fmt.Errorf("failed to finalize config save: %w", err)
 	}
 
@@ -5140,13 +5536,28 @@ func codexCompatible(toolName string, toolDef func(string) *ToolDef) bool {
 }
 
 // IsAntigravityCompatible reports whether sends must wait for the Antigravity
-// composer rather than accepting any waiting state (which includes menus).
+// composer rather than accepting any waiting state (which includes menus), and
+// whether a custom tool inherits Antigravity hook-status handling (#3416).
 func IsAntigravityCompatible(toolName string) bool {
-	if toolName == "antigravity" {
+	return antigravityCompatible(toolName, GetToolDef)
+}
+
+// antigravityCompatible is IsAntigravityCompatible with the custom-tool lookup
+// passed in (see claudeCompatible).
+func antigravityCompatible(toolName string, toolDef func(string) *ToolDef) bool {
+	if nativeAntigravityTool(toolName) {
 		return true
 	}
-	def := GetToolDef(toolName)
-	return def != nil && strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "antigravity")
+	if def := toolDef(toolName); def != nil {
+		return strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "antigravity")
+	}
+	return false
+}
+
+// Keep custom wrappers on their generic command builder, with its configured
+// flags and environment. The bare CLI alias needs the native launch prefix.
+func nativeAntigravityTool(tool string) bool {
+	return strings.EqualFold(strings.TrimSpace(tool), "antigravity") || strings.EqualFold(strings.TrimSpace(tool), "agy")
 }
 
 // IsDevinCompatible returns true if the tool is "devin" or a custom tool
@@ -5304,6 +5715,12 @@ func GetToolCommand(toolName string) string {
 		return toolName
 	}
 	switch toolName {
+	case "devin":
+		// There is no [devin] section: a [tools.devin] command, set while
+		// devin was a custom tool, stays the override now that it is built in.
+		if command := strings.TrimSpace(config.Tools["devin"].Command); command != "" {
+			return command
+		}
 	case "claude":
 		if config.Claude.Command != "" {
 			return config.Claude.Command
@@ -5397,6 +5814,8 @@ func GetToolIcon(toolName string) string {
 		return "🐋"
 	case "pi":
 		return "π"
+	case "devin":
+		return "◇"
 	case "omp":
 		return "⌥"
 	case "shell":
@@ -5493,6 +5912,16 @@ func GetWebTrustedDomains() []string {
 	return NormalizeTrustedDomains(config.Web.TrustedDomains)
 }
 
+// GetWebPushDenyPrefixes returns the raw `[web].push_deny_prefixes`
+// entries; the web package parses them (web.ParsePushDenyPrefixes).
+func GetWebPushDenyPrefixes() []string {
+	config, err := LoadUserConfig()
+	if err != nil || config == nil {
+		return nil
+	}
+	return append([]string(nil), config.Web.PushDenyPrefixes...)
+}
+
 // GetWebFileLinkRoots returns the expanded, absolute `[web].file_link_roots`
 // directories (issue #2676). nil means file links are off.
 func GetWebFileLinkRoots() []string {
@@ -5525,6 +5954,21 @@ func GetWebPhoneView() bool {
 	return err == nil && config != nil && config.Web.PhoneView != nil && *config.Web.PhoneView
 }
 
+// GetWebChatSend reports whether `[web].chat_send` lets the Chat tab send
+// messages. Defaults to false when omitted.
+func GetWebChatSend() bool {
+	config, err := LoadUserConfig()
+	return err == nil && config != nil && config.Web.ChatSend != nil && *config.Web.ChatSend
+}
+
+// GetWebRemoteControl reports whether `[web].remote_control` enables remote
+// session catalogs, lifecycle controls, and interactive remote SSH terminals
+// in `agent-deck web`. Defaults to false when omitted.
+func GetWebRemoteControl() bool {
+	config, err := LoadUserConfig()
+	return err == nil && config != nil && config.Web.RemoteControl != nil && *config.Web.RemoteControl
+}
+
 // GetWebConfirmLinkOpen reports whether the web terminal confirms before
 // opening a link whose host is not on `[web].trusted_domains`. Defaults to
 // true when `[web].confirm_link_open` is omitted.
@@ -5534,6 +5978,48 @@ func GetWebConfirmLinkOpen() bool {
 		return true
 	}
 	return *config.Web.ConfirmLinkOpen
+}
+
+// `[web] osc52_clipboard` modes (WUI-1).
+const (
+	WebOSC52ClipboardOff     = "off"
+	WebOSC52ClipboardGesture = "gesture"
+	WebOSC52ClipboardOn      = "on"
+)
+
+// ParseWebOSC52Clipboard maps a raw `[web] osc52_clipboard` value to a mode.
+// Case and surrounding space are ignored. Empty means the default, gesture.
+// An unknown value also yields gesture, with known=false so the caller can
+// warn.
+func ParseWebOSC52Clipboard(raw string) (mode string, known bool) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "":
+		return WebOSC52ClipboardGesture, true
+	case WebOSC52ClipboardOff, WebOSC52ClipboardGesture, WebOSC52ClipboardOn:
+		return v, true
+	default:
+		return WebOSC52ClipboardGesture, false
+	}
+}
+
+// GetWebOSC52Clipboard returns the effective `[web] osc52_clipboard` mode.
+func GetWebOSC52Clipboard() string {
+	mode, _ := GetWebOSC52ClipboardChecked()
+	return mode
+}
+
+// GetWebOSC52ClipboardChecked is GetWebOSC52Clipboard plus a warning line
+// ("" when none) for a value it did not recognise.
+func GetWebOSC52ClipboardChecked() (mode, warning string) {
+	config, err := LoadUserConfig()
+	if err != nil || config == nil {
+		return WebOSC52ClipboardGesture, ""
+	}
+	mode, known := ParseWebOSC52Clipboard(config.Web.OSC52Clipboard)
+	if !known {
+		warning = fmt.Sprintf("[web] osc52_clipboard %q is not off, gesture or on; using gesture", config.Web.OSC52Clipboard)
+	}
+	return mode, warning
 }
 
 // NormalizeTrustedDomains reduces raw `[web].trusted_domains` entries to
@@ -5686,6 +6172,16 @@ func (c *UserConfig) GetPalette() string {
 	return PaletteTokyoNight
 }
 
+// ThemeColorOverrides returns the [theme_colors.<theme>] table for a resolved
+// theme ("dark" or "light"), or nil when none is configured.
+func ThemeColorOverrides(theme string) map[string]string {
+	config, err := LoadUserConfig()
+	if err != nil || config == nil {
+		return nil
+	}
+	return config.ThemeColors[theme]
+}
+
 // ResolveTheme resolves the configured theme to "dark" or "light".
 // If theme is "system", detects the OS dark mode setting.
 // Falls back to "dark" on detection failure.
@@ -5710,7 +6206,7 @@ func ResolveTheme() string {
 		}
 	}
 
-	isDark, err := dark.IsDarkMode()
+	isDark, err := darkmode.IsDarkMode()
 	if err != nil {
 		return "dark"
 	}
@@ -5786,9 +6282,17 @@ func GetWorktreeSettings() WorktreeSettings {
 // GetUpdateSettings returns update settings with defaults applied
 func GetUpdateSettings() UpdateSettings {
 	config, err := LoadUserConfig()
+	if err == nil {
+		// LoadUserConfig falls back to defaults when the config path
+		// cannot be resolved (config dir not searchable, HOME unknown).
+		// config.toml may still say check_enabled = false there, so the
+		// update gate treats that as unreadable too.
+		_, err = GetUserConfigPath()
+	}
 	if err != nil || config == nil {
 		return UpdateSettings{
 			CheckIntervalHours: 24,
+			configUnreadable:   err != nil,
 		}
 	}
 
@@ -5799,19 +6303,6 @@ func GetUpdateSettings() UpdateSettings {
 	}
 
 	return settings
-}
-
-// GetPreviewSettings returns preview settings with defaults applied
-func GetPreviewSettings() PreviewSettings {
-	config, err := LoadUserConfig()
-	if err != nil || config == nil {
-		return PreviewSettings{
-			ShowOutput:    nil, // nil means "default to true"
-			ShowAnalytics: nil, // nil means "default to true"
-		}
-	}
-
-	return config.Preview
 }
 
 // GetDatePrefix returns whether date prefixing is enabled (default: true).
@@ -6017,524 +6508,6 @@ func GetInstanceSettings() InstanceSettings {
 	return config.Instances
 }
 
-// getMCPPoolConfigSection returns the MCP pool config section based on platform
-// On unsupported platforms (WSL1, Windows), it's commented out with explanation
-func getMCPPoolConfigSection() string {
-	header := `
-# ============================================================================
-# MCP Socket Pool (Advanced)
-# ============================================================================
-# The MCP pool shares MCP processes across multiple Claude sessions via Unix
-# domain sockets. This reduces memory usage when running many sessions.
-#
-# PLATFORM SUPPORT:
-#   macOS/Linux: Full support
-#   WSL2: Full support
-#   WSL1: NOT SUPPORTED (Unix sockets unreliable)
-#   Windows: NOT SUPPORTED
-#
-# When pooling is disabled or unsupported, MCPs use stdio mode (default).
-# Both modes work identically - pooling is just a memory optimization.
-
-`
-	if platform.SupportsUnixSockets() {
-		// Platform supports pooling - show enabled example
-		return header + `# Uncomment to enable MCP socket pooling:
-# [mcp_pool]
-# enabled = true
-# pool_all = true           # Pool all MCPs defined above
-# fallback_to_stdio = true  # Fall back to stdio if socket fails
-# exclude_mcps = []         # MCPs to exclude from pooling
-`
-	}
-
-	// Platform doesn't support pooling - explain why it's disabled
-	p := platform.Detect()
-	reason := "Unix sockets not supported"
-	tip := ""
-
-	switch p {
-	case platform.PlatformWSL1:
-		reason = "WSL1 detected - Unix sockets unreliable"
-		tip = "\n# TIP: Upgrade to WSL2 for socket pooling support:\n#      wsl --set-version <distro> 2\n"
-	case platform.PlatformWindows:
-		reason = "Windows detected - Unix sockets not available"
-	}
-
-	return header + fmt.Sprintf(`# MCP pool is DISABLED on this platform: %s
-# MCPs will use stdio mode (works fine, just uses more memory with many sessions).
-%s
-# [mcp_pool]
-# enabled = false  # Cannot be enabled on this platform
-`, reason, tip)
-}
-
-// CreateExampleConfig creates an example config file if none exists
-func CreateExampleConfig() error {
-	configPath, err := GetUserConfigPath()
-	if err != nil {
-		return err
-	}
-
-	// Don't overwrite existing config
-	if _, err := os.Stat(configPath); err == nil {
-		return nil
-	}
-	recordInstallKindBeforeCreate()
-
-	exampleConfig := `# Agent Deck User Configuration
-# This file is loaded on startup. Edit to customize tools and MCPs.
-
-# Default AI tool for new sessions
-# When creating a new session (pressing 'n'), this tool will be pre-selected
-# Valid values: "claude", "gemini", "opencode", "codex", "pi", "kimi", or any custom tool name
-# Leave commented out or empty to default to shell (no pre-selection)
-# default_tool = "claude"
-
-# Hotkey overrides (optional)
-# Action names are defined by agent-deck. Value is the key string.
-# Set value to "" to unbind an action.
-# [hotkeys]
-# delete = "d"
-# close_session = "D"
-# restart = "R"
-# detach = "ctrl+d"   # PTY-attach detach key, default ctrl+q (issue #434).
-                      # Alias [tmux].detach_key exists; [hotkeys].detach wins.
-# Session switcher (cycle sessions without first detaching to the list).
-# OPT-IN: unbound by default. Enabling it makes the attach loop intercept the
-# chord before the attached program sees it, so the key is taken from whatever
-# runs inside the session. The old default Ctrl+S is a poor choice — it is
-# Claude Code's "stash prompt" key and the terminal XOFF flow-control freeze.
-# No control byte is safe to steal from every tool, so pick one your attached
-# tools do not use. Must be a "ctrl+<letter>" chord.
-# switch_session = "ctrl+s"   # opens the switcher while attached. Tap again to
-#                             # cycle forward (Ctrl+A to go back); it auto-
-#                             # attaches ~1s after you stop, Enter attaches now,
-#                             # Esc cancels. Same key opens it from the list.
-# Scrollback pager (issue #1491). The deck's Enter-attach renders the session in
-# tmux control mode, where the deck owns the viewport and tmux's own copy-mode /
-# mouse-wheel scrollback is unreachable. This trigger opens an in-view scrollable
-# pager over the pane's history so you can reach the start of a long session
-# without leaving agent-deck. Inside: Up/Down/j/k, PgUp/PgDn, g=start, G=live end,
-# wheel scrolls, Esc re-attaches, Ctrl+Q returns to the list.
-#   "pageup"  (default) a bare PageUp opens the pager; modified PageUp passes
-#             through to the attached program. When the attached app is in the
-#             alternate screen (a full-screen TUI such as Claude fullscreen),
-#             bare PageUp also passes through so the app's own scrollback works —
-#             the pager would be empty there (alt-screen keeps no tmux history).
-#   "ctrl+<letter>"  a control chord opens it (use if a pager/editor inside the
-#             session needs PageUp). A chord that collides with detach/switch is
-#             dropped.
-#   ""        disables the feature.
-# scrollback = "pageup"
-
-# Instance behavior (optional)
-# [instances]
-# allow_multiple = false   # Default: one agent-deck per profile (single-instance gate).
-                           # A second instance is rejected to prevent concurrent
-                           # reviver/restart loops from tearing down each other's live
-                           # sessions (issue #1246). Set true to opt in to multiple
-                           # instances (e.g. PC + phone-over-SSH); the first instance
-                           # (primary) owns the notification bar.
-# dashboard_in_tmux = false  # Opt-in: run the dashboard in its own tmux server so
-                             # typing agent-deck again (e.g. after a dropped ssh
-                             # connection) reattaches to the running dashboard.
-# follow_cwd_on_attach = true
-
-# Preview settings (optional)
-# [preview]
-# show_notes = false
-# notes_output_split = 0.33
-
-# Claude Code integration
-# [claude]
-# Custom config directory (for dual account setups)
-# Default: ~/.claude (or CLAUDE_CONFIG_DIR env var takes priority)
-# config_dir = "~/.claude-work"
-# Optional per-profile override (takes precedence over [claude] when profile matches)
-# [profiles.work.claude]
-# config_dir = "~/.claude-work"
-# Enable --dangerously-skip-permissions by default (default: false)
-# dangerous_mode = true
-# Extra Claude CLI flags remembered from the New Session dialog
-# extra_args = ["--agent", "reviewer"]
-# Default model preselected for new sessions (must be a known catalog model)
-# default_model = "claude-opus-4-7"
-# Enable Chrome / teammate mode by default
-# use_chrome = false
-# use_teammate_mode = false
-
-# Gemini CLI integration
-# [gemini]
-# Enable --yolo (auto-approve all actions) by default (default: false)
-# yolo_mode = true
-
-# Antigravity CLI integration
-# [antigravity]
-# Override the Antigravity executable or invocation (default: "agy")
-# command = "agy"
-
-# OpenCode CLI integration
-# [opencode]
-# Default model for new sessions (format: "provider/model")
-# default_model = "anthropic/claude-sonnet-4-5-20250929"
-# Default agent for new sessions
-# default_agent = ""
-# Disable SSE-based status tracking (issue #1614). When disabled, OpenCode is
-# launched without --port and status falls back to tmux content sniffing.
-# disable_sse_status = true
-
-# Codex CLI integration
-# [codex]
-# Codex CLI command or alias to use (default: "codex")
-# command = "codex"
-# Custom config directory/home for Codex sessions
-# Default: ~/.codex (or CODEX_HOME env var takes priority)
-# config_dir = "~/.codex-work"
-# Optional per-profile override (takes precedence over [codex] when profile matches)
-# [profiles.work.codex]
-# config_dir = "~/.codex-work"
-# Enable --yolo (bypass approvals and sandbox) by default (default: false)
-# yolo_mode = true
-
-# DeepSeek Harness settings — the dsh binary from npm @deepseek-ai/dsh
-# (github.com/deepseek-ai/deepseek-harness). Install: npm install -g @deepseek-ai/dsh
-# Full guide: docs/tools/deepseek.md
-# [deepseek]
-# The dsh command or a wrapper/absolute path (default: "dsh" — NOT "deepseek")
-# Overridable per group/conductor, like profile/config_dir/env_file
-# command = "dsh"
-# DSH_HOME: the single user-data root holding profiles, credentials, and sessions
-# Default: "" (dsh resolves $DSH_HOME, then ~/.dsh, itself)
-# config_dir = "~/.dsh"
-# Which $DSH_HOME/profiles/<name> to boot. Shipped: "web" (browser UI served from
-# the pane) and "headless" (answer one task, print it, exit). Others are installed
-# with: dsh plugin --profile <name> add <package>   (default: "web")
-# profile = "web"
-# A .env sourced before dsh runs — where a DEEPSEEK_API_KEY belongs if it should
-# not live in your shell
-# env_file = "~/.config/deepseek.env"
-# Extra --patch overlay files applied after the profile's own layer, in order
-# patches = ["~/.dsh/extra.cordis.yml"]
-# web profile only: --host / --port / repeatable --trusted-host
-# host = "127.0.0.1"
-# port = 3080          # 0 means "let the OS pick a free port"; omit to use the profile default
-# trusted_hosts = ["deck.local:8080"]
-# Resume flag used on restart. EMPTY BY DEFAULT and deliberately so: neither
-# shipped profile accepts one in 0.1.0-rc.6, and emitting it would make dsh exit
-# with a usage error. Set it only for a profile whose app documents one; agent-deck
-# then discovers the session id from $DSH_HOME's workspace index.
-# resume_flag = "--resume"
-# Appended verbatim after every flag agent-deck derives
-# extra_args = []
-# Optional per-account override — one DSH_HOME per account slot
-# [profiles.work.deepseek]
-# config_dir = "~/.dsh-work"
-# Per-group / per-conductor overrides resolve conductor -> group -> global:
-# [groups."clients/acme".deepseek]
-# command = "/opt/acme/bin/dsh-wrapper"
-# profile = "headless"
-
-# Log file management
-# Agent-deck logs session output to ~/.agent-deck/logs/ for status detection
-# These settings control automatic log maintenance to prevent disk bloat
-[logs]
-# Maximum log file size in MB before truncation (default: 10)
-max_size_mb = 10
-# Number of lines to keep when truncating (default: 10000)
-max_lines = 10000
-# Remove log files for sessions that no longer exist (default: true)
-remove_orphans = true
-
-# Update settings
-# Controls automatic update checking and installation
-[updates]
-# Offer to install an available update when the TUI starts (default: false)
-# auto_update = true
-# Install available updates unattended: from the TUI's periodic check and
-# from the "agent-deck update --install-timer" job (default: true)
-auto_install = true
-# Restart agent-deck in place once a newer binary is installed (default: true)
-auto_restart = true
-# Enable update checks on startup (default: true)
-check_enabled = true
-# How often to poll GitHub for a new release, e.g. "90s", "2m" (default: "90s").
-# Polls are conditional (ETag) so an unchanged answer (304) is nearly free.
-# check_interval = "90s"
-# Push the controller's binary onto every configured remote after an
-# install, instead of nudging remotes to pull it themselves (default: false)
-# sweep_remotes = true
-# Install and heal the update timer automatically (unattended runs, the TUI,
-# the notify daemon, remote update); false leaves it to --install-timer
-# (default: true)
-# manage_timer = false
-# Show update notification in CLI commands, not just TUI (default: true)
-notify_in_cli = true
-
-# Experiments (for 'agent-deck try' command)
-# Quick experiment folder management with auto-dated directories
-[experiments]
-# Base directory for experiments (default: ~/src/tries)
-directory = "~/src/tries"
-# Add YYYY-MM-DD- prefix to new experiment folders (default: true)
-date_prefix = true
-# Default AI tool for experiment sessions (default: "claude")
-default_tool = "claude"
-
-# Git worktree settings
-# Worktrees allow creating isolated working directories for branches
-[worktree]
-# Where to create worktrees: "sibling" (next to repo) or "subdirectory" (inside repo)
-default_location = "sibling"
-# Pre-check "Create in worktree" in new-session and fork dialogs (default: false)
-# default_enabled = true
-# Automatically remove worktree when session is deleted
-auto_cleanup = true
-# Custom path template (overrides default_location if set)
-# Variables:
-#   {repo-name}, {repo-root}, {session-id}
-#   {branch}         -> sanitized (human-friendly, may collide)
-#   {branch-escaped} -> URL-escaped (collision-resistant, reversible)
-# path_template = "../worktrees/{repo-name}/{branch}"
-# Whether .agent-deck/worktree-setup.sh and worktree-destruction.sh may run:
-# "prompt" (default: ask before a hook's first run and after it changes; the
-# approval covers its content, resolved path and interpreter), "never" (block
-# them), or "always" (run every hook without asking; risky unless you own every
-# repo you open). Without a terminal "prompt" skips the hook with a notice;
-# approve with "agent-deck worktree trust-hooks <repo>" or use --run-hooks.
-# run_repo_scripts = "prompt"
-
-# Default scope for MCP operations: "local", "global", or "user"
-# "local" writes to .mcp.json (project-only, default)
-# "global" writes to Claude profile config (profile-wide)
-# "user" writes to ~/.claude.json (all profiles)
-# mcp_default_scope = "local"
-
-# Disable ALL .mcp.json management (default: true)
-# Set to false if you manage .mcp.json manually or via another tool and don't
-# want agent-deck to touch it. LOCAL-scope MCP changes will be silently skipped.
-# manage_mcp_json = false
-
-# Tmux session settings
-# Controls how agent-deck configures tmux sessions
-# [tmux]
-# inject_status_line controls whether agent-deck sets up a custom tmux status bar
-# When false, your existing tmux status line configuration is preserved and
-# agent-deck stops mutating the global tmux notification bar / number key bindings
-# Default: true (agent-deck injects its own status bar with session info)
-# inject_status_line = false
-# mouse controls whether agent-deck enables tmux mouse mode.
-# Set this to false if your terminal (e.g. VS Code's Linux integrated terminal)
-# interprets mouse events at the terminal layer and you want click-drag text
-# selection to bypass tmux entirely. Issue #730.
-# Default: true (tmux mouse mode is enabled — scrolling, pane resize, selection in tmux)
-# mouse = false
-# launch_in_user_scope starts new tmux servers with systemd-run --user --scope
-# so they survive when the current login session is torn down (e.g. SSH logout).
-# Default: true on Linux+systemd hosts where 'systemd-run --user --version'
-#          succeeds, false on macOS / BSD / Linux without a user manager.
-# An explicit setting here is ALWAYS honored.
-# launch_in_user_scope = false
-# window_style_override sets the tmux window-style for all sessions, overriding
-# the theme default. Use "default" to let your terminal's background show through.
-# window_style_override = "default"
-# clear_on_restart clears the tmux scrollback buffer when a session is restarted.
-# When false (default), previous output is preserved. When true, scrollback is wiped.
-# clear_on_restart = true
-# detach_key overrides the PTY-attach detach key (default Ctrl+Q, issue #434).
-# Same format as [hotkeys].detach — lowercase "ctrl+<letter>". Useful when your
-# editor (e.g. Neovim) uses Ctrl+Q for another binding. [hotkeys].detach is the
-# canonical source; [tmux].detach_key is an alias applied only when hotkeys.detach
-# is absent. Both live options, documented so users find the one they look for.
-# detach_key = "ctrl+d"
-# Override tmux options applied to every session (applied after defaults).
-# agent-deck does NOT set history-limit by default, so your tmux.conf value is used.
-# Options matching agent-deck's managed keys (status, status-style,
-# status-left-length, status-right, status-right-length) will cause agent-deck
-# to skip its default for that key, letting your value take full effect.
-# options = { "allow-passthrough" = "all", "history-limit" = "50000" }
-# Example: keep agent-deck notifications but use a 2-line status bar
-# options = { "status" = "2" }
-
-# Outer-terminal chrome (sequences agent-deck writes to the host terminal,
-# bypassing tmux). Currently controls the iTerm2 badge; future window-title
-# integrations will live in the same section.
-# [terminal]
-# iterm_badge sets the iTerm2 badge to the attached session's title for the
-# duration of the attach (cleared on detach), and refreshes it when Claude
-# renames the session mid-attach. Opt-in because most users already drive
-# the badge from their shell prompt. No-op outside iTerm2.
-# Override at runtime: AGENTDECK_ITERM_BADGE=1 forces on, =0 forces off.
-# Caveat: the env var reliably reaches the attach/detach path but is
-# unreliable for rename-while-attached (Claude may filter env vars when
-# spawning hook subprocesses). Prefer this config setting for both paths.
-# Default: false
-# iterm_badge = true
-
-# ============================================================================
-# MCP Server Definitions
-# ============================================================================
-# Define available MCP servers here. These can be attached/detached per-project
-# using the MCP Manager (press 'M' on a Claude session).
-#
-# Supports two transport types:
-#
-# STDIO MCPs (local command-line tools):
-#   command     - The executable to run (e.g., "npx", "docker", "node")
-#   args        - Command-line arguments (array)
-#   env         - Environment variables (optional)
-#   description - Help text shown in the MCP Manager (optional)
-#
-# HTTP/SSE MCPs (remote servers):
-#   url         - The endpoint URL (http:// or https://)
-#   transport   - "http" or "sse" (defaults to "http" if url is set)
-#   description - Help text shown in the MCP Manager (optional)
-
-# ---------- STDIO Examples ----------
-
-# Example: Exa Search MCP
-# [mcps.exa]
-# command = "npx"
-# args = ["-y", "@anthropics/exa-mcp"]
-# description = "Web search via Exa AI"
-
-# Example: Filesystem MCP with restricted paths
-# [mcps.filesystem]
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/projects"]
-# description = "Read/write local files"
-
-# Example: GitHub MCP with token
-# [mcps.github]
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-github"]
-# env = { GITHUB_TOKEN = "ghp_your_token_here" }
-# description = "GitHub repository operations"
-
-# Example: Sequential Thinking MCP
-# [mcps.thinking]
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-sequential-thinking"]
-# description = "Step-by-step reasoning for complex problems"
-
-# ---------- HTTP/SSE Examples ----------
-
-# Example: HTTP MCP server (local or remote)
-# [mcps.my-http-server]
-# url = "http://localhost:8000/mcp"
-# transport = "http"
-# description = "My custom HTTP MCP server"
-
-# Example: HTTP MCP with authentication headers
-# [mcps.authenticated-api]
-# url = "https://api.example.com/mcp"
-# transport = "http"
-# headers = { Authorization = "Bearer your-token-here", "X-API-Key" = "your-api-key" }
-# description = "HTTP MCP with auth headers"
-
-# Example: HTTP MCP that needs a pre-registered OAuth client
-# (same as: claude mcp add --transport http --client-id ...; Claude only)
-# [mcps.work-api]
-# url = "https://mcp.example.com/mcp"
-# transport = "http"
-# [mcps.work-api.oauth]
-#   client_id = "your-client-id"
-#   callback_port = 8080                 # optional fixed redirect port
-#   # auth_server_metadata_url = "https://auth.example.com/.well-known/oauth-authorization-server"
-#   # scopes = "read write"
-
-# Example: SSE MCP server
-# [mcps.remote-sse]
-# url = "https://api.example.com/mcp/sse"
-# transport = "sse"
-# description = "Remote SSE-based MCP"
-
-# ---------- HTTP MCP with Auto-Start Server ----------
-# For MCPs that need a local server process (e.g., piekstra/slack-mcp-server),
-# add a [mcps.NAME.server] block to have agent-deck auto-start the server.
-
-# Example: Slack MCP with auto-start server
-# [mcps.slack]
-# url = "http://localhost:30000/mcp/"
-# transport = "http"
-# description = "Slack 23+ tools (piekstra)"
-# [mcps.slack.headers]
-#   Authorization = "Bearer xoxb-your-token"
-# [mcps.slack.server]
-#   command = "uvx"
-#   args = ["--python", "3.12", "slack-mcp-server", "--port", "30000"]
-#   startup_timeout = 5000
-#   health_check = "http://localhost:30000/health"
-#   [mcps.slack.server.env]
-#     SLACK_API_TOKEN = "xoxb-your-token"
-
-# ============================================================================
-# Custom Tool Definitions
-# ============================================================================
-# Each tool can have:
-#   command      - The shell command to run
-#   icon         - Emoji/symbol shown in the UI
-#   color        - Optional lipgloss color for the tool name (hex like "#ff9e64" or ANSI index)
-#   compatible_with - Built-in compatibility to mirror ("claude" or "codex")
-#   busy_patterns - Strings that indicate the tool is processing
-
-# Example: Add a custom AI tool
-# [tools.my-ai]
-# command = "my-ai-assistant"
-# icon = "🧠"
-# busy_patterns = ["thinking...", "processing..."]
-
-# Example: Add GitHub Copilot CLI
-# [tools.copilot]
-# command = "gh copilot"
-# icon = "🤖"
-# busy_patterns = ["Generating..."]
-
-# Example: Custom tool with inline env vars (appears in command picker)
-# [tools.glm]
-# command = "claude"
-# icon = "🧠"
-# dangerous_mode = true
-# dangerous_flag = "--dangerously-skip-permissions"
-# env = { ANTHROPIC_BASE_URL = "https://api.example.com/v4", API_KEY = "your-key" }
-
-# Example: Custom Codex wrapper that should restart and detect status like Codex
-# [tools.my-codex]
-# command = "codex-wrapper"
-# compatible_with = "codex"
-# icon = "C"
-
-# ============================================================================
-# Status Detection Pattern Overrides (Advanced)
-# ============================================================================
-# Built-in tools (claude, gemini, opencode, codex, pi) have default detection
-# patterns that work out of the box. You can extend them with *_extra fields
-# (appended to defaults) or replace them entirely with the base fields.
-# Patterns prefixed with "re:" are compiled as regex.
-#
-# Extend defaults (recommended):
-# [tools.claude]
-# busy_patterns_extra = ["my custom busy text", "re:custom.*regex"]
-# prompt_patterns_extra = ["Custom>"]
-# spinner_chars_extra = ["@"]
-#
-# Replace all defaults (use with caution):
-# [tools.claude]
-# busy_patterns = ["only-this-pattern"]
-`
-
-	// Add platform-aware MCP pool section
-	exampleConfig += getMCPPoolConfigSection()
-
-	// Ensure directory exists
-	dir := filepath.Dir(configPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-
-	return os.WriteFile(configPath, []byte(exampleConfig), 0o600)
-}
-
 // GetAvailableMCPs returns MCPs from config.toml as a map
 // This replaces the old catalog-based approach with explicit user configuration
 func GetAvailableMCPs() map[string]MCPDef {
@@ -6723,10 +6696,17 @@ func GetPluginDef(name string) *PluginDef {
 
 // CostsSettings configures cost tracking, budgets, and pricing overrides.
 type CostsSettings struct {
-	Enabled       *bool  `toml:"enabled,omitempty"`
+	Enabled *bool `toml:"enabled,omitempty"`
+	// Ignored (deprecated): Currency has no effect (costs are always USD); it still
+	// parses so existing configs load (see ignoredConfigKeys).
 	Currency      string `toml:"currency,omitempty"`
 	Timezone      string `toml:"timezone,omitempty"`
 	RetentionDays int    `toml:"retention_days,omitzero"`
+	// SyncIntervalMinutes is how often the TUI or web server records the
+	// token use of every Claude transcript changed in the last two days
+	// (the background form of `agent-deck costs sync`). nil means 30; 0
+	// turns the background sync off.
+	SyncIntervalMinutes *int `toml:"sync_interval_minutes,omitempty"`
 	// CostLineTemplate overrides the home status-bar cost segment.
 	// Three-state pointer: nil falls through to the next layer
 	// (profile -> global -> hardcoded); explicit empty string disables.
@@ -6740,6 +6720,81 @@ type CostsSettings struct {
 	// RunBudget holds the per-run defaults every new autonomous run (a
 	// goal started by skills/agent-deck/scripts/goal/goal.sh) starts with.
 	RunBudget RunBudgetSettings `toml:"run_budget,omitempty"`
+}
+
+// ObservabilitySettings configures the local observability data agent-deck
+// keeps per profile.
+type ObservabilitySettings struct {
+	// StatusHistoryDays is how many days of session status history
+	// (state.db status_history) to keep. Older rows are pruned at startup,
+	// except each live session's newest row. 0 or unset means 30; a negative
+	// value turns pruning off.
+	StatusHistoryDays int `toml:"status_history_days,omitzero"`
+	// SecurityDays is how many days a security signal (trace.db
+	// obs_security_signal) is kept after it was last seen. 0 or unset means
+	// 90; a negative value turns pruning off.
+	SecurityDays int `toml:"security_days,omitzero"`
+	// LinksDays is how many days session PR/review links and error counts
+	// (trace.db obs_session_link, obs_session_error) are kept. 0 or unset
+	// means 90; a negative value turns pruning off.
+	LinksDays int `toml:"links_days,omitzero"`
+	// TraceDays is how many days of trace spans and events (trace.db) are
+	// kept. 0 or unset means 30; a negative value turns pruning off.
+	TraceDays int `toml:"trace_days,omitzero"`
+	// SecurityAlertHours is how long a new high security signal shows as
+	// UNSAFE at the top of `agent-deck stats`. 0, unset or negative means 24; at most 876000 (100 years).
+	SecurityAlertHours int `toml:"security_alert_hours,omitzero"`
+}
+
+// GetSecurityDays returns the security signal retention in days (after
+// last seen): 90 when unset, 0 (keep everything) when negative.
+func (o ObservabilitySettings) GetSecurityDays() int { return retentionDays(o.SecurityDays, 90) }
+
+// GetLinksDays returns the session link and error retention in days: 90
+// when unset, 0 (keep everything) when negative.
+func (o ObservabilitySettings) GetLinksDays() int { return retentionDays(o.LinksDays, 90) }
+
+// GetTraceDays returns the trace span and event retention in days: 30 when
+// unset, 0 (keep everything) when negative.
+func (o ObservabilitySettings) GetTraceDays() int { return retentionDays(o.TraceDays, 30) }
+
+// GetSecurityAlertHours returns how many hours a new high security signal
+// shows as UNSAFE: 24 when unset or not positive.
+func (o ObservabilitySettings) GetSecurityAlertHours() int {
+	switch {
+	case o.SecurityAlertHours > MaxSecurityAlertHours:
+		return MaxSecurityAlertHours
+	case o.SecurityAlertHours > 0:
+		return o.SecurityAlertHours
+	}
+	return 24
+}
+
+// MaxSecurityAlertHours caps security_alert_hours at 100 years, so the
+// alert window cannot overflow a time.Duration.
+const MaxSecurityAlertHours = 36500 * 24
+
+// retentionDays reads a retention key: def when 0, 0 (off) when negative.
+func retentionDays(v, def int) int {
+	switch {
+	case v > 0:
+		return v
+	case v < 0:
+		return 0
+	}
+	return def
+}
+
+// GetStatusHistoryDays returns the status history retention in days: 30 when
+// unset, 0 (keep everything) when negative.
+func (o ObservabilitySettings) GetStatusHistoryDays() int {
+	switch {
+	case o.StatusHistoryDays > 0:
+		return o.StatusHistoryDays
+	case o.StatusHistoryDays < 0:
+		return 0
+	}
+	return 30
 }
 
 // RunBudgetSettings are per-run caps for autonomous runs. 0 means no cap
@@ -6860,6 +6915,17 @@ func (c CostsSettings) GetRetentionDays() int {
 		return c.RetentionDays
 	}
 	return 90
+}
+
+// GetSyncInterval returns the background token sync interval; 0 = off.
+func (c CostsSettings) GetSyncInterval() time.Duration {
+	if c.SyncIntervalMinutes == nil {
+		return 30 * time.Minute
+	}
+	if *c.SyncIntervalMinutes <= 0 {
+		return 0
+	}
+	return time.Duration(*c.SyncIntervalMinutes) * time.Minute
 }
 
 func (c CostsSettings) GetTimezone() string {
@@ -7012,7 +7078,8 @@ type WatcherSettings struct {
 	// HealthCheckIntervalSeconds is the interval between health checks in seconds (default: 30)
 	HealthCheckIntervalSeconds int `toml:"health_check_interval_seconds,omitzero"`
 
-	// Alerts configures the health alerts bridge (opt-in). See WatcherAlertsSettings.
+	// Ignored (deprecated): Alerts ([watcher.alerts]) has no effect: no alerts bridge
+	// reads it. It still parses so existing configs load (see ignoredConfigKeys).
 	Alerts WatcherAlertsSettings `toml:"alerts,omitempty"`
 
 	// DeliveryDeadline bounds how long a routed event waits in the send
@@ -7063,8 +7130,8 @@ func (w WatcherSettings) GetHealthCheckIntervalSeconds() int {
 	return 30
 }
 
-// WatcherAlertsSettings configures the health alerts bridge (REQ-WF-3).
-// Opt-in via [watcher.alerts] in config.toml.
+// WatcherAlertsSettings is the deprecated [watcher.alerts] table. Nothing
+// reads it; it is kept so existing configs load and round-trip.
 type WatcherAlertsSettings struct {
 	// Enabled turns the bridge on. Default: false (no alerts emitted).
 	Enabled bool `toml:"enabled,omitempty"`
@@ -7076,12 +7143,4 @@ type WatcherAlertsSettings struct {
 
 	// DebounceMinutes is the per-(watcher x trigger) debounce window. Default: 15.
 	DebounceMinutes int `toml:"debounce_minutes,omitzero"`
-}
-
-// GetDebounceMinutes returns the debounce window in minutes (default: 15).
-func (a WatcherAlertsSettings) GetDebounceMinutes() int {
-	if a.DebounceMinutes > 0 {
-		return a.DebounceMinutes
-	}
-	return 15
 }

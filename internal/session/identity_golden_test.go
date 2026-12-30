@@ -169,12 +169,12 @@ func TestIdentityGolden_SandboxCodex(t *testing.T) {
 	assertIdentityGolden(t, home, "sandbox_codex_override.txt", value)
 }
 
-// identityGoldenConfiguredDeveloperInstructions is a ~9 KB operator
+// identityGoldenConfiguredDeveloperInstructions is an over 8 KB operator
 // developer_instructions: large enough that the codex override alone is
 // over the 8 KB inline budget, as in the #3215 review (R-2).
 func identityGoldenConfiguredDeveloperInstructions() string {
 	var b strings.Builder
-	for k := 0; b.Len() < 9000; k++ {
+	for k := 0; b.Len() < 8300; k++ {
 		b.WriteString("Operator rule ")
 		b.WriteString(strings.Repeat("x", k%7))
 		b.WriteString(": keep the build green and say what you changed.\n")

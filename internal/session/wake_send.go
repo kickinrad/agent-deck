@@ -225,13 +225,6 @@ func wakeBudgetFor(profile string, target *Instance) costs.BudgetResult {
 	return WakeBudget(profile, target, instances, storage)
 }
 
-// wakeSend rings one doorbell for parent from the inbox path: a pi parent goes
-// over its socket, anything else is typed. nonce is the frame id (a ULID) and
-// ids the record ids the frame carries.
-func wakeSend(parent *Instance, profile, line, nonce string, ids []string) (wakeOutcome, error) {
-	return wakeSendOpt(wakeOpts{}, parent, profile, line, nonce, ids)
-}
-
 func wakeSendOpt(o wakeOpts, parent *Instance, profile, line, nonce string, ids []string) (wakeOutcome, error) {
 	if !o.resolved {
 		o.resolved, o.socket = true, ridesPiSocket(parent)
@@ -290,33 +283,50 @@ func notePiWakeRun(f *comms.ConsumerFile, out wakeOutcome, now int64) {
 // wakeDispatch is the nudge senders' entry to the leg for a doorbell that must
 // not sit on the producer's commit path: it resolves the route once, reserves a
 // pi doorbell synchronously so a ledger pass of the same poll does not ring a
-// second one, and rings in a goroutine counted in legs.
-func wakeDispatch(legs *legTracker, parent *Instance, profile, message string) error {
-	if parent == nil {
-		return nil
-	}
+// second one, and rings in a goroutine counted in legs. The typed leg is
+// counted too, as typedDoorbell counts its own: the goroutine that starts the
+// `session send` child runs in this process, so a Flush that did not wait for
+// it let `notify-daemon --once` exit before the wake was ever typed. ended gets
+// the outcome when the leg is over.
+func wakeDispatch(legs *legTracker, parent *Instance, profile, message string, ended func(error)) {
 	if strings.TrimSpace(message) == "" {
 		message = wakeNudgeMessage
 	}
 	rides := ridesPiSocket(parent)
 	if rides {
 		reserveWake(parent)
-		legs.Add(1)
 	}
+	legs.Add(1)
 	go func() {
+		defer legs.Done()
 		var err error
 		if rides {
-			defer legs.Done()
 			wakeNudgeGoroutineGate()
-			_, err = wakeSendOpt(wakeOpts{legs: legs, resolved: true, socket: true}, parent, profile, message, comms.NewID(time.Now()), inboxDoorbellIDs(parent.ID, message))
+			var out wakeOutcome
+			// foreground: a typed fallback ends before this wake is settled.
+			out, err = wakeSendOpt(wakeOpts{legs: legs, resolved: true, socket: true, foreground: true}, parent, profile, message, comms.NewID(time.Now()), inboxDoorbellIDs(parent.ID, message))
+			switch {
+			case err != nil || !out.Refused:
+			case out.Permanent:
+				err = errWakeRefusedForGood
+			default:
+				err = errWakeRefused
+			}
 		} else {
 			err = sendWakeNudgeTyped(parent, profile, message)
 		}
 		if err != nil {
 			commsLog.Warn("wake_nudge_dispatch_failed", slog.String("parent", parent.ID), slog.String("error", err.Error()))
 		}
+		ended(err)
 	}()
-	return nil
+}
+
+// wakeRefusedUntyped reports whether a typed wake's error is a refusal that
+// typed nothing: the `session send` child exited with WakeRefusedExitCode.
+func wakeRefusedUntyped(err error) bool {
+	var coded interface{ ExitCode() int }
+	return errors.As(err, &coded) && coded.ExitCode() == WakeRefusedExitCode
 }
 
 // wakeNudgeRoute is the synchronous entry a one-shot CLI drain uses: the typed

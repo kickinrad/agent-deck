@@ -35,13 +35,13 @@ func TestIssue2469_PromptDrainInjectsTextAndConsumes(t *testing.T) {
 	reviewTestHome(t, "default")
 	parent := "parent-prompt-drain"
 	commitTestRecord(t, parent, TransitionNotificationEvent{ChildSessionID: "c1", ChildTitle: "board", Tier: TurnTierInfo, Trigger: TurnTriggerTask, Text: "Lane C merged.", LastOutputHash: "turn:a1"})
-	commitTestRecord(t, parent, TransitionNotificationEvent{ChildSessionID: "c2", ChildTitle: "lead", Tier: TurnTierUrgent, Trigger: TurnTriggerHuman, Text: "NEED: merge or hold?", Question: true, LastOutputHash: "turn:b1"})
+	commitTestRecord(t, parent, TransitionNotificationEvent{ChildSessionID: "c2", ChildTitle: "lead", Tier: TurnTierUrgent, Trigger: TurnTriggerHuman, Text: "ASK question: merge or hold?", Reason: StopAsking, Asks: []Ask{{AskQuestion, "Merge or hold?", nil}}, LastOutputHash: "turn:b1"})
 
 	text, events, err := DrainForPrompt(parent)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("DrainForPrompt: %v events=%d", err, len(events))
 	}
-	for _, want := range []string{"[agent-deck inbox] 1 urgent, 1 info pending", "- [info] board (c1): waiting\n    Lane C merged.", "- [urgent] lead (c2): waiting\n    NEED: merge or hold?"} {
+	for _, want := range []string{"[agent-deck inbox] 1 urgent, 1 info pending", "- [info] board (c1): waiting\n    Lane C merged.", "- [urgent] lead (c2): asking\n    ASK question: merge or hold?"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("injected text missing %q:\n%s", want, text)
 		}
@@ -68,7 +68,7 @@ func DrainForPrompt_leafIsCheap(t *testing.T) bool {
 	return true
 }
 
-func TestIssue2469_StopHookBlocksOnlyForTerminal(t *testing.T) {
+func TestIssue2469_StopHookBlocksOnlyForUrgent(t *testing.T) {
 	reviewTestHome(t, "default")
 	parent := "parent-stop-tiers"
 	commitTestRecord(t, parent, TransitionNotificationEvent{ChildSessionID: "c1", ChildTitle: "board", Tier: TurnTierInfo, Text: "progress", LastOutputHash: "turn:a1"})
@@ -85,23 +85,17 @@ func TestIssue2469_StopHookBlocksOnlyForTerminal(t *testing.T) {
 	if err != nil || !blocked {
 		t.Fatalf("urgent record must block: blocked=%v err=%v", blocked, err)
 	}
-	if !strings.Contains(dec.Reason, "[urgent] lead (c2): error") || strings.Contains(dec.Reason, "[info] board (c1): waiting") {
-		t.Fatalf("the block must carry only the terminal record:\n%s", dec.Reason)
+	if !strings.Contains(dec.Reason, "[urgent] lead (c2): failed") || !strings.Contains(dec.Reason, "[info] board (c1): waiting") {
+		t.Fatalf("the block must carry the urgent record and the queued info:\n%s", dec.Reason)
 	}
-	if !InboxHasPending(parent) {
-		t.Fatal("plain edge must stay queued for inbox drain")
-	}
-	if events, err := DrainInboxForParent(parent); err != nil || len(events) != 1 || events[0].ChildSessionID != "c1" {
-		t.Fatalf("plain edge must remain retrievable: events=%v err=%v", events, err)
+	if InboxHasPending(parent) {
+		t.Fatal("block drained everything")
 	}
 
-	// An untiered legacy turn is still a plain edge, not an asserted completion.
+	// A legacy record (no tier) from an older producer still blocks.
 	commitTestRecord(t, parent, TransitionNotificationEvent{ChildSessionID: "c3", ChildTitle: "old", LastOutputHash: "jsonl:100"})
-	if _, blocked, _ := DrainForStopHook(parent, false); blocked {
-		t.Fatal("untiered record must not block")
-	}
-	if events, err := DrainInboxForParent(parent); err != nil || len(events) != 1 {
-		t.Fatalf("untiered record must remain retrievable: events=%v err=%v", events, err)
+	if _, blocked, _ := DrainForStopHook(parent, false); !blocked {
+		t.Fatal("untiered record must block as before")
 	}
 }
 
@@ -197,7 +191,11 @@ func TestIssue2469_PromptInjectionStaysUnderBudgetAndConsumesOnlyWhatItShows(t *
 			t.Fatalf("round %d injection %d bytes exceeds the budget", rounds, len(text))
 		}
 		for _, ev := range events {
-			if !strings.Contains(text, fmt.Sprintf("(%s): waiting\n    xxxx", ev.ChildSessionID)) {
+			status := "waiting"
+			if ev.IsUrgent() {
+				status = "silent"
+			}
+			if !strings.Contains(text, fmt.Sprintf("(%s): %s\n    xxxx", ev.ChildSessionID, status)) {
 				t.Fatalf("round %d consumed %s without showing its text", rounds, ev.ChildSessionID)
 			}
 		}

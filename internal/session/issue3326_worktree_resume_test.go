@@ -59,6 +59,10 @@ func moveIntoWorktree(t *testing.T, repo, projectsRoot, name, content string, ma
 	return wt
 }
 
+// issue3326ExecEnv is the strip in front of the Claude binary
+// (claudeExecEnvPrefix) for these non-owning sessions.
+const issue3326ExecEnv = "env -u TELEGRAM_STATE_DIR -u TELEGRAM_BOT_TOKEN -u CLAUDE_JOB_DIR "
+
 func newIssue3326Instance(repo string) *Instance {
 	inst := NewInstance("issue-3326", repo)
 	inst.Tool = "claude"
@@ -73,7 +77,7 @@ func TestIssue3326_RestartResumesConversationMovedIntoWorktree(t *testing.T) {
 	inst := newIssue3326Instance(repo)
 	cmd := inst.buildClaudeResumeCommand()
 
-	want := "cd " + shellescape.Quote(wt) + " && exec claude --resume " + issue3326ID
+	want := "cd " + shellescape.Quote(wt) + " && exec " + issue3326ExecEnv + "claude --resume " + issue3326ID
 	if !strings.Contains(cmd, want) {
 		t.Fatalf("restart must resume the moved conversation from its worktree\nwant substring: %q\ngot: %q", want, cmd)
 	}
@@ -141,7 +145,7 @@ func TestIssue3326_UnchangedWhenTranscriptIsInRepo(t *testing.T) {
 	}
 
 	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
-	if !strings.Contains(cmd, "exec claude --resume "+issue3326ID) || strings.Contains(cmd, " && exec") {
+	if !strings.Contains(cmd, "exec "+issue3326ExecEnv+"claude --resume "+issue3326ID) || strings.Contains(cmd, " && exec") {
 		t.Fatalf("a transcript under the repo key must resume as before, got %q", cmd)
 	}
 	// Review round 1 (F1): the worktree copy is not silently ignored.
@@ -153,7 +157,7 @@ func TestIssue3326_UnchangedWhenTranscriptIsInRepo(t *testing.T) {
 func TestIssue3326_NeverUsedSessionStartsFreshWithoutNotice(t *testing.T) {
 	repo, _ := setupIssue3326Repo(t)
 	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
-	if !strings.Contains(cmd, "exec claude --session-id "+issue3326ID) {
+	if !strings.Contains(cmd, "exec "+issue3326ExecEnv+"claude --session-id "+issue3326ID) {
 		t.Fatalf("a session with no transcript anywhere starts fresh, got %q", cmd)
 	}
 	if strings.Contains(cmd, "agent-deck:") {
@@ -417,7 +421,7 @@ func TestIssue3326_LongFirstLineStillResumesFromWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
-	if !strings.Contains(cmd, "cd "+shellescape.Quote(wt)+" && exec claude --resume "+issue3326ID) {
+	if !strings.Contains(cmd, "cd "+shellescape.Quote(wt)+" && exec "+issue3326ExecEnv+"claude --resume "+issue3326ID) {
 		t.Fatalf("a long first record must not hide the conversation, got %q", cmd)
 	}
 }
@@ -520,7 +524,167 @@ func TestIssue3326_EmptyWorktreeStartsFreshWithoutNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
-	if !strings.Contains(cmd, "exec claude --session-id "+issue3326ID) || strings.Contains(cmd, "agent-deck:") {
+	if !strings.Contains(cmd, "exec "+issue3326ExecEnv+"claude --session-id "+issue3326ID) || strings.Contains(cmd, "agent-deck:") {
 		t.Fatalf("an empty worktree must not change the fresh start, got %q", cmd)
+	}
+}
+
+// A directory whose name contains ".." (release..backup) is a real folder.
+// containedPath already rejects a ".." path segment. A substring check on the
+// cleaned path must not turn that folder into "not a clean absolute path"
+// and start a blank conversation over the moved one.
+func TestIssue3326_DottedDirNameStillResumesMovedConversation(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	ClearUserConfigCache()
+	t.Cleanup(ClearUserConfigCache)
+	repo := filepath.Join(tmpHome, "release..backup")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectsRoot := filepath.Join(tmpHome, ".claude", "projects")
+	if err := os.MkdirAll(projectsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wt := moveIntoWorktree(t, repo, projectsRoot, "feature-x", "hello from the dotted folder", true)
+
+	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
+	want := "cd " + shellescape.Quote(wt) + " && exec " + issue3326ExecEnv + "claude --resume " + issue3326ID
+	if !strings.Contains(cmd, want) {
+		t.Fatalf("a session folder named release..backup must still resume the moved conversation\nwant substring: %q\ngot: %q", want, cmd)
+	}
+	if strings.Contains(cmd, "--session-id") || strings.Contains(cmd, "not a clean absolute path") {
+		t.Fatalf("the dotted folder name must not start a blank conversation, got %q", cmd)
+	}
+}
+
+// The same folder name must not invent a worktree warning when the transcript
+// is still under the session folder's own project key.
+func TestIssue3326_DottedDirNameDoesNotInventWorktreeNotice(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	ClearUserConfigCache()
+	t.Cleanup(ClearUserConfigCache)
+	repo := filepath.Join(tmpHome, "release..backup")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectsRoot := filepath.Join(tmpHome, ".claude", "projects")
+	keyDir := filepath.Join(projectsRoot, ConvertToClaudeDirName(repo))
+	if err := os.MkdirAll(keyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"user","sessionId":"` + issue3326ID + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(keyDir, issue3326ID+".jsonl"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
+	if !strings.Contains(cmd, "exec "+issue3326ExecEnv+"claude --resume "+issue3326ID) || strings.Contains(cmd, " && exec") {
+		t.Fatalf("a transcript under the session folder must resume as before, got %q", cmd)
+	}
+	if strings.Contains(cmd, "not a clean absolute path") || strings.Contains(cmd, "another copy") {
+		t.Fatalf("a dotted folder name must not claim a worktree holds another copy, got %q", cmd)
+	}
+}
+
+// A Claude config dir whose path contains ".." still holds a real stranded
+// transcript. That copy is "the worktree folder is gone", not "unreadable".
+func TestIssue3326_DottedConfigDirNamesRemovedWorktree(t *testing.T) {
+	parent := t.TempDir()
+	home := filepath.Join(parent, "release..backup")
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	ClearUserConfigCache()
+	t.Cleanup(ClearUserConfigCache)
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectsRoot := filepath.Join(home, ".claude", "projects")
+	if err := os.MkdirAll(projectsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	moveIntoWorktree(t, repo, projectsRoot, "gone", "orphaned", false)
+
+	cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
+	if strings.Contains(cmd, "--resume") {
+		t.Fatalf("no directory to resume from, got %q", cmd)
+	}
+	if !strings.Contains(cmd, "no longer exists") {
+		t.Fatalf("a stranded transcript under a dotted config dir must be named as removed, got %q", cmd)
+	}
+	if strings.Contains(cmd, "could not be read safely") || strings.Contains(cmd, "not a clean absolute path") {
+		t.Fatalf("the dotted config dir must not make a regular transcript unreadable, got %q", cmd)
+	}
+}
+
+func TestIssue3326_LinkedClaudeWithoutWorktrees(t *testing.T) {
+	for _, kind := range []string{"shared", "dangling"} {
+		t.Run(kind, func(t *testing.T) {
+			repo, projects := setupIssue3326Repo(t)
+			target := t.TempDir()
+			if kind == "dangling" {
+				target = filepath.Join(target, "missing")
+			}
+			if err := os.Symlink(target, filepath.Join(repo, ".claude")); err != nil {
+				t.Fatal(err)
+			}
+			if cmd := newIssue3326Instance(repo).buildClaudeResumeCommand(); strings.Contains(cmd, "agent-deck:") {
+				t.Errorf("fresh start printed a notice: %q", cmd)
+			}
+
+			key := filepath.Join(projects, ConvertToClaudeDirName(repo))
+			if err := os.MkdirAll(key, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body := `{"type":"user","sessionId":"` + issue3326ID + `"}` + "\n"
+			if err := os.WriteFile(filepath.Join(key, issue3326ID+".jsonl"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := newIssue3326Instance(repo).buildClaudeResumeCommand()
+			if !strings.Contains(cmd, "--resume "+issue3326ID) || strings.Contains(cmd, "agent-deck:") {
+				t.Errorf("want quiet resume, got %q", cmd)
+			}
+
+			moveIntoWorktree(t, repo, projects, "gone", "orphaned", false)
+			got := newIssue3326Instance(repo).locateMovedClaudeConversation(issue3326ID)
+			if got.Dir != "" || !strings.Contains(got.Notice, "no longer exists") {
+				t.Errorf("missing orphan notice, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestIssue3326_OutsideParentWithWorktrees(t *testing.T) {
+	repo, _ := setupIssue3326Repo(t)
+	shared := t.TempDir()
+	if err := os.Mkdir(filepath.Join(shared, "worktrees"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(repo, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	got := newIssue3326Instance(repo).locateMovedClaudeConversation(issue3326ID)
+	if got.Dir != "" || !strings.Contains(got.Notice, "resolves outside") {
+		t.Fatalf("expected a refusal for existing worktrees, got %+v", got)
+	}
+}
+
+func TestIssue3326_WorktreeParentInsideSession(t *testing.T) {
+	repo, projects := setupIssue3326Repo(t)
+	local := filepath.Join(repo, "local")
+	if err := os.Mkdir(local, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(local, filepath.Join(repo, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	wt := moveIntoWorktree(t, repo, projects, "topic", "hello", true)
+	got := newIssue3326Instance(repo).locateMovedClaudeConversation(issue3326ID)
+	if got.Dir != wt || got.Notice != "" {
+		t.Fatalf("expected local worktree %q, got %+v", wt, got)
 	}
 }

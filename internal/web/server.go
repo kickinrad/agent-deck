@@ -16,6 +16,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/update"
 	"golang.org/x/time/rate"
 )
 
@@ -39,18 +40,32 @@ type Config struct {
 	// that are NOT trusted. nil means "confirm" — the safe default, so a
 	// Config built without this field never silently disables the prompt.
 	ConfirmLinkOpen *bool
+	// OSC52Clipboard is `[web] osc52_clipboard` (WUI-1): "off", "gesture" or
+	// "on". Empty or anything else is served as "gesture", so a Config built
+	// without it never lets pane output write the clipboard unprompted.
+	OSC52Clipboard string
 	// FileLinkRoots are the absolute `[web] file_link_roots` directories
 	// GET /api/files may read (issue #2676). Empty turns the route off.
 	FileLinkRoots []string
 	// PhoneView is the effective [web] phone_view (or --phone-view): the
 	// browser switches to the phone layout on a phone-sized screen.
-	PhoneView           bool
+	PhoneView bool
+	// ChatSend is [web] chat_send: the Chat tab may send messages
+	// (POST /api/sessions/{id}/send). It needs WebMutations as well.
+	ChatSend bool
+	// RemoteControl is [web] remote_control: enables remote session creation
+	// catalogs, lifecycle mutations, and interactive remote SSH-PTY WebSockets.
+	// Default false so configured remotes remain read-only unless opted in.
+	RemoteControl       bool
 	MenuData            MenuDataLoader
 	PushVAPIDPublicKey  string
 	PushVAPIDPrivateKey string
 	PushVAPIDSubject    string
 	PushTestInterval    time.Duration
 	RemoteFleet         RemoteFleetLoader
+	// SignedInDevicesFile keeps the devices that recently signed in across
+	// restarts (SignedInDevicesPath). Empty: kept in memory only.
+	SignedInDevicesFile string
 }
 
 // confirmLinkOpen resolves Config.ConfirmLinkOpen, defaulting to true so an
@@ -59,19 +74,40 @@ func (c Config) confirmLinkOpen() bool {
 	return c.ConfirmLinkOpen == nil || *c.ConfirmLinkOpen
 }
 
+// osc52Clipboard resolves Config.OSC52Clipboard to the mode the browser
+// enforces, defaulting to "gesture".
+func (c Config) osc52Clipboard() string {
+	switch c.OSC52Clipboard {
+	case "off", "on":
+		return c.OSC52Clipboard
+	default:
+		return "gesture"
+	}
+}
+
 // Server wraps an HTTP server for Agent Deck web mode.
 type Server struct {
 	stateServerFields
 	remoteForwardFields
+	staticTreeState
 
 	cfg         Config
 	httpServer  *http.Server
 	menuData    MenuDataLoader
 	push        pushServiceAPI
+	pushTickets pushTicketStore // Deny tickets of approval pushes (push_approval.go)
 	baseCtx     context.Context
 	cancelBase  context.CancelFunc
 	hookWatcher *session.StatusFileWatcher
 	onListening func()
+
+	// listenerMu guards listener: the address Listen bound ahead of Start,
+	// nil until then and once Start or Shutdown took it.
+	listenerMu sync.Mutex
+	listener   net.Listener
+	// boundAddr is the address Listen (or Start without Listen) really
+	// bound, kept after Start takes the listener; nil before a bind.
+	boundAddr net.Addr
 
 	menuSubscribersMu sync.Mutex
 	menuSubscribers   map[chan struct{}]struct{}
@@ -83,6 +119,9 @@ type Server struct {
 	timelineSlots   []*timelineSlot
 
 	costStore *costs.Store
+	// statsSource builds the `agent-deck stats` record for GET /api/stats;
+	// nil turns the route's answer into 503.
+	statsSource StatsSource
 	// sessionActivityLoader returns optional recall activity counts for a
 	// session (turns, tool_calls, errors, interrupts, compacts). Defaults to
 	// defaultLoadSessionActivity; injectable for tests.
@@ -94,11 +133,33 @@ type Server struct {
 	// remoteTimelineRunner opens a remote's runner for the remote timeline
 	// route; nil means the configured SSH runner. Tests inject a fake.
 	remoteTimelineRunner func(name string) (remoteTimelineRunner, error)
+	// remoteSessionRunner opens a remote's SSH runner for remote catalog,
+	// session creation, lookup, and web terminal attach; nil means the
+	// configured SSH runner. Tests inject a fake.
+	remoteSessionRunner func(name string) (remoteSessionRunner, error)
+	// statusWorkerStarts is when GET send-status last started each
+	// session's delivery worker (handlers_session_send.go).
+	statusWorkerMu     sync.Mutex
+	statusWorkerStarts map[string]time.Time
 	// remoteTimelineSlots caps in-flight remote timeline reads per remote.
 	remoteTimelineMu    sync.Mutex
 	remoteTimelineSlots map[string]chan struct{}
-	mutationLimiter     *rate.Limiter
-	systemStats         *systemStatsCache
+	// remoteCreateSlots and remoteTerminalSlots cap concurrent remote creates
+	// and live SSH-PTY web terminals per remote.
+	remoteOpMu          sync.Mutex
+	remoteCreateSlots   map[string]chan struct{}
+	remoteTerminalSlots map[string]chan struct{}
+	// terminalWSWG tracks active hijacked terminal WebSocket handlers so
+	// Shutdown can wait for bridge teardown and worker joins before returning.
+	terminalWSWG sync.WaitGroup
+	// wsLimits holds per-server remote terminal WebSocket caps (overridable
+	// per Server instance in tests without mutating package globals).
+	wsLimits        remoteWSLimits
+	mutationLimiter *rate.Limiter
+	systemStats     *systemStatsCache
+	// accountUsage feeds the "accounts" block of /api/system/stats (the web
+	// footer's usage meter). nil leaves the block out; tests inject a fake.
+	accountUsage accountUsageLoader
 
 	// hookStatusLoader returns the latest hook payload for every instance
 	// whose hook file is present on disk. Defaults to defaultLoadHookStatuses
@@ -108,6 +169,8 @@ type Server struct {
 	// annotationLoader returns recall hints/tags per instance for a
 	// profile (snapshot_annotations.go). Injectable for tests; nil disables.
 	annotationLoader annotationLoader
+	// stopLoader reads a session's stored stop (snapshot_stops.go).
+	stopLoader       func(id string) *session.Stop
 	annotationReader *stateDBAnnotationReader
 
 	// assistant serves /mcp, /api/assistant/v1/ and the /connect form
@@ -118,6 +181,27 @@ type Server struct {
 	// streams (see trackInFlight). It is what Idle reports for the
 	// headless self-restart.
 	inFlight atomic.Int64
+
+	// authThrottle locks a device after repeated failed owner auth
+	// (auth_throttle.go).
+	authThrottle *authThrottle
+	// authLockNotice is called when a shared failed-auth lock starts
+	// (SetAuthLockNotice).
+	authLockNotice atomic.Pointer[func(string)]
+
+	// weakTokenProxied is set once a weak owner token was in use while a
+	// request came through a local proxy (weak_token_notice.go).
+	weakTokenProxied atomic.Bool
+
+	// updateInfoLoader reads the local update-check cache for
+	// /api/settings (update.CachedUpdateInfo; never the network).
+	// remoteVersionLoader reads the cached remote versions for
+	// /api/remotes (session.LoadRemoteVersions; never SSH). changelog
+	// overrides the embedded CHANGELOG.md for /api/whats-new. Tests inject
+	// all three.
+	updateInfoLoader    func(current string) (*update.UpdateInfo, error)
+	remoteVersionLoader func() map[string]session.RemoteVersionState
+	changelog           func() string
 }
 
 // NewServer creates a new web server with base routes and middleware.
@@ -144,11 +228,23 @@ func NewServer(cfg Config) *Server {
 		menuSubscribers:       make(map[chan struct{}]struct{}),
 		mutationLimiter:       mutationLimiter,
 		hookStatusLoader:      defaultLoadHookStatuses,
+		stopLoader:            session.LoadStop,
 		sessionActivityLoader: defaultLoadSessionActivity,
 		annotationReader:      &stateDBAnnotationReader{},
+		authThrottle:          newAuthThrottle(),
 		systemStats:           &systemStatsCache{},
+		accountUsage:          defaultAccountUsageLoader(),
+
+		updateInfoLoader:    update.CachedUpdateInfo,
+		remoteVersionLoader: session.LoadRemoteVersions,
+		wsLimits:            defaultRemoteWSLimits(),
 	}
 	s.annotationLoader = s.annotationReader.load
+	s.authThrottle.onSharedLock = s.noteSharedLock
+	if cfg.Token != "" && cfg.SignedInDevicesFile != "" {
+		s.authThrottle.store = &signedInStore{path: cfg.SignedInDevicesFile}
+		s.authThrottle.known = s.authThrottle.store.load()
+	}
 	if s.remoteFleet == nil {
 		s.remoteFleet = session.NewRemoteFleetScanner()
 	}
@@ -158,6 +254,9 @@ func NewServer(cfg Config) *Server {
 		webLog.Warn("push_disabled", slog.String("error", err.Error()))
 	} else {
 		s.push = pushSvc
+		if ps, ok := pushSvc.(*pushService); ok {
+			ps.approvals = s
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -204,21 +303,24 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/groups", s.handleGroupsCollection)
 	mux.HandleFunc("/api/groups/", s.handleGroupByPath)
 	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/whats-new", s.handleWhatsNew)
 	mux.HandleFunc("/api/path-suggestions", s.handlePathSuggestions)
 	mux.HandleFunc("/api/profiles", s.handleProfiles)
 	mux.HandleFunc("/api/push/config", s.handlePushConfig)
 	mux.HandleFunc("/api/push/subscribe", s.handlePushSubscribe)
 	mux.HandleFunc("/api/push/unsubscribe", s.handlePushUnsubscribe)
 	mux.HandleFunc("/api/push/presence", s.handlePushPresence)
+	mux.HandleFunc("/api/push/answer", s.handlePushAnswer)
 	mux.HandleFunc("/events/menu", s.handleMenuEvents)
 	mux.HandleFunc("/events/state", s.handleStateEvents)
 	mux.HandleFunc("/ws/session/", s.handleSessionWS)
+	mux.HandleFunc("/ws/remotes/", s.handleRemoteSessionWS)
 
 	// Feature routes (command center, costs, system, skills, MCPs) register
 	// themselves from their handlers_<feature>.go files; see routes.go.
 	s.mountFeatureRoutes(mux)
 
-	handler := frameProtect(s.allowHosts(s.tokenCookie(s.trackInFlight(withRecover(s.csrfProtect(mux))))))
+	handler := frameProtect(s.allowHosts(s.noteProxiedRequests(s.throttleAuth(s.tokenCookie(s.trackInFlight(withRecover(s.csrfProtect(mux))))))))
 
 	s.httpServer = &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -245,6 +347,54 @@ func (s *Server) Handler() http.Handler {
 // before it serves requests. It is not called when binding fails.
 func (s *Server) SetOnListening(fn func()) {
 	s.onListening = fn
+}
+
+// Listen binds the listen address without serving yet, so a caller can
+// tell the owner where the server is (the /?token= link) only once the port
+// is really its own. Start then serves on that listener; Shutdown closes it
+// when Start never ran. Calling Start without Listen binds as before.
+func (s *Server) Listen() error {
+	if err := s.checkBindSecurity(); err != nil {
+		return err
+	}
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
+	if s.listener != nil {
+		return errors.New("web server already listening")
+	}
+	ln, err := net.Listen("tcp", s.listenAddr())
+	if err != nil {
+		return err
+	}
+	s.listener = ln
+	s.boundAddr = ln.Addr()
+	return nil
+}
+
+// BoundAddr is the address Listen bound: the real IP and port, which can
+// differ from the configured host (net.Listen binds "localhost" to one
+// address only, 127.0.0.1 first). nil before a successful bind.
+func (s *Server) BoundAddr() net.Addr {
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
+	return s.boundAddr
+}
+
+// takeListener returns the listener Listen bound, if any, and forgets it.
+func (s *Server) takeListener() net.Listener {
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
+	ln := s.listener
+	s.listener = nil
+	return ln
+}
+
+// listenAddr is the address to bind (http.Server's default when empty).
+func (s *Server) listenAddr() string {
+	if s.httpServer.Addr == "" {
+		return ":http"
+	}
+	return s.httpServer.Addr
 }
 
 // Start starts the HTTP server and blocks until shutdown or error.
@@ -300,15 +450,20 @@ func (s *Server) Start() error {
 }
 
 // listenAndServe is http.Server.ListenAndServe with the onListening hook
-// between binding and serving.
+// between binding and serving. It serves on the listener Listen bound, if
+// any.
 func (s *Server) listenAndServe() error {
-	addr := s.httpServer.Addr
-	if addr == "" {
-		addr = ":http"
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
+	ln := s.takeListener()
+	if ln == nil {
+		var err error
+		if ln, err = net.Listen("tcp", s.listenAddr()); err != nil {
+			return err
+		}
+		// Start without Listen: record the bound address before serving,
+		// as Listen does, so the Host allowlist knows it (WT5-1).
+		s.listenerMu.Lock()
+		s.boundAddr = ln.Addr()
+		s.listenerMu.Unlock()
 	}
 	if s.onListening != nil {
 		s.onListening()
@@ -361,18 +516,38 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.hookWatcher = nil
 	}
 
-	err := s.httpServer.Shutdown(ctx)
-	if err == nil {
-		return nil
+	// A listener Listen bound but Start never served: http.Server does not
+	// know it, so close it here.
+	if ln := s.takeListener(); ln != nil {
+		_ = ln.Close()
 	}
 
-	// Long-lived connections may still block graceful shutdown. Force close
-	// as a fallback so Ctrl+C exits promptly.
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		if closeErr := s.httpServer.Close(); closeErr == nil {
-			return nil
-		} else {
-			return fmt.Errorf("graceful shutdown timed out and force close failed: %w", closeErr)
+	err := s.httpServer.Shutdown(ctx)
+	if err != nil {
+		// Long-lived connections may still block graceful shutdown. Force close
+		// as a fallback so Ctrl+C exits promptly.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if closeErr := s.httpServer.Close(); closeErr != nil {
+				return fmt.Errorf("graceful shutdown timed out and force close failed: %w", closeErr)
+			}
+			err = nil
+		}
+	}
+
+	// http.Server.Shutdown does not track hijacked WebSocket connections.
+	// cancelBase above signaled active terminal handlers to close; join them
+	// here (bounded by ctx) so bridge cleanup and worker goroutines finish
+	// before Shutdown returns (AGENTS.md rule 4).
+	wsDone := make(chan struct{})
+	go func() {
+		s.terminalWSWG.Wait()
+		close(wsDone)
+	}()
+	select {
+	case <-wsDone:
+	case <-ctx.Done():
+		if err == nil {
+			err = ctx.Err()
 		}
 	}
 
@@ -406,12 +581,6 @@ func (s *Server) trackInFlight(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// InFlightRequests is the number of requests currently inside a handler,
-// event streams excluded.
-func (s *Server) InFlightRequests() int64 {
-	return s.inFlight.Load()
 }
 
 // Idle reports whether no request (event streams excluded) is being
@@ -482,6 +651,11 @@ func (s *Server) HasMutator() bool {
 }
 
 func (s *Server) notifyMenuChanged() {
+	// A restore may preserve timestamps. Honor the watcher before waking
+	// subscribers, even if the next stat would reuse the old names.
+	hookListing.Invalidate()
+	conductorListing.Invalidate()
+
 	// Clear the fallback cache before a subscriber loads the changed menu.
 	// Headless mode has no TUI publisher, so the next load reads storage.
 	if mmd, ok := s.menuData.(*MemoryMenuData); ok {
@@ -498,9 +672,10 @@ func (s *Server) notifyMenuChanged() {
 	s.menuSubscribersMu.Unlock()
 }
 
-// checkMutationsAllowed writes a 403 response and returns false when web mutations are disabled.
+// checkMutationsAllowed writes a 403 response and returns false when the
+// server is read-only or web mutations are disabled.
 func (s *Server) checkMutationsAllowed(w http.ResponseWriter) bool {
-	if !s.cfg.WebMutations {
+	if s.cfg.ReadOnly || !s.cfg.WebMutations {
 		writeAPIError(w, http.StatusForbidden, ErrCodeForbidden, "web mutations are disabled")
 		return false
 	}

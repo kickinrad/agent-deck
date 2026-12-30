@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // overlayDropdown paints `overlay` on top of `base` starting at the given
@@ -184,6 +186,12 @@ type NewDialog struct {
 	height                int
 	visible               bool
 	presetCommands        []string
+	presetLabels          []string // Resolved at dialog open and when the tool list changes.
+	cursorLabel           string   // Last detected local Cursor entrypoint.
+	toolProbeGeneration   uint64
+	cancelToolProbe       context.CancelFunc
+	pendingToolDefault    bool // Discovery may update the automatic tool choice.
+	keepCommandOnShow     bool // The form created a session: keep its command for the next opening.
 	commandCursor         int
 	parentGroupPath       string
 	parentGroupName       string
@@ -230,7 +238,9 @@ type NewDialog struct {
 	showRecentPicker    bool
 	recentSnapshot      *dialogSnapshot // saved state to restore on Esc
 	// Conducting parent selector.
+	accountSessions   []*session.Instance // local sessions supplying account block evidence
 	conductorSessions []*session.Instance // nil when no conductors; populated by ShowInGroup
+	conductorLabels   []conductorLabel    // conductorSessions' names and paths, captured at open
 	conductorCursor   int                 // 0 = "None", 1..N index into conductorSessions
 
 	// enterAdvances mirrors config.toml [ui] new_session_enter_advances (PR
@@ -399,7 +409,8 @@ func isBareFieldLabel(line string) bool {
 type dialogSnapshot struct {
 	name               string
 	path               string
-	commandCursor      int
+	command            string
+	pendingToolDefault bool
 	commandInput       string
 	modelInput         string
 	reasoningEffort    string
@@ -436,7 +447,7 @@ func displayCommandPreset(cmd string) string {
 // flag off FilterVisibleToolNames is a no-op, so the list is byte-identical to
 // before.
 func buildPresetCommands() []string {
-	presets := []string{"", "claude", "gemini", "opencode", "opencode2", "codex", "pi", "copilot", "crush", "muse", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi"}
+	presets := []string{"", "claude", "gemini", "opencode", "opencode2", "codex", "pi", "copilot", "crush", "muse", "cursor", "hermes", "deepseek", "omp", "antigravity", "kimi", "devin"}
 	if customTools := session.GetCustomToolNames(); len(customTools) > 0 {
 		presets = append(presets, customTools...)
 	}
@@ -449,7 +460,12 @@ func (d *NewDialog) RefreshPresetCommands() {
 		return
 	}
 	prev := d.GetSelectedCommand()
+	d.stopToolProbe()
+	d.toolInstalled = nil
 	d.presetCommands = buildPresetCommands()
+	if d.visible {
+		d.presetLabels = toolPillLabelsWithCursor(d.presetCommands, d.cursorLabel)
+	}
 	d.commandCursor = 0
 	for i, cmd := range d.presetCommands {
 		if cmd == prev {
@@ -506,13 +522,13 @@ func buildInheritedSettings(docker session.DockerSettings) []settingDisplay {
 // NewNewDialog creates a new NewDialog instance
 func NewNewDialog() *NewDialog {
 	// Create name input
-	nameInput := textinput.New()
+	nameInput := newTextInput()
 	nameInput.Placeholder = "session-name"
 	nameInput.Focus()
 	nameInput.CharLimit = MaxNameLength
 
 	// Create path input
-	pathInput := textinput.New()
+	pathInput := newTextInput()
 	pathInput.Placeholder = "~/project/path"
 	pathInput.CharLimit = 256
 	pathInput.ShowSuggestions = false // we use our own dropdown with filtering
@@ -524,17 +540,17 @@ func NewNewDialog() *NewDialog {
 	}
 
 	// Create command input
-	commandInput := textinput.New()
+	commandInput := newTextInput()
 	commandInput.Placeholder = "custom command"
 	commandInput.CharLimit = 100
 
 	// Optional per-session model/version override for supported tools.
-	modelInput := textinput.New()
+	modelInput := newTextInput()
 	modelInput.Placeholder = "tool default"
 	modelInput.CharLimit = 128
 
 	// Create branch input for worktree
-	branchInput := textinput.New()
+	branchInput := newTextInput()
 	branchInput.Placeholder = "feature/branch-name"
 	branchInput.CharLimit = 100
 
@@ -566,9 +582,15 @@ func NewNewDialog() *NewDialog {
 	return dlg
 }
 
-// ShowInGroup shows the dialog with a pre-selected parent group and optional default path.
+// ShowInGroup shows the local dialog with a pre-selected parent group and optional default path.
 // conductors is the list of active conductor sessions available as parent options.
 func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conductors []*session.Instance, suggestedParentID string) {
+	d.showInGroup(groupPath, groupName, defaultPath, conductors, suggestedParentID)
+	d.presetLabels = toolPillLabels(d.presetCommands)
+}
+
+func (d *NewDialog) showInGroup(groupPath, groupName, defaultPath string, conductors []*session.Instance, suggestedParentID string) {
+	d.stopToolProbe()
 	d.restoreLocalPresets()
 	d.remoteTarget = false
 	d.moreOptions = false
@@ -586,6 +608,10 @@ func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conduc
 	d.focusIndex = 0
 	d.validationErr = ""
 	d.nameInput.SetValue("")
+	if !d.keepCommandOnShow {
+		d.commandInput.SetValue("") // a cancelled form leaves nothing behind
+	}
+	d.keepCommandOnShow = false
 	d.nameInput.Focus()
 	d.suggestionNavigated = false // reset on show
 	d.pathSuggestionCursor = 0    // reset cursor too
@@ -599,7 +625,9 @@ func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conduc
 	d.pathCycler.Reset()       // clear stale autocomplete matches from previous show
 	d.showRecentPicker = false // reset recent picker
 	d.recentSessionCursor = 0
+	d.recentSnapshot = nil
 	d.conductorSessions = conductors
+	d.conductorLabels = captureConductorLabels(conductors, true)
 	d.conductorCursor = 0
 	for i, c := range conductors {
 		if c.ID == suggestedParentID {
@@ -675,7 +703,7 @@ func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conduc
 		// opening recomputes it from config, so a one-off pick still never
 		// reaches the next opening; a group or suggested conductor parent
 		// with its own config_dir keeps the dialog on inherit.
-		d.claudeOptions.SetAccount(session.DefaultAccountForNewSession(userConfig, groupPath, d.selectedConductor()))
+		d.prefillAccount(userConfig, groupPath)
 		d.sandboxEnabled = userConfig.Docker.DefaultEnabled
 		d.worktreeEnabled = userConfig.Worktree.DefaultEnabled
 		if d.worktreeEnabled {
@@ -687,9 +715,7 @@ func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conduc
 		// [claude].default_model aren't forced to switch off Sonnet on every
 		// new session. Overrides the empty value set above; left empty when
 		// no default is configured.
-		if dm := preselectDefaultModel(userConfig, d.GetSelectedCommand()); dm != "" {
-			d.modelInput.SetValue(modelDisplayName(d.GetSelectedCommand(), dm))
-		}
+		d.setDefaultModel(userConfig, d.GetSelectedCommand())
 	}
 	d.branchInput.Placeholder = d.branchPrefix + "branch-name"
 	// A worktree on by default with an empty name takes its branch from the
@@ -698,6 +724,10 @@ func (d *NewDialog) ShowInGroup(groupPath, groupName, defaultPath string, conduc
 		d.autoBranchFromName()
 	}
 	d.rebuildFocusTargets()
+}
+
+func (d *NewDialog) setDefaultModel(cfg *session.UserConfig, tool string) {
+	d.modelInput.SetValue(modelDisplayName(tool, preselectDefaultModel(cfg, tool)))
 }
 
 // restoreLocalPresets puts the local tool row back after a remote opening
@@ -711,11 +741,20 @@ func (d *NewDialog) restoreLocalPresets() {
 	d.remoteTarget = false
 }
 
+// KeepCommandForNextOpen keeps the command field for the next opening, as
+// before: call it when the form created a session, right before it is hidden.
+// A cancelled form does not call it, so its command is cleared.
+func (d *NewDialog) KeepCommandForNextOpen() {
+	d.keepCommandOnShow = true
+}
+
 // SetDefaultTool sets the pre-selected command based on tool name
 // Call this before Show/ShowInGroup to apply user's preferred default
 func (d *NewDialog) SetDefaultTool(tool string) {
+	d.pendingToolDefault = false
 	if tool == "" || tool == "shell" {
-		d.commandCursor = d.shellIndex() // Default to shell
+		d.commandCursor = d.shellIndex()
+		d.updateToolOptions()
 		return
 	}
 
@@ -734,7 +773,7 @@ func (d *NewDialog) SetDefaultTool(tool string) {
 }
 
 // shellIndex is the plain shell's slot in the tool row (0 when absent); the
-// row is reordered by RefreshInstalledTools, so it is not always first.
+// row is reordered after tool discovery, so it is not always first.
 func (d *NewDialog) shellIndex() int {
 	for i, cmd := range d.presetCommands {
 		if cmd == "" {
@@ -759,8 +798,11 @@ func (d *NewDialog) SetParentGroupOverride(path, name string) {
 	d.parentGroupName = name
 }
 
+// effectiveDialogWidth is the box's .Width(): newDialogPreferredOuterWidth
+// up to 80 columns, growing on a wider terminal (scaledDialogWidth) so a long
+// project path fits its field, and shrunk on a narrow one.
 func (d *NewDialog) effectiveDialogWidth() int {
-	w := newDialogPreferredOuterWidth
+	w := scaledDialogWidth(newDialogPreferredOuterWidth, dialogMaxWidth, d.width)
 	if d.remoteCatalog != nil && d.remoteCatalog.Legacy {
 		w = max(w, len(legacyRemoteCreationNotice)+10)
 	}
@@ -785,11 +827,11 @@ func (d *NewDialog) syncInputWidths() {
 	// less so the field bar (prompt, text, cursor cell; renderFieldBar)
 	// ends inside the box instead of wrapping.
 	inline := max(newDialogInputMinWidth/2, iw-(newDialogInlineIndent-2)-1)
-	d.nameInput.Width = inline
-	d.pathInput.Width = inline
-	d.commandInput.Width = iw
-	d.modelInput.Width = iw
-	d.branchInput.Width = iw
+	setTextInputWidth(&d.nameInput, inline)
+	setTextInputWidth(&d.pathInput, inline)
+	setTextInputWidth(&d.commandInput, iw)
+	setTextInputWidth(&d.modelInput, iw)
+	setTextInputWidth(&d.branchInput, iw)
 }
 
 // SetSize sets the dialog dimensions
@@ -970,6 +1012,7 @@ func (d *NewDialog) ApplyHighlightedModelSuggestion() {
 	if d.modelSuggestionActive && d.modelSuggestionCursor > 0 {
 		suggestionIdx := d.modelSuggestionCursor - 1
 		if suggestionIdx < len(d.modelSuggestions) {
+			d.pendingToolDefault = false
 			d.modelInput.SetValue(modelDisplayName(d.GetSelectedCommand(), d.modelSuggestions[suggestionIdx]))
 			d.modelInput.SetCursor(len(d.modelInput.Value()))
 			d.dropUnsupportedReasoningEffort()
@@ -1013,7 +1056,8 @@ func (d *NewDialog) saveSnapshot() *dialogSnapshot {
 	return &dialogSnapshot{
 		name:               d.nameInput.Value(),
 		path:               d.pathInput.Value(),
-		commandCursor:      d.commandCursor,
+		command:            d.GetSelectedCommand(),
+		pendingToolDefault: d.pendingToolDefault,
 		commandInput:       d.commandInput.Value(),
 		modelInput:         d.modelInput.Value(),
 		reasoningEffort:    d.reasoningEffort,
@@ -1037,7 +1081,7 @@ func (d *NewDialog) saveSnapshot() *dialogSnapshot {
 func (d *NewDialog) restoreSnapshot(s *dialogSnapshot) {
 	d.nameInput.SetValue(s.name)
 	d.pathInput.SetValue(s.path)
-	d.commandCursor = s.commandCursor
+	d.SetDefaultTool(s.command)
 	d.commandInput.SetValue(s.commandInput)
 	d.modelInput.SetValue(s.modelInput)
 	d.reasoningEffort = s.reasoningEffort
@@ -1060,15 +1104,21 @@ func (d *NewDialog) restoreSnapshot(s *dialogSnapshot) {
 	d.conductorCursor = s.conductorCursor
 	d.updateToolOptions()
 	d.rebuildFocusTargets()
+	d.pendingToolDefault = s.pendingToolDefault
+	if d.cancelToolProbe == nil {
+		// Discovery may have finished while the recent session was previewed.
+		d.applyAutomaticToolDefault()
+	}
 }
 
 // previewRecentSession pre-fills the dialog from a recent session row (keeps picker open).
 func (d *NewDialog) previewRecentSession(rs *statedb.RecentSessionRow) {
+	d.pendingToolDefault = false
 	d.nameInput.SetValue(rs.Title)
 	d.pathInput.SetValue(rs.ProjectPath)
 
 	// Default to shell/custom command mode.
-	d.commandCursor = 0
+	d.commandCursor = d.shellIndex()
 	d.commandInput.SetValue("")
 	d.modelInput.SetValue("")
 
@@ -1086,7 +1136,7 @@ func (d *NewDialog) previewRecentSession(rs *statedb.RecentSessionRow) {
 		}
 		// If the saved tool no longer exists, fall back to shell/custom command.
 		if !matched {
-			d.commandCursor = 0
+			d.commandCursor = d.shellIndex()
 			d.commandInput.SetValue(strings.TrimSpace(rs.Command))
 		}
 	}
@@ -1260,10 +1310,12 @@ func (d *NewDialog) Show() {
 
 // Hide hides the dialog
 func (d *NewDialog) Hide() {
+	d.stopToolProbe()
 	d.visible = false
 	if d.localPresetCommands != nil {
 		d.presetCommands = d.localPresetCommands
 		d.localPresetCommands = nil
+		d.presetLabels = nil
 		d.commandCursor = 0
 	}
 	d.remoteTarget = false
@@ -1574,6 +1626,7 @@ func (d *NewDialog) cycleReasoningEffort(delta int) {
 	}
 	idx = (idx + delta + len(choices)) % len(choices)
 	d.reasoningEffort = choices[idx]
+	d.pendingToolDefault = false
 }
 
 func (d *NewDialog) updateModelPlaceholder() {
@@ -1690,10 +1743,12 @@ func (d *NewDialog) ResetRemoteDefaults() {
 	d.validationErr = "Loading remote creation options..."
 	d.localPresetCommands = append([]string(nil), d.presetCommands...)
 	d.presetCommands = nil
+	d.presetLabels = nil
 	d.commandCursor = 0
 	d.inheritedSettings = nil
 	d.inheritedExpanded = false
 	d.conductorSessions = nil
+	d.conductorLabels = nil
 	d.conductorCursor = 0
 	d.modelSuggestions = nil
 	d.worktreeEnabled = false
@@ -1977,7 +2032,7 @@ func (d *NewDialog) validate() (string, focusTarget) {
 				_, projectPath, _ := d.GetValues()
 				group = session.GroupPathForProject(projectPath)
 			}
-			if _, accErr := session.ResolveNewSessionAccount(cfg, d.presetCommands[d.commandCursor], group, d.selectedConductor()); accErr != nil {
+			if _, accErr := session.ResolveNewSessionAccount(cfg, d.presetCommands[d.commandCursor], group, d.selectedConductor(), d.accountSessions...); accErr != nil {
 				return accErr.Error(), focusName
 			}
 		}
@@ -2223,6 +2278,8 @@ func (d *NewDialog) updateFocus() {
 		d.branchInput.Focus()
 	case focusOptions:
 		if d.toolOptions != nil {
+			// Keep the current agent while its options panel is in use.
+			d.pendingToolDefault = false
 			d.toolOptions.Focus()
 		}
 	}
@@ -2653,7 +2710,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 			d.moveFocus(-1)
 			return d, nil
 
-		case "ctrl+w":
+		case "ctrl+w", "alt+backspace":
 			// Path-aware backward word delete: stop at '/', not just whitespace.
 			// Default bubbles textinput behaviour wipes the entire field for
 			// path values that contain no spaces. Issue #896.
@@ -2841,6 +2898,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 				if len(d.presetCommands) == 0 {
 					return d, nil
 				}
+				d.pendingToolDefault = false
 				d.commandCursor--
 				if d.commandCursor < 0 {
 					d.commandCursor = len(d.presetCommands) - 1
@@ -2871,6 +2929,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 				if len(d.presetCommands) == 0 {
 					return d, nil
 				}
+				d.pendingToolDefault = false
 				d.commandCursor = (d.commandCursor + 1) % len(d.presetCommands)
 				d.modelInput.SetValue("")
 				d.updateToolOptions()
@@ -2973,6 +3032,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 			if !d.isTextInputFocused() {
 				selectedCmd := d.GetSelectedCommand()
 				if cur == focusCommand && (selectedCmd == "gemini" || selectedCmd == "codex" || selectedCmd == "hermes" || selectedCmd == "kimi") && d.toolOptions != nil {
+					d.pendingToolDefault = false
 					d.toolOptions.Update(msg)
 					return d, nil
 				}
@@ -2999,6 +3059,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 			}
 			if cur == focusHooks {
 				d.hooksTicked = !d.hooksTicked
+				d.pendingToolDefault = false
 				return d, nil
 			}
 			if cur == focusMore {
@@ -3074,6 +3135,7 @@ func (d *NewDialog) Update(msg tea.Msg) (*NewDialog, tea.Cmd) {
 		oldValue := d.modelInput.Value()
 		d.modelInput, cmd = d.modelInput.Update(msg)
 		if d.modelInput.Value() != oldValue {
+			d.pendingToolDefault = false
 			d.modelSuggestionActive = false
 			d.modelSuggestionHidden = false
 			d.modelSuggestionCursor = 0
@@ -3169,16 +3231,21 @@ func (d *NewDialog) renderCommandSection(content *strings.Builder, cur focusTarg
 	innerWidth := dialogWidth - 8 // Padding(2,4) → 4 columns each side.
 	indent := strings.Repeat(" ", newDialogInlineIndent)
 	var missing []bool
-	if d.toolInstalled != nil {
+	anyMissing := false
+	if d.hasLocalToolAvailability() {
 		missing = make([]bool, len(d.presetCommands))
 		for i, cmd := range d.presetCommands {
 			missing[i] = !d.toolIsInstalled(cmd)
+			anyMissing = anyMissing || missing[i]
 		}
 	}
-	pills := renderToolPillsMarked(toolPillLabels(d.presetCommands), d.commandCursor, missing, indent, innerWidth)
+	pills := renderToolPillsMarked(d.presetLabels, d.commandCursor, missing, indent, innerWidth)
 	content.WriteString(label + strings.TrimPrefix(pills, indent))
 	content.WriteString("\n")
-	if d.anyToolMissing() {
+	if d.awaitingFirstToolDefault() && d.validationErr != checkingInstalledAgents {
+		dim := lipgloss.NewStyle().Foreground(ColorComment)
+		content.WriteString(indent + "  " + dim.Render(checkingInstalledAgents) + "\n")
+	} else if anyMissing {
 		dim := lipgloss.NewStyle().Foreground(ColorComment)
 		content.WriteString(indent + "  " + dim.Render("←→ change   grey = not installed"))
 		content.WriteString("\n")
@@ -3437,7 +3504,7 @@ func (d *NewDialog) View() string {
 	content.WriteString(titleStyle.Render(title))
 	content.WriteString("\n")
 	groupInfoStyle := lipgloss.NewStyle().Foreground(ColorPurple) // Purple for group context
-	content.WriteString(groupInfoStyle.Render("  in group: " + d.parentGroupName))
+	content.WriteString(groupInfoStyle.Render("  in group: " + termtext.CleanField(d.parentGroupName)))
 	content.WriteString("\n")
 
 	if d.remoteCatalog != nil && d.remoteCatalog.Legacy {
@@ -3493,7 +3560,7 @@ func (d *NewDialog) View() string {
 			if toolLabel == "" {
 				toolLabel = "shell"
 			}
-			entry := fmt.Sprintf("%s  (%s @ %s)", rs.Title, toolLabel, shortPath)
+			entry := termtext.CleanField(fmt.Sprintf("%s  (%s @ %s)", rs.Title, toolLabel, shortPath))
 
 			if i == d.recentSessionCursor {
 				content.WriteString(pickerSelectedStyle.Render("  ▶ " + entry))
@@ -3672,9 +3739,9 @@ func (d *NewDialog) View() string {
 		}
 		items := make([]conductorItem, 0, len(d.conductorSessions)+1)
 		items = append(items, conductorItem{label: "None", idx: 0})
-		for i, inst := range d.conductorSessions {
-			name := conductorDisplayName(inst)
-			shortPath := inst.ProjectPath
+		for i, cl := range conductorLabelsFor(d.conductorSessions, &d.conductorLabels) {
+			name := termtext.CleanField(cl.name)
+			shortPath := termtext.CleanField(cl.path)
 			if home, err := os.UserHomeDir(); err == nil {
 				shortPath = strings.Replace(shortPath, home, "~", 1)
 			}
@@ -3977,9 +4044,10 @@ func renderSurfaceBox(style lipgloss.Style, content string) string {
 
 // renderSuggestionsDropdown renders the path suggestions as a standalone block
 // for overlay positioning. Returns empty string if no suggestions to show.
-// dropdownMenuBg returns a slightly elevated background color for floating menus.
+// dropdownMenuBg returns a slightly elevated background color for floating
+// menus and input fields: one step off Surface toward Text (see colorDropdownBg).
 func dropdownMenuBg() lipgloss.Color {
-	return ColorMenuBg
+	return colorDropdownBg
 }
 
 func (d *NewDialog) renderSuggestionsDropdown() string {
@@ -4288,10 +4356,10 @@ func (d *NewDialog) GetParentSessionID() string {
 
 // GetParentProjectPath returns the selected conductor's project path, or "".
 func (d *NewDialog) GetParentProjectPath() string {
-	if d.conductorCursor == 0 || len(d.conductorSessions) == 0 {
+	if d.conductorCursor == 0 || d.conductorCursor > len(d.conductorSessions) {
 		return ""
 	}
-	return d.conductorSessions[d.conductorCursor-1].ProjectPath
+	return conductorParentPath(d.conductorSessions[d.conductorCursor-1])
 }
 
 // reapplyDefaultAccount re-runs the #2895 default after the Parent row
@@ -4306,7 +4374,13 @@ func (d *NewDialog) reapplyDefaultAccount() {
 	if err != nil || userConfig == nil {
 		return
 	}
-	d.claudeOptions.SetAccount(session.DefaultAccountForNewSession(userConfig, d.parentGroupPath, d.selectedConductor()))
+	d.prefillAccount(userConfig, d.parentGroupPath)
+}
+
+func (d *NewDialog) prefillAccount(cfg *session.UserConfig, group string) {
+	account, note := session.NewSessionAccountChoice(cfg, group, d.selectedConductor(), d.accountSessions)
+	d.claudeOptions.SetAccount(account)
+	d.claudeOptions.autoNote = note
 }
 
 // selectedConductor returns the selected conductor parent, or nil.
@@ -4364,6 +4438,7 @@ func (d *NewDialog) SetRemoteCreationCatalog(catalog *session.RemoteCreationCata
 			d.presetCommands = append(d.presetCommands, tool.Name)
 		}
 	}
+	d.presetLabels = toolPillLabels(d.presetCommands)
 	d.commandCursor = 0
 	d.SetDefaultTool(catalog.DefaultTool)
 	// The model field is deliberately left as PrepareForRemoteTarget cleared
@@ -4376,8 +4451,10 @@ func (d *NewDialog) SetRemoteCreationCatalog(catalog *session.RemoteCreationCata
 	d.SetRemoteAccounts(catalog.Accounts)
 	d.SetRemoteMCPs(catalog.MCPs)
 	d.conductorSessions = nil
+	d.conductorLabels = nil
 	for _, parent := range catalog.Conductors {
 		d.conductorSessions = append(d.conductorSessions, &session.Instance{ID: parent.ID, Title: parent.Title})
+		d.conductorLabels = append(d.conductorLabels, conductorLabel{name: parent.Title})
 	}
 	d.validationErr = ""
 	d.updateToolOptions()
@@ -4391,3 +4468,18 @@ func (d *NewDialog) customCommandSelected() bool {
 
 // SetRemoteName labels the owning host of a remote creation dialog.
 func (d *NewDialog) SetRemoteName(name string) { d.remoteName = name }
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this NewDialog keeps, after a live theme switch.
+func (d *NewDialog) restylePlaceholders() {
+	if d == nil {
+		return
+	}
+	restyleTextInput(&d.nameInput)
+	restyleTextInput(&d.pathInput)
+	restyleTextInput(&d.commandInput)
+	restyleTextInput(&d.modelInput)
+	restyleTextInput(&d.branchInput)
+	d.claudeOptions.restylePlaceholders()
+	d.ompOptions.restylePlaceholders()
+}

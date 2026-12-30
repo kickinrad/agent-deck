@@ -1,1 +1,6 @@
-Usage: agent-deck costs sync [--reprice]
+Usage: agent-deck costs sync [--days N] [--reprice]
+
+Reads the Claude transcripts of every config dir (~/.claude, ~/.claude-<slot>,
+configured account slots) and records input, output, cache read and cache write
+tokens per message, model, session, project and account. Read-only on transcripts.
+Codex and Antigravity deck sessions are read from their own transcripts.

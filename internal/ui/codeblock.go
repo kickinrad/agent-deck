@@ -229,8 +229,9 @@ func (d *CodeBlockDialog) View() string {
 	// 2 cols) can never exceed the screen — that would wrap the whole dialog and
 	// break the one-row-per-block height accounting (#1412, Codex review). The
 	// shared helper folds in the last-resort narrow-terminal cap this dialog used
-	// to apply by hand.
-	dialogWidth := fitDialogWidth(60, 36, d.width)
+	// to apply by hand. Past 80 columns the box grows (scaledDialogWidth) so
+	// longer first lines of code show before the cut.
+	dialogWidth := fitDialogWidth(scaledDialogWidth(60, dialogMaxWidth, d.width), 36, d.width)
 
 	// innerWidth is the content width INSIDE DialogBoxStyle's Padding(1,2):
 	// dialogWidth minus 2 columns of padding on each side. EVERY rendered row is
@@ -376,7 +377,7 @@ func (h *Home) copyCodeBlock(block CodeBlock, sessionTitle string) tea.Cmd {
 // picker for the user to choose. It is the entry point for the #1412 `Y`
 // hotkey. sessionContent is injected so the core is testable without tmux.
 func (h *Home) startCodeBlockCopy(inst *session.Instance) tea.Cmd {
-	content, err := getSessionContent(inst)
+	content, err := getSessionContent(inst, h.snapshotInstances())
 	if err != nil {
 		h.setError(fmt.Errorf("no output to extract code from: %w", err))
 		return nil
@@ -387,10 +388,10 @@ func (h *Home) startCodeBlockCopy(inst *session.Instance) tea.Cmd {
 		h.setError(fmt.Errorf("no code blocks found in this session's output"))
 		return nil
 	case 1:
-		return h.copyCodeBlock(blocks[0], inst.Title)
+		return h.copyCodeBlock(blocks[0], h.sessionTitle(inst))
 	default:
 		h.codeBlockDialog.SetSize(h.width, h.height)
-		h.codeBlockDialog.Show(inst.Title, blocks)
+		h.codeBlockDialog.Show(h.sessionTitle(inst), blocks)
 		return nil
 	}
 }

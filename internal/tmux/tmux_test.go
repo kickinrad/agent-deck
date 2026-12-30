@@ -808,6 +808,75 @@ func TestAntigravityReadyRejectsMenuUnderStaleComposer(t *testing.T) {
 	}
 }
 
+// Running timers and crons are listed between the composer and the footer,
+// closed by a second rule. The pane is as idle (or busy) as it is without them:
+// a queued send to a session with a timer used to wait out its whole readiness
+// budget because the idle composer never matched.
+func TestAntigravityTaskRows(t *testing.T) {
+	const (
+		rule   = "──────────────────────────────\n"
+		frame  = rule + ">\n" + rule
+		ready  = "? for shortcuts          auto · Gemini Neon · high · 3 task(s) · /tasks\n"
+		busy   = "esc to cancel            auto · Gemini Neon · high · 3 task(s) · /tasks\n"
+		queued = "? for shortcuts · Press up to edit queued messages\n"
+		timer  = "  ● [16:57:58] 25m timer running\n"
+		cron   = "  ● [19:15:46] cron (7 10 26 12 *) running\n"
+		// The same cron row in a narrow pane.
+		wrapped = "  ● [19:15:46] cron (7 10\n  26 12 *)\nrunning\n"
+		trust   = "Trust this folder?\n> Yes\n  No\n"
+		login   = "Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project\n"
+	)
+	tasks := timer + timer + cron
+	for _, tt := range []struct {
+		name, pane  string
+		busy, ready bool
+	}{
+		{"no task rows", "reply text\n" + frame + ready, false, true},
+		{"one task row", frame + timer + rule + ready, false, true},
+		{"three task rows, live layout", "reply text\n" + frame + tasks + rule + ready + "\n\n", false, true},
+		{"eight task rows", frame + strings.Repeat(timer, 8) + rule + ready, false, true},
+		{"wrapped task row", frame + timer + wrapped + rule + ready, false, true},
+		{"wrapped with a hanging indent", frame + "  ● [19:15:46] cron (7 10\n    26 12 *) running\n" + rule + ready, false, true},
+		{"wrapped rows only", frame + strings.Repeat(wrapped, 3) + rule + ready, false, true},
+		{"draft above task rows", rule + "> first line\n  second line\n" + rule + tasks + rule + ready, false, true},
+
+		{"busy with task rows", frame + tasks + rule + busy, true, false},
+		{"busy with wrapped task rows", frame + wrapped + rule + busy, true, false},
+		{"queued input in the footer", frame + tasks + rule + queued, true, false},
+		{"queued input in the composer", rule + "> Press up to edit queued messages\n" + rule + tasks + rule + ready, true, false},
+		{"old busy frame above an idle one", frame + tasks + rule + busy + frame + tasks + rule + ready, false, true},
+		{"old idle frame above a busy one", frame + tasks + rule + ready + frame + tasks + rule + busy, true, false},
+
+		{"trust menu under a stale frame", frame + tasks + rule + ready + trust, false, false},
+		{"login menu under a stale frame", frame + tasks + rule + ready + login, false, false},
+		{"trust menu over the footer", frame + tasks + trust, false, false},
+		{"trust menu inside the task block", frame + tasks + trust + rule + ready, false, false},
+		{"login menu inside the task block", frame + tasks + login + rule + ready, false, false},
+		{"menu with a glyph cursor inside the block", frame + timer + "Trust this folder?\n❯ Yes\n  No\n" + rule + ready, false, false},
+		{"numbered menu inside the block", frame + timer + "Select login method:\n  1. Google OAuth\n  2. Use a Google Cloud project\n" + rule + ready, false, false},
+		{"numbered menu ending in running inside the block", frame + timer + "Stop the timer?\n  1. Stop it\n  2. Keep it running\n" + rule + ready, false, false},
+		{"hours and minutes", frame + "  ● [16:57:58] 1h30m timer running\n" + rule + ready, false, true},
+		{"newer output below a stale frame", frame + tasks + rule + ready + "one\ntwo\nthree\nfour\n", false, false},
+		{"unclosed task block", frame + tasks + ready, false, false},
+		{"rows that are not tasks", frame + "  some other output\n" + rule + ready, false, false},
+		{"blank line in the block", frame + timer + "\n" + cron + rule + ready, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NewPromptDetector("antigravity").HasPrompt(tt.pane); got != tt.ready {
+				t.Errorf("HasPrompt = %v, want %v", got, tt.ready)
+			}
+			if got := AntigravityComposerAtBottom(tt.pane); got != (tt.ready || tt.busy) {
+				t.Errorf("AntigravityComposerAtBottom = %v, want %v", got, tt.ready || tt.busy)
+			}
+			s := NewSession("antigravity-task-rows", t.TempDir())
+			s.Command = "agy"
+			if got := s.hasBusyIndicator(tt.pane); got != tt.busy {
+				t.Errorf("busy = %v, want %v", got, tt.busy)
+			}
+		})
+	}
+}
+
 func TestDetectToolFromCommand(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -2313,23 +2382,6 @@ func TestGetWindowActivity(t *testing.T) {
 	assert.True(t, ts <= now+1, "timestamp should not be in the future")
 }
 
-// TestIsSustainedActivity verifies spike detection logic
-func TestIsSustainedActivity(t *testing.T) {
-	skipIfNoTmuxServer(t)
-	sess := NewSession("sustained-test", t.TempDir())
-	err := sess.Start("")
-	assert.NoError(t, err)
-	defer func() { _ = sess.Kill() }()
-	time.Sleep(100 * time.Millisecond)
-
-	// Without continuous output, should return false (spike)
-	// This is an integration test - we can't guarantee the result
-	// but we can verify the method doesn't error/panic
-	result := sess.isSustainedActivity()
-	t.Logf("isSustainedActivity result: %v", result)
-	// Idle session should NOT show sustained activity (status bar updates are spikes)
-}
-
 // TestSpikeDetectionWindowStaysGreen verifies that during spike detection window,
 // status stays GREEN instead of falling through to YELLOW.
 // This is the fix for the yellow spike bug during active sessions.
@@ -2645,49 +2697,6 @@ func TestSession_SetsUpActivityMonitoring(t *testing.T) {
 // Notification Bar tmux Helper Functions Tests (Task 2)
 // =============================================================================
 
-func TestSetStatusLeft(t *testing.T) {
-	skipIfNoTmuxServer(t)
-
-	// Create a test session
-	sessionName := "agentdeck_test_notification_" + fmt.Sprintf("%d", time.Now().UnixNano())
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", sessionName)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Failed to create test session: %v", err)
-	}
-	defer func() {
-		_ = exec.Command("tmux", "kill-session", "-t", sessionName).Run()
-	}()
-
-	// Test setting status-left
-	err := SetStatusLeft(sessionName, "⚡ [1] test")
-	assert.NoError(t, err)
-
-	// Verify it was set
-	out, err := exec.Command("tmux", "show-option", "-t", sessionName, "-v", "status-left").Output()
-	assert.NoError(t, err)
-	assert.Contains(t, string(out), "⚡ [1] test")
-}
-
-func TestClearStatusLeft(t *testing.T) {
-	skipIfNoTmuxServer(t)
-
-	sessionName := "agentdeck_test_notification_" + fmt.Sprintf("%d", time.Now().UnixNano())
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", sessionName)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Failed to create test session: %v", err)
-	}
-	defer func() {
-		_ = exec.Command("tmux", "kill-session", "-t", sessionName).Run()
-	}()
-
-	// Set then clear
-	err := SetStatusLeft(sessionName, "⚡ [1] test")
-	assert.NoError(t, err)
-
-	err = ClearStatusLeft(sessionName)
-	assert.NoError(t, err)
-}
-
 func TestBindUnbindKey(t *testing.T) {
 	skipIfNoTmuxServer(t)
 
@@ -2704,22 +2713,6 @@ func TestBindUnbindKey(t *testing.T) {
 	// Unbind it
 	err = UnbindKey("9")
 	assert.NoError(t, err)
-}
-
-func TestGetActiveSession(t *testing.T) {
-	if _, err := exec.LookPath("tmux"); err != nil {
-		t.Skip("tmux not available")
-	}
-
-	// GetActiveSession returns the current client session
-	// This may fail if not running inside tmux, which is expected
-	session, err := GetActiveSession()
-	if err != nil {
-		// Not running inside tmux is expected in test environment
-		t.Logf("GetActiveSession error (expected if not in tmux): %v", err)
-	} else {
-		t.Logf("Active session: %s", session)
-	}
 }
 
 // --- splitIntoChunks tests ---

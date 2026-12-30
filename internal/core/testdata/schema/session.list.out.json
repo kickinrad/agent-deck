@@ -111,6 +111,10 @@
           "description": "live",
           "type": "boolean"
         },
+        "forked_from": {
+          "description": "id of the session this one was forked from (resolve its title by id; it may since have been renamed or deleted); absent when not a fork",
+          "type": "string"
+        },
         "group": {
           "type": "string"
         },
@@ -120,6 +124,10 @@
         "intended_switch": {
           "$ref": "#/$defs/session.IntendedSwitchJSON",
           "description": "intended account/model switch: the switch is intended while account and model equal it and now \u003c expires_at; absent when none or expired"
+        },
+        "last_accessed_at": {
+          "description": "live; when the user last attached (Instance.LastAccessedAt); absent when never attached, or on a remote older than this field",
+          "type": "string"
         },
         "last_activity_at": {
           "description": "live",
@@ -149,6 +157,10 @@
         "profile": {
           "type": "string"
         },
+        "report_target_id": {
+          "description": "id of the session this one's stops are reported to; absent when they go to the owner",
+          "type": "string"
+        },
         "resolved_codex_home": {
           "type": "string"
         },
@@ -165,6 +177,10 @@
           "description": "cached for an absent historical row whose stored status was used; live after a status refresh; stale when the refresh could not capture the pane (batched capture timed out): status is the last observation or the default, substate last known or absent",
           "type": "string"
         },
+        "stop": {
+          "$ref": "#/$defs/session.Stop",
+          "description": "why the session stopped, as the notify daemon stored it: reason (asking, blocked, done, failed, silent), open asks, words, time; absent while it works or when nothing was stored"
+        },
         "substate": {
           "description": "live",
           "type": "string"
@@ -179,6 +195,10 @@
         },
         "supersedes": {
           "description": "live",
+          "type": "string"
+        },
+        "supervised_by": {
+          "description": "name of the conductor whose heartbeat counts this session: the conductor it reports to, directly or through other sessions, else the one its top-level group is named after; absent for conductors and unsupervised sessions",
           "type": "string"
         },
         "title": {
@@ -209,6 +229,10 @@
             "$ref": "#/$defs/tmux.Viewer"
           }
         },
+        "voice_target": {
+          "description": "live; true on the single row that is the current voice target; absent otherwise",
+          "type": "boolean"
+        },
         "waiting_since": {
           "description": "live; when a waiting session's status changed to waiting (state.db status_changes); for a session waiting since before that table existed, its last activity time; absent when not waiting or unknown",
           "type": "string"
@@ -225,6 +249,29 @@
         "status",
         "title",
         "tool"
+      ],
+      "additionalProperties": false
+    },
+    "session.Ask": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "options",
+        "text"
       ],
       "additionalProperties": false
     },
@@ -253,6 +300,34 @@
         "expires_at",
         "model",
         "reason"
+      ],
+      "additionalProperties": false
+    },
+    "session.Stop": {
+      "type": "object",
+      "properties": {
+        "asks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/session.Ask"
+          }
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "asks",
+        "at",
+        "reason",
+        "text"
       ],
       "additionalProperties": false
     },

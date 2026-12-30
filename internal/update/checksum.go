@@ -87,19 +87,14 @@ func assetArchiveName(release *Release, goos, goarch string) string {
 	return fmt.Sprintf("agent-deck_%s_%s_%s.tar.gz", version, goos, goarch)
 }
 
-// DownloadVerifiedBinary downloads the release archive for goos/goarch, verifies
-// its SHA-256 against the release's checksums.txt, then extracts and returns the
-// agent-deck binary bytes. It is the integrity gate for remote deploys and is
-// safe to reuse for local self-update. It fails closed: a missing platform
-// asset, a missing checksums.txt asset, an asset absent from checksums.txt, or a
-// hash mismatch all abort BEFORE any binary is returned.
-func DownloadVerifiedBinary(release *Release, goos, goarch string) ([]byte, error) {
-	return DownloadVerifiedBinaryContext(context.Background(), release, goos, goarch, nil)
-}
-
-// DownloadVerifiedBinaryContext is DownloadVerifiedBinary bounded by ctx:
-// cancelling it stops the download promptly. progress, when non-nil, receives
-// a self-overwriting progress line for the archive.
+// DownloadVerifiedBinaryContext downloads the release archive for goos/goarch,
+// verifies its SHA-256 against the release's checksums.txt, then extracts and
+// returns the agent-deck binary bytes. It is the integrity gate for remote
+// deploys and local self-update. It fails closed: a missing platform asset, a
+// missing checksums.txt asset, an asset absent from checksums.txt, or a hash
+// mismatch all abort BEFORE any binary is returned. ctx bounds it: cancelling
+// it stops the download promptly. progress, when non-nil, receives a
+// self-overwriting progress line for the archive.
 func DownloadVerifiedBinaryContext(ctx context.Context, release *Release, goos, goarch string, progress io.Writer) ([]byte, error) {
 	if release == nil {
 		return nil, fmt.Errorf("nil release")
@@ -118,6 +113,12 @@ func DownloadVerifiedBinaryContext(ctx context.Context, release *Release, goos, 
 		return nil, fmt.Errorf("release %s publishes no %s — refusing to deploy an unverified artifact", release.TagName, ChecksumsAssetName)
 	}
 
+	assetName := assetArchiveName(release, goos, goarch)
+	tag := NormalizeReleaseTag(release.TagName)
+	if !isValidReleaseTag(tag) || assetURL != webDownloadURL(tag, assetName) || checksumsURL != webDownloadURL(tag, ChecksumsAssetName) {
+		return nil, errReleaseOrigin
+	}
+
 	archive, err := downloadBytes(ctx, assetURL, archiveTuning, progress)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download release archive: %w", err)
@@ -127,7 +128,6 @@ func DownloadVerifiedBinaryContext(ctx context.Context, release *Release, goos, 
 		return nil, fmt.Errorf("failed to download %s: %w", ChecksumsAssetName, err)
 	}
 
-	assetName := assetArchiveName(release, goos, goarch)
 	if err := VerifyAssetChecksum(assetName, archive, ParseChecksums(checksumsData)); err != nil {
 		return nil, err
 	}

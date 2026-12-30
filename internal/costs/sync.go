@@ -4,94 +4,60 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/recall/reader"
-	"github.com/asheshgoplani/agent-deck/internal/sandboxguard"
 	"github.com/google/uuid"
 )
 
-// Usage extraction is the recall Claude reader's (internal/recall/reader):
-// the transcript is decoded once, with the same decoder that indexes its
-// text, and the usage records land here. `costs sync` still works without
-// the index (it walks the transcript itself), and a recall backfill or
-// sweep hands the same events to ImportUsage for every conversation bound
-// to a deck session, so a 4 GB corpus is not read a second time for costs.
+// Usage extraction is the recall Claude reader's (internal/recall/reader): the
+// transcript is decoded once, with the same decoder that indexes its text, and
+// the usage records land here. `costs sync` (SyncAllTranscripts, scan_all.go)
+// still works without the index (it walks the transcripts itself), and a recall
+// backfill or sweep hands the same events to ImportUsage for every conversation
+// bound to a deck session, so a 4 GB corpus is not read a second time for
+// costs.
 
 // SyncResult holds the result of a historical sync operation.
 type SyncResult struct {
 	SessionsScanned int
 	EventsImported  int
 	EventsSkipped   int
-	Errors          []string
+	// EventsRejected counts usage records refused as malformed (a negative,
+	// fractional or implausibly large token count).
+	EventsRejected int
+	Errors         []string
 }
 
-// SyncSession holds the info needed to locate a session's transcript.
-// Claude sessions name it by ClaudeSessionID and ProjectPath; Codex and
-// Antigravity sessions by TranscriptPath, which the caller resolves (the
-// rollout under CODEX_HOME/sessions, the agy step log).
+// SyncSession is one managed session whose usage comes from its own
+// transcript (Codex, Antigravity): the caller resolves TranscriptPath.
 type SyncSession struct {
-	InstanceID      string
-	ClaudeSessionID string
-	ProjectPath     string
-	Tool            string
-	TranscriptPath  string
+	InstanceID     string
+	Tool           string
+	TranscriptPath string
 }
 
-// SyncFromTranscripts reads historical usage from the Claude, Codex and
-// Antigravity transcripts of managed sessions and backfills cost_events.
+// SyncFromTranscripts backfills cost_events from the transcripts of sessions.
+// Claude transcripts are SyncAllTranscripts' job.
 func SyncFromTranscripts(store *Store, pricer *Pricer, sessions []SyncSession) SyncResult {
 	var result SyncResult
-
 	importer := NewUsageImporter(store, pricer)
 	for _, sess := range sessions {
-		path, err := syncTranscriptPath(sess)
-		if err != nil {
-			result.Errors = append(result.Errors, err.Error())
-			return result
-		}
-		if path == "" {
-			continue
-		}
-
 		result.SessionsScanned++
-		if _, err := os.Stat(path); os.IsNotExist(err) {
+		if _, err := os.Stat(sess.TranscriptPath); os.IsNotExist(err) {
 			continue
 		}
-
-		events, err := ScanTranscriptUsage(sess.Tool, path)
+		events, err := ScanTranscriptUsage(sess.Tool, sess.TranscriptPath)
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("scan %s: %v", path, err))
+			result.Errors = append(result.Errors, fmt.Sprintf("scan %s: %v", sess.TranscriptPath, err))
 		}
 		imported, skipped, errs := importer.Import(sess.InstanceID, events)
 		result.EventsImported += imported
 		result.EventsSkipped += skipped
 		result.Errors = append(result.Errors, errs...)
 	}
-
 	return result
-}
-
-// syncTranscriptPath is the transcript of sess, or "" when its tool has no
-// scanner or the session names no transcript.
-func syncTranscriptPath(sess SyncSession) (string, error) {
-	if _, ok := transcriptScanners[sess.Tool]; !ok {
-		return "", nil
-	}
-	if sess.Tool != ToolClaude || sess.TranscriptPath != "" {
-		return sess.TranscriptPath, nil
-	}
-	if sess.ClaudeSessionID == "" {
-		return "", nil
-	}
-	claudeDir, err := sandboxguard.HomeJoin("Claude config dir (~/.claude)", ".claude")
-	if err != nil {
-		return "", fmt.Errorf("get home dir: %w", err)
-	}
-	// ~/.claude/projects/<slugified-path>/<session-id>.jsonl
-	return filepath.Join(claudeDir, "projects", slugifyProjectPath(sess.ProjectPath), sess.ClaudeSessionID+".jsonl"), nil
 }
 
 // UsageImporter writes reader usage events as cost_events, deduplicated on
@@ -169,9 +135,21 @@ func (u *UsageImporter) Import(instanceID string, events []reader.Usage) (import
 			CacheReadTokens:  ev.CacheR,
 			CacheWriteTokens: ev.CacheW,
 			CostMicrodollars: u.pricer.ComputeCost(ev.Model, ev.In, ev.Out, ev.CacheR, ev.CacheW),
+			MessageID:        ev.MessageID,
+			HarnessSessionID: ev.SessionID,
+			ProjectPath:      ev.CWD,
+			Source:           "transcript",
 		}
-		if err := u.store.WriteCostEvent(costEvent); err != nil {
+		// A transcript scan of every account may already hold this message
+		// under its own id: keep that row instead of failing on message_id.
+		wrote, err := u.store.UpsertUsageTx(nil, costEvent)
+		if err != nil {
 			errs = append(errs, fmt.Sprintf("write event: %v", err))
+			continue
+		}
+		if !wrote {
+			skipped++
+			u.existing[dedupKey] = true
 			continue
 		}
 		u.existing[dedupKey] = true
@@ -207,14 +185,4 @@ func (u *UsageImporter) Usage(instanceID string, events []reader.Usage) error {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
-}
-
-// slugifyProjectPath converts a project path to Claude's directory slug format.
-// /home/user/Documents/Projects/foo -> -home-user-Documents-Projects-foo
-// Claude replaces / with - and also . with -, and trims trailing slashes.
-func slugifyProjectPath(projectPath string) string {
-	projectPath = strings.TrimRight(projectPath, "/")
-	slug := strings.ReplaceAll(projectPath, "/", "-")
-	slug = strings.ReplaceAll(slug, ".", "-")
-	return slug
 }

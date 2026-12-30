@@ -47,7 +47,9 @@ func (i *Instance) buildCrushCommand(baseCommand string) string {
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	// Ungated: a first start of crush never depended on the user's setup steps.
+	envPrefix := i.buildUngatedEnvSourceCommand() + i.agentDeckEnvExports()
 
 	// Passthrough: custom command from CLI (not the bare name)
 	trimmed := strings.TrimSpace(baseCommand)

@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // EditPathsDialog allows editing the repo paths of an existing multi-repo session.
@@ -38,7 +39,7 @@ type EditPathsDialog struct {
 }
 
 func NewEditPathsDialog() *EditPathsDialog {
-	pi := textinput.New()
+	pi := newTextInput()
 	pi.Placeholder = "/path/to/repo"
 	pi.CharLimit = 512
 	return &EditPathsDialog{pathInput: pi}
@@ -47,13 +48,14 @@ func NewEditPathsDialog() *EditPathsDialog {
 func (d *EditPathsDialog) Show(inst *session.Instance, pathSuggestions []string) {
 	d.visible = true
 	d.sessionID = inst.ID
-	d.sessionTitle = inst.Title
+	d.sessionTitle = inst.GetTitleThreadSafe() // a web rename writes it under the lock (#3639)
 	d.validationErr = ""
 
 	// Resolve symlinks back to original paths for display.
 	// MultiRepoTempDir contains symlinks; resolve them for the user.
 	var realPaths []string
-	for _, p := range inst.AllProjectPaths() {
+	// The first path under the session's lock: a web edit writes it (#3639).
+	for _, p := range append([]string{inst.GetProjectPathThreadSafe()}, inst.AdditionalPaths...) {
 		if target, err := filepath.EvalSymlinks(p); err == nil {
 			realPaths = append(realPaths, target)
 		} else {
@@ -249,7 +251,7 @@ func (d *EditPathsDialog) Update(msg tea.Msg) (*EditPathsDialog, tea.Cmd) {
 			}
 			return d, nil
 
-		case "ctrl+w":
+		case "ctrl+w", "alt+backspace":
 			// Path-aware backward word delete; default bubbles behaviour
 			// wipes the whole field for spaceless paths. Issue #896.
 			deleteWordBackwardPath(&d.pathInput)
@@ -340,7 +342,9 @@ func (d *EditPathsDialog) View() string {
 	activeLabelStyle := lipgloss.NewStyle().Foreground(ColorCyan).Bold(true)
 	dimStyle := lipgloss.NewStyle().Foreground(ColorComment)
 
-	dialogWidth := 60
+	// 60 up to 80 columns, wider on a wider terminal so long repo paths
+	// are not cut; the path field is sized from it.
+	dialogWidth := scaledDialogWidth(60, dialogMaxWidth, d.width)
 	if d.width > 0 && d.width < dialogWidth+10 {
 		dialogWidth = d.width - 10
 		if dialogWidth < 40 {
@@ -365,7 +369,7 @@ func (d *EditPathsDialog) View() string {
 
 	content.WriteString(titleStyle.Render("Edit Multi-Repo Paths"))
 	content.WriteString("\n")
-	sessionLabel := fmt.Sprintf("  session: %s", d.sessionTitle)
+	sessionLabel := fmt.Sprintf("  session: %s", termtext.CleanField(d.sessionTitle))
 	sessionLabel = truncateDisplay(sessionLabel, innerWidth, "…")
 	content.WriteString(dimStyle.Render(sessionLabel))
 	content.WriteString("\n\n")
@@ -381,17 +385,20 @@ func (d *EditPathsDialog) View() string {
 		}
 		labelPrefix := fmt.Sprintf("%s%d. ", prefix, i+1)
 		if isSelected && d.editing {
-			// Constrain textinput width to fit inside the dialog frame
-			inputWidth := innerWidth - lipgloss.Width(labelPrefix)
+			// Constrain textinput width to fit inside the dialog frame:
+			// the field draws its prompt, Width cells and the cursor cell.
+			// setTextInputWidth re-windows a long path when the dialog
+			// narrows (#3494).
+			inputWidth := innerWidth - lipgloss.Width(labelPrefix) - cellWidth(d.pathInput.Prompt) - 1
 			if inputWidth < 10 {
 				inputWidth = 10
 			}
-			d.pathInput.Width = inputWidth
+			setTextInputWidth(&d.pathInput, inputWidth)
 			content.WriteString(labelPrefix)
 			content.WriteString(d.pathInput.View())
 			content.WriteString("\n")
 		} else {
-			display := p
+			display := termtext.CleanField(p)
 			if display == "" {
 				display = "(empty)"
 			}
@@ -517,4 +524,13 @@ func (d *EditPathsDialog) renderSuggestionsDropdown() string {
 		Padding(0, 1)
 
 	return menuStyle.Render(b.String())
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this EditPathsDialog keeps, after a live theme switch.
+func (d *EditPathsDialog) restylePlaceholders() {
+	if d == nil {
+		return
+	}
+	restyleTextInput(&d.pathInput)
 }

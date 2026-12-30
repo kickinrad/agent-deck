@@ -13,6 +13,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/jujutsu"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // forkFocusTarget identifies a focusable element in the fork dialog. The set of
@@ -57,25 +58,34 @@ type ForkDialog struct {
 
 	// Conductor parent selector
 	conductorSessions []*session.Instance
-	conductorCursor   int // 0 = None, 1..n = conductorSessions[0..n-1]
+	conductorLabels   []conductorLabel // conductorSessions' names and paths, captured at Show
+	conductorCursor   int              // 0 = None, 1..n = conductorSessions[0..n-1]
 }
+
+// forkDialogBaseWidth is the Fork box's .Width() up to 80 columns and
+// forkDialogInputWidth its fields' width at that size; both grow on a wider
+// terminal.
+const (
+	forkDialogBaseWidth  = 50
+	forkDialogInputWidth = 40
+)
 
 // NewForkDialog creates a new fork dialog
 func NewForkDialog() *ForkDialog {
-	nameInput := textinput.New()
+	nameInput := newTextInput()
 	nameInput.Placeholder = "Session name"
 	nameInput.CharLimit = MaxNameLength
-	nameInput.Width = 40
+	nameInput.Width = forkDialogInputWidth
 
-	groupInput := textinput.New()
+	groupInput := newTextInput()
 	groupInput.Placeholder = "Group path (optional)"
 	groupInput.CharLimit = 64
-	groupInput.Width = 40
+	groupInput.Width = forkDialogInputWidth
 
-	branchInput := textinput.New()
+	branchInput := newTextInput()
 	branchInput.Placeholder = "fork/branch-name"
 	branchInput.CharLimit = 100
-	branchInput.Width = 40
+	branchInput.Width = forkDialogInputWidth
 
 	return &ForkDialog{
 		nameInput:    nameInput,
@@ -134,27 +144,6 @@ func (d *ForkDialog) currentFocus() forkFocusTarget {
 	return targets[i]
 }
 
-// currentFocusName returns the lowercase name of the current focus target.
-func (d *ForkDialog) currentFocusName() string {
-	switch d.currentFocus() {
-	case forkFocusName:
-		return "name"
-	case forkFocusGroup:
-		return "group"
-	case forkFocusConductor:
-		return "conductor"
-	case forkFocusBranch:
-		return "branch"
-	case forkFocusCarryState:
-		return "carryState"
-	case forkFocusGitignored:
-		return "gitignored"
-	case forkFocusOptions:
-		return "options"
-	}
-	return ""
-}
-
 // setFocus moves focus to the given target if it is currently visible, then
 // refreshes the focused input.
 func (d *ForkDialog) setFocus(target forkFocusTarget) {
@@ -180,7 +169,18 @@ func (d *ForkDialog) GetParentProjectPath() string {
 	if d.conductorCursor == 0 || d.conductorCursor > len(d.conductorSessions) {
 		return ""
 	}
-	return d.conductorSessions[d.conductorCursor-1].ProjectPath
+	return conductorParentPath(d.conductorSessions[d.conductorCursor-1])
+}
+
+// conductorParentPath is the stored project path of the conductor a dialog
+// submit makes the parent: an ACTION read under the session's lock, never
+// the label copy, which is "" when the lock was busy as the dialog opened
+// (#3639).
+func conductorParentPath(inst *session.Instance) string {
+	if inst == nil {
+		return ""
+	}
+	return inst.GetProjectPathThreadSafe()
 }
 
 // Show displays the dialog with pre-filled values
@@ -222,6 +222,7 @@ func (d *ForkDialog) ShowWithParentSandboxed(originalName, projectPath, groupPat
 
 	// Conductor parent selector
 	d.conductorSessions = conductors
+	d.conductorLabels = captureConductorLabels(conductors, true)
 	d.conductorCursor = 0
 	for i, c := range conductors {
 		if c.ID == suggestedParentID {
@@ -620,13 +621,19 @@ func (d *ForkDialog) View() string {
 		Foreground(ColorAccent).
 		Bold(true)
 
-	// Responsive dialog width
-	dialogWidth := 50
+	// Responsive dialog width: 50 up to 80 columns, wider on a wider
+	// terminal (scaledDialogWidth), shrunk on a narrow one.
+	dialogWidth := scaledDialogWidth(forkDialogBaseWidth, dialogMaxWidth, d.width)
 	if d.width > 0 && d.width < dialogWidth+10 {
 		dialogWidth = d.width - 10
 		if dialogWidth < 35 {
 			dialogWidth = 35
 		}
+	}
+	// The fields grow with the box, so a long name or group path shows whole.
+	inputWidth := grownInputWidth(forkDialogInputWidth, forkDialogBaseWidth, dialogWidth)
+	for _, in := range []*textinput.Model{&d.nameInput, &d.groupInput, &d.branchInput} {
+		setTextInputWidth(in, inputWidth)
 	}
 
 	boxStyle := lipgloss.NewStyle().
@@ -663,7 +670,7 @@ func (d *ForkDialog) View() string {
 			if strings.HasPrefix(p, home) {
 				p = "~" + p[len(home):]
 			}
-			return filepath.Base(p)
+			return termtext.CleanField(filepath.Base(p))
 		}
 
 		selectedStyle := lipgloss.NewStyle().Foreground(ColorAccent).Bold(true)
@@ -674,9 +681,8 @@ func (d *ForkDialog) View() string {
 		} else {
 			conductorSection += itemStyle.Render("    None") + "\n"
 		}
-		for i, inst := range d.conductorSessions {
-			name := conductorDisplayName(inst)
-			label := name + " (" + shortPath(inst.ProjectPath) + ")"
+		for i, cl := range conductorLabelsFor(d.conductorSessions, &d.conductorLabels) {
+			label := termtext.CleanField(cl.name) + " (" + termtext.CleanField(shortPath(cl.path)) + ")"
 			if d.conductorCursor == i+1 {
 				conductorSection += selectedStyle.Render("  ▶ "+label) + "\n"
 			} else {
@@ -859,4 +865,66 @@ func conductorDisplayName(inst *session.Instance) string {
 		return name
 	}
 	return inst.GetTitleThreadSafe()
+}
+
+// conductorLabel is a conductor's name and project path as the pickers draw
+// and use them, captured when the dialog opens (raw; cleaned where drawn).
+type conductorLabel struct {
+	name string
+	path string
+}
+
+// captureConductorLabels copies each conductor's name and path when a dialog
+// opens, on the update loop, so View never resolves a name per frame (meta
+// lookups, the session's lock) and never reads the path a web PATCH or CLI
+// edit writes under that lock (#3639). A session whose lock is busy right
+// now is labelled by its ID with no path when wait is false (a draw); a
+// dialog opening (an action) passes wait and reads the stored values. The
+// path drawn here is a label only: the parent path a submit stores comes
+// from conductorParentPath, never from this copy.
+func captureConductorLabels(conductors []*session.Instance, wait bool) []conductorLabel {
+	if len(conductors) == 0 {
+		return nil
+	}
+	labels := make([]conductorLabel, len(conductors))
+	for i, inst := range conductors {
+		var f session.DisplayFields
+		ok := true
+		if wait {
+			f = inst.DisplayFieldsThreadSafe()
+		} else {
+			f, ok = inst.TryDisplayFieldsThreadSafe()
+		}
+		if !ok {
+			labels[i] = conductorLabel{name: inst.ID}
+			continue
+		}
+		name := inst.ResolveConductorNameThreadSafe()
+		if name == "" {
+			name = f.Title
+		}
+		labels[i] = conductorLabel{name: name, path: f.ProjectPath}
+	}
+	return labels
+}
+
+// conductorLabelsFor is the labels captured for sessions, captured now when
+// they were not (a caller that set the sessions directly).
+func conductorLabelsFor(sessions []*session.Instance, labels *[]conductorLabel) []conductorLabel {
+	if len(*labels) != len(sessions) {
+		*labels = captureConductorLabels(sessions, false)
+	}
+	return *labels
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs this ForkDialog keeps, after a live theme switch.
+func (d *ForkDialog) restylePlaceholders() {
+	if d == nil {
+		return
+	}
+	restyleTextInput(&d.nameInput)
+	restyleTextInput(&d.groupInput)
+	restyleTextInput(&d.branchInput)
+	d.optionsPanel.restylePlaceholders()
 }

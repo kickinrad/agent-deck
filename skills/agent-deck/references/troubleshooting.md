@@ -28,7 +28,7 @@ reporting and lets the terminal perform native selection.
 
 The full explanation of why mouse capture blocks selection, plus the complete
 copy-key table (`c` / `B` / `V` / `Y`), lives in
-[Terminal shortcuts](../../../docs/terminal-shortcuts.md#text-selection-and-copying)
+[Terminal shortcuts](https://github.com/asheshgoplani/agent-deck/blob/main/docs/terminal-shortcuts.md#text-selection-and-copying)
 and the [TUI Reference](tui-reference.md#copy--text-selection).
 
 If your terminal has no selection bypass, disable mouse mode for new and
@@ -235,6 +235,7 @@ terminal-features = "*:hyperlinks:extkeys"
 
 ### "Already Running" After a Dropped ssh Connection
 
+<!-- docsgen:ignore: the next line quotes output or keys, not a command -->
 **Symptom:** the network dropped while the dashboard was open. After logging in again, `agent-deck` says `agent-deck is already running for this profile (pid N, ...)`.
 
 **Cause:** the server has not noticed the old connection is gone, so the old dashboard is still running on a terminal nobody can see. Your sessions are fine: they live in tmux.
@@ -380,7 +381,9 @@ Prepare clear answers to:
 
 ### Step 3: Create GitHub Issue
 
-Fastest route: `agent-deck feedback bug` asks for what happened, what you expected and the steps, fills the bug form below with version, OS, terminal and a scrubbed log tail, shows you the full text and files it after you answer `y` (`--dry-run` only prints it). Ideas go through `agent-deck feedback idea`. From an agent session use `agent-deck feedback bug --from-agent --title T --what W --json` once a person has run `agent-deck feedback agent-consent`: no prompt, scrubbed text without log lines, `found-by-agent` label, and an open agent issue with the same title gets a "seen again" comment instead of a duplicate.
+Fastest route: `agent-deck feedback bug` asks for what happened, what you expected and the steps, fills the bug form below with version, OS, terminal and recent log metadata (time, severity and component), shows you the full text and files it after you answer `y` (`--dry-run` only prints it). Ideas go through `agent-deck feedback idea`. From an agent session use `agent-deck feedback bug --from-agent --title T --what W --json` once a person has run `agent-deck feedback agent-consent`: no prompt, scrubbed text without log lines, `found-by-agent` label, and an open agent issue with the same title gets a "seen again" comment instead of a duplicate.
+
+Use `--dry-run` to check what will be sent. If the main SSH config has directives or cannot be read safely, the reporter omits all free text, including your title and description. Only SSH status and available counts of `Host`, `Include` and `IdentityFile` lines appear in the form. It never follows includes.
 
 By hand:
 
@@ -498,7 +501,7 @@ curl -fsSL https://raw.githubusercontent.com/asheshgoplani/agent-deck/main/unins
 **What gets removed:**
 - **Binary:** `~/.local/bin/agent-deck` or `/usr/local/bin/agent-deck`
 - **Homebrew:** `agent-deck` package (if installed via brew)
-- **tmux config:** The `# agent-deck configuration` block in `~/.tmux.conf`
+- **tmux config:** The `# agent-deck configuration` block in `~/.tmux.conf` <!-- docsgen:ignore -->
 - **Data:** the XDG config/data/cache dirs (`~/.config/agent-deck/`, `~/.local/share/agent-deck/`, `~/.cache/agent-deck/`) and a legacy `~/.agent-deck/`
 
 Use `--keep-data` to preserve your sessions and configuration, `--keep-tmux-config` to keep the tmux block, and `-y` to skip the prompts.

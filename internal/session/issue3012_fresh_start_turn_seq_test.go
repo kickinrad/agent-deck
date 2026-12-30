@@ -267,7 +267,7 @@ func TestIssue3012_FreshStartJudgedByTurnSeq(t *testing.T) {
 			f.turnSeq(t, freshSeqAt+2)
 			f.bootSeen()
 			f.d.emitTurn("default", f.child, f.byID, "running", "waiting", time.Now(), true)
-		}, []string{freshStartLine, "info: pong"}, false},
+		}, []string{freshStartLine, "urgent: pong"}, false},
 		"a prompt submitted": {func(t *testing.T, f *turnTestFixture, st *pidStub) {
 			f.turnSeq(t, freshSeqAt+1)
 			st.hook = &HookStatus{Status: "running", Event: "UserPromptSubmit", UpdatedAt: time.Now().Add(time.Second)}

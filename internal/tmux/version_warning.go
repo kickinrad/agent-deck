@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -24,12 +23,6 @@ var versionWarningOnce sync.Once
 // unconditionally; gated by sync.Once so repeat invocations are free.
 func WarnIfVulnerableTmux() {
 	checkAndWarnTmuxVersion(defaultTmuxVersionProbe, os.Stderr, runtime.GOOS, os.Getenv("AGENTDECK_SUPPRESS_TMUX_WARNING"))
-}
-
-// ResetVersionWarningOnceForTest clears the sync.Once so tests can exercise
-// the repeat-call path. Not for production use.
-func ResetVersionWarningOnceForTest() {
-	versionWarningOnce = sync.Once{}
 }
 
 func checkAndWarnTmuxVersion(probe VersionProbe, w io.Writer, goos, suppress string) {
@@ -60,13 +53,10 @@ func doCheckAndWarnTmuxVersion(probe VersionProbe, w io.Writer, goos, suppress s
 		ver)
 }
 
+// defaultTmuxVersionProbe reads the host tmux's version, from the version
+// cache when the binary has not changed (#3657).
 func defaultTmuxVersionProbe() (string, error) {
-	// #nosec G204 -- "tmux" or an absolute PATH entry, fixed argv
-	out, err := commandCombinedOutput(exec.Command(defaultBinary(), "-V"))
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
+	return cachedTmuxVersionRaw(defaultBinary())
 }
 
 var tmuxVersionRE = regexp.MustCompile(`^tmux\s+(\S+)`)

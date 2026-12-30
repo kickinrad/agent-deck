@@ -1160,18 +1160,18 @@ def test_need_alerts_reach_mattermost():
         async with FakeMattermost() as server:
             mm = _bridge(server)
             await mm.start()
-            delivered = await bridge._deliver_need_alert("NEED: approve the deploy", None, None, None,
+            delivered = await bridge._deliver_need_alert("ASK question: approve the deploy", None, None, None,
                                                          None, None, None, mm)
             await mm.close()
             return delivered, server
 
     delivered, server = asyncio.run(scenario())
-    assert delivered and server.posts[0]["message"] == "NEED: approve the deploy"
+    assert delivered and server.posts[0]["message"] == "ASK question: approve the deploy"
 
 
 def test_an_alert_before_the_bot_connects_is_not_counted_as_delivered():
     mm = MattermostBridge({"server_url": "https://unused", "bot_token": TOKEN, "user": "mwallace"})
-    assert asyncio.run(bridge._deliver_need_alert("NEED: x", None, None, None, None, None, None, mm)) is False
+    assert asyncio.run(bridge._deliver_need_alert("ASK question: x", None, None, None, None, None, None, mm)) is False
 
 
 # --- config ------------------------------------------------------------------

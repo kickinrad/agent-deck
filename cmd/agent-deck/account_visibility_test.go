@@ -43,6 +43,7 @@ func TestCLIStoredAccountVisibility(t *testing.T) {
 	type fixture struct{ id, profile, account string }
 	var fixtures []fixture
 	for p, profile := range profiles {
+		run(t, "profile", "create", profile)
 		db, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", profile, "state.db"))
 		require.NoError(t, err)
 		require.NoError(t, db.Migrate())

@@ -185,7 +185,7 @@ MM_MAX_LENGTH = 16000
 # plain reply text that prompt injection can steer the conductor into
 # printing, so only real images (checked by magic bytes, at most
 # IMAGE_UPLOAD_MAX_BYTES) that resolve, after symlinks, inside the replying
-# conductor's own dir (CONDUCTOR_DIR/<name>) are uploaded, and NEED alerts
+# conductor's own dir (CONDUCTOR_DIR/<name>) are uploaded, and ASK alerts
 # and the human outbox never upload at all.
 IMAGE_MARKER_RE = re.compile(r"\[IMAGE:(?P<path>[^\]]+)\]")
 IMAGE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
@@ -581,15 +581,24 @@ def select_heartbeat_conductors(conductors: list[dict]) -> list[dict]:
 # stderr of the result run_cli returns after killing a CLI at its deadline.
 _CLI_DEADLINE_KILLED = "timeout"
 
+# How the bridge decodes what a child process (the agent-deck CLI, a hook)
+# prints. Session output is pane text: a stray non-UTF-8 byte (ANSI art, a
+# multibyte char cut in half, locale-encoded output) must not raise
+# UnicodeDecodeError and crash the bridge or fail the call (#920). Bad bytes
+# become U+FFFD instead. Pass these to every subprocess call in text mode.
+_CHILD_TEXT_ENCODING = "utf-8"
+_CHILD_TEXT_ERRORS = "replace"
+
 
 def run_cli(
     *args: str, profile: str | None = None, timeout: int = 120,
-    input_text: str | None = None,
+    input_text: str | None = None, extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run an agent-deck CLI command and return the result.
 
     If profile is provided, prepends -p <profile> to the command. input_text,
-    when given, is written to the command's stdin.
+    when given, is written to the command's stdin. extra_env, when given, is
+    added to the inherited environment of the command.
     """
     cmd = ["agent-deck"]
     if profile:
@@ -605,7 +614,10 @@ def run_cli(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding=_CHILD_TEXT_ENCODING,
+            errors=_CHILD_TEXT_ERRORS,  # #920: never crash on a non-UTF-8 byte
             start_new_session=True,  # own process group -> killpg kills grandchildren too
+            env={**os.environ, **extra_env} if extra_env else None,
         )
         try:
             stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
@@ -1096,6 +1108,53 @@ def _conductor_inbox_snapshot(sessions: list[dict], name: str) -> tuple[int, str
     return count, digest.hexdigest() if count else "", False
 
 
+def _supervised_sessions(sessions: list[dict], name: str) -> list[dict]:
+    """The rows of a `list --json` listing the heartbeat of conductor `name`
+    counts (#3781). agent-deck decides (session.ConductorSupervision) and says
+    so in supervised_by: the conductor above a session, else the conductor its
+    top-level group is named after. Without the field no conductor session of
+    this profile supervises the row, or agent-deck predates it: only the group
+    rule is left. Archived sessions neither count nor wake the conductor, as
+    in `status`."""
+    scoped = []
+    for s in sessions:
+        if s.get("archived"):
+            continue
+        owner = s.get("supervised_by")
+        if not owner:
+            if s.get("conductor_name") or str(s.get("title", "")).startswith("conductor-"):
+                continue
+            owner = (s.get("group") or "").split("/", 1)[0]
+        if owner == name:
+            scoped.append(s)
+    return scoped
+
+
+# How many waiting (and how many errored) sessions one heartbeat names; the
+# same number as heartbeatListLimit in conductor_heartbeat_tick.go.
+HEARTBEAT_LIST_LIMIT = 20
+
+
+def _heartbeat_list(rows: list[dict], delivered_fingerprint: str) -> str:
+    """Name the sessions in a heartbeat. Past the limit the ones the last
+    delivered heartbeat did not have come first, so a heartbeat always names
+    what woke the conductor."""
+    if len(rows) > HEARTBEAT_LIST_LIMIT:
+        known = set(delivered_fingerprint.split("|"))
+        rows = sorted(rows, key=lambda s: _heartbeat_entry(s) in known)
+    text = ", ".join(
+        f"{s.get('title', 'untitled')} (project: {s.get('path', '')})"
+        for s in rows[:HEARTBEAT_LIST_LIMIT]
+    )
+    if len(rows) > HEARTBEAT_LIST_LIMIT:
+        text += f" and {len(rows) - HEARTBEAT_LIST_LIMIT} more (see `agent-deck session children`)"
+    return text
+
+
+def _heartbeat_entry(s: dict) -> str:
+    return f"{s.get('status', '')}:{s.get('title', '')}:{s.get('path', '')}"
+
+
 def _heartbeat_fingerprint(scoped_sessions: list[dict], inbox_pending: int = 0, inbox_digest: str = "") -> str:
     """Identify the actionable part of a heartbeat (issue #2348).
 
@@ -1104,7 +1163,7 @@ def _heartbeat_fingerprint(scoped_sessions: list[dict], inbox_pending: int = 0, 
     one is skipped. Running/idle churn is not actionable and is left out.
     """
     actionable = "|".join(sorted(
-        f"{s.get('status', '')}:{s.get('title', '')}:{s.get('path', '')}"
+        _heartbeat_entry(s)
         for s in scoped_sessions
         if s.get("status", "") in ("waiting", "error")
     ))
@@ -1151,6 +1210,17 @@ def _legacy_submitted_timeout(payload: dict) -> bool:
     )
 
 
+def _submitted_without_receipt(payload: dict) -> bool:
+    """True when the CLI reports the message was submitted (for example a Codex
+    turn whose rollout receipt did not appear before the deadline) so the bridge
+    must report unconfirmed instead of a false failure, without attaching an
+    uncorrelated reply watcher (review-3254 M1)."""
+    return (
+        payload.get("submitted") is True
+        and payload.get("delivery") == "submitted"
+    )
+
+
 def _unconfirmed_send_notice(name: str) -> str:
     """Chat text for a send whose outcome is unknown (#3252)."""
     return (
@@ -1170,8 +1240,16 @@ def send_to_conductor(
     force_queue: bool = False,
     claim_late_reply: bool = False,
     source: str | None = None,
+    require_input_prompt: bool = False,
 ) -> tuple[bool, str, dict | bool | str]:
     """Send a message to the conductor session.
+
+    require_input_prompt adds --require-input-prompt: the CLI then refuses to
+    type or press Enter unless an input prompt is visible (never into a
+    permission dialog). Automated sends (the heartbeat) set it. They also
+    run with AGENTDECK_SEND_UNATTENDED=1, so the guard covers the typed leg
+    only: with send_transport = "auto" the send takes Claude's messaging
+    socket, which never reaches the input box or a dialog.
 
     Returns (success, response_text, pending). An exact receipt means Codex
     accepted a turn before completion timed out; True preserves the legacy
@@ -1194,6 +1272,9 @@ def send_to_conductor(
     (session send --source); a queued message keeps it for the drain.
     """
     source_args = ("--source", source) if source else ()
+    guard_args = ("--require-input-prompt",) if require_input_prompt else ()
+    # Passed only when set, so a run_cli stand-in without extra_env still works.
+    guard_env = {"extra_env": {"AGENTDECK_SEND_UNATTENDED": "1"}} if require_input_prompt else {}
     if not wait_for_reply:
         # force_queue: caller already confirmed conductor is busy — skip status check.
         if force_queue:
@@ -1215,9 +1296,9 @@ def send_to_conductor(
         # blocks it (--ignore-budget). Flags go before "--" so a message that
         # starts with "-" is delivered as text, never parsed as a flag.
         result = run_cli(
-            "session", "send", "--no-wait", "--ignore-budget", *source_args,
+            "session", "send", "--no-wait", "--ignore-budget", *guard_args, *source_args,
             "--", session, message,
-            profile=profile, timeout=30,
+            profile=profile, timeout=30, **guard_env,
         )
         if result.returncode != 0:
             stderr = result.stderr.strip()
@@ -1248,10 +1329,11 @@ def send_to_conductor(
         # response as one result; never issue a second output read here.
         result = run_cli(
             "session", "send",
-            "--wait", "--timeout", f"{response_timeout}s", "--json", "--ignore-budget", *source_args,
+            "--wait", "--timeout", f"{response_timeout}s", "--json", "--ignore-budget", *guard_args, *source_args,
             "--", session, message,
             profile=profile,
             timeout=max(response_timeout + 30, 60),
+            **guard_env,
         )
         if result.returncode != 0:
             if not result.stdout.strip() and result.stderr == _CLI_DEADLINE_KILLED:
@@ -1279,11 +1361,19 @@ def send_to_conductor(
                         _wait_send_reservations[key] = _LEGACY_REPLY_CLAIM
                     retain_reservation = True
                 return False, "", True
+            if _submitted_without_receipt(payload):
+                log.warning(
+                    "Conductor %s: message was submitted without an exact "
+                    "accepted-turn receipt; delivery unconfirmed, not resending",
+                    session,
+                )
+                return False, "", _WAIT_SEND_UNCONFIRMED
             error = payload.get("error") or result.stderr.strip()
             if (
                 payload.get("submitted") is not True
                 and (
                     payload.get("delivery") == "target_busy"
+                    or payload.get("held")
                     or "not ready" in error.lower()
                 )
             ):
@@ -2006,6 +2096,8 @@ def run_hook(
             input=payload,
             capture_output=True,
             text=True,
+            encoding=_CHILD_TEXT_ENCODING,
+            errors=_CHILD_TEXT_ERRORS,  # #920: a non-UTF-8 byte is not a hook failure
             timeout=timeout,
             env={
                 **os.environ,
@@ -2210,12 +2302,16 @@ def parse_conductor_prefix(text: str, conductor_names: list[str]) -> tuple[str |
 
 
 # ---------------------------------------------------------------------------
-# NEED-line retire (issue #971)
+# ASK-line retire (issue #971)
 # ---------------------------------------------------------------------------
 
-# Default: after this many *consecutive* identical NEED: lines, escalate
+# Default: after this many *consecutive* identical ASK lines, escalate
 # once with a distinct "STILL BLOCKED" tactic, then drop on later cycles.
 NEED_RETIRE_THRESHOLD = 3
+
+# An ask on a line of its own: `ASK question|approval|task: words`, bold or
+# not. internal/session/asks.go owns the grammar.
+ASK_LINE = re.compile(r"^[*_]*ASK(?: +[a-z-]+)?:[*_]* *\S")
 
 
 def filter_need_lines(
@@ -2223,25 +2319,25 @@ def filter_need_lines(
     prev_counts: dict,
     threshold: int = NEED_RETIRE_THRESHOLD,
 ) -> dict:
-    """De-duplicate consecutive identical heartbeat NEED: lines (issue #971).
+    """De-duplicate consecutive identical heartbeat ASK lines (issue #971).
 
     Args:
-      response: full conductor reply text (may contain zero or more NEED: lines).
+      response: full conductor reply text (may contain zero or more ASK lines).
       prev_counts: per-line consecutive-occurrence counts from the previous
-        heartbeat cycle, keyed by the trimmed NEED: line text.
-      threshold: how many consecutive cycles of an identical NEED: line trigger
+        heartbeat cycle, keyed by the trimmed ASK line text.
+      threshold: how many consecutive cycles of an identical ASK line trigger
         a one-shot escalation. Subsequent cycles drop the line entirely.
 
     Returns dict with:
-      "alerts":  list[str]  — NEED lines to forward as-is this cycle.
+      "alerts":  list[str]  — ASK lines to forward as-is this cycle.
       "retired": list[str]  — one-shot escalation notices for lines that just
                               hit threshold (forwarded instead of the plain
-                              NEED line so the user sees the tactic change).
+                              ASK line so the user sees the tactic change).
       "counts":  dict[str,int] — updated counts for the next cycle. Lines no
                               longer present are dropped (reset on return).
 
     Rules (matches issue #971's expected table):
-      * Cycles 1 .. threshold-1: NEED line is forwarded as-is.
+      * Cycles 1 .. threshold-1: ASK line is forwarded as-is.
       * Cycle threshold:         line moves to "retired" (escalation tactic
                                   change, e.g. "STILL BLOCKED for 3h: ...").
       * Cycle threshold+1..:    line is silently dropped (auto-retire).
@@ -2252,7 +2348,7 @@ def filter_need_lines(
 
     for raw_line in response.splitlines():
         line = raw_line.strip()
-        if not line.startswith("NEED:"):
+        if not ASK_LINE.match(line):
             continue
 
         prior = prev_counts.get(line, 0)
@@ -2275,7 +2371,7 @@ def filter_need_lines(
 # ---------------------------------------------------------------------------
 #
 # The Go side owns the rules and the durable state: `conductor tier-filter`
-# applies the urgent/info tiers and the NEED retire to a reply (counts on disk,
+# applies the urgent/info tiers and the ASK retire to a reply (counts on disk,
 # so a bridge restart does not re-alert), and `conductor outbox` holds what a
 # conductor queued with `conductor notify` from any turn. The bridge forwards
 # and acks only after a platform accepted the message, so a stale token or a
@@ -2324,11 +2420,11 @@ def tier_filter_reply(
     filter_need_lines counts, "reply_id": the id to ack once the lines were
     delivered, None on the fallback}. The in-process filter_need_lines always runs so its counts
     stay current; its lines are used only when the CLI call fails (old binary,
-    missing CLI), which keeps today's NEED forwarding as the fallback.
+    missing CLI), which keeps today's ASK forwarding as the fallback.
     reply_id: the CLI keeps this reply's retire counts pending until
     ack_tier_filter_reply(reply_id) confirms a channel accepted the message,
     so an undelivered reply (a stale token, a platform outage) never advances
-    a NEED line toward STILL BLOCKED or retirement.
+    a ASK line toward STILL BLOCKED or retirement.
     """
     local = filter_need_lines(response, prev_counts, threshold)
     out = {
@@ -2346,7 +2442,7 @@ def tier_filter_reply(
         log.warning("tier-filter [%s]: CLI call failed: %s", name, e)
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("send_now"), list):
-        log.warning("tier-filter [%s]: CLI unavailable, using in-process NEED filter", name)
+        log.warning("tier-filter [%s]: CLI unavailable, using in-process ASK filter", name)
         return out
     out["lines"] = [str(line) for line in data["send_now"]]
     out["reply_id"] = reply_id or None
@@ -2391,13 +2487,13 @@ def ack_human_outbox(name: str, profile: str | None, ids: list[str]) -> bool:
 
 
 def ack_tier_filter_reply(name: str, profile: str | None, reply_id: str) -> bool:
-    """Commit a delivered reply's NEED retire counts; True when the CLI took it."""
+    """Commit a delivered reply's ASK retire counts; True when the CLI took it."""
     ok = run_cli(
         "conductor", "tier-filter", "--json", "--conductor", name, "--ack", reply_id,
         profile=profile, timeout=30,
     ).returncode == 0
     if not ok:
-        log.error("tier-filter [%s]: ack of reply %s failed; its NEED lines will repeat", name, reply_id[:12])
+        log.error("tier-filter [%s]: ack of reply %s failed; its ASK lines will repeat", name, reply_id[:12])
     return ok
 
 
@@ -2783,7 +2879,7 @@ async def send_discord_output(channel, text: str, name_tag: str = "", image_root
     The optional name_tag prefix is applied to the FIRST emitted segment only
     (matching the Telegram/Slack handlers), not repeated on every chunk.
     image_root is the replying conductor's own dir (conductor_image_root);
-    only images inside it are uploaded. Without one (NEED alerts, human
+    only images inside it are uploaded. Without one (ASK alerts, human
     outbox) markers are sent as plain text and nothing is uploaded.
     """
     if image_root is None:
@@ -3872,6 +3968,66 @@ def create_slack_app(config: dict):
 # ---------------------------------------------------------------------------
 
 
+def extract_discord_forwarded_text(message) -> str:
+    """Extract forwarded message text and attachment names from Discord message_snapshots.
+
+    Discord delivers forwarded messages with an empty outer ``message.content``
+    and places the forwarded payload in ``message.message_snapshots`` (either
+    discord.py's MessageSnapshot objects with ``.content``/``.attachments``, or
+    wrapped/dict ``message_snapshots[].message.{content,attachments}`` shapes).
+    Returns an empty string when there is no forwarded content or attachments.
+    """
+    snapshots = getattr(message, "message_snapshots", None)
+    if snapshots is None and isinstance(message, dict):
+        snapshots = message.get("message_snapshots")
+    if not isinstance(snapshots, (list, tuple)) or not snapshots:
+        return ""
+
+    parts: list[str] = []
+    for snap in snapshots:
+        if isinstance(snap, dict):
+            inner = snap.get("message")
+            if not isinstance(inner, dict):
+                inner = snap
+            raw_content = inner.get("content")
+            snap_attachments = inner.get("attachments")
+        else:
+            inner = getattr(snap, "message", None)
+            if inner is None:
+                inner = snap
+            if isinstance(inner, dict):
+                raw_content = inner.get("content")
+                snap_attachments = inner.get("attachments")
+            else:
+                raw_content = getattr(inner, "content", None)
+                snap_attachments = getattr(inner, "attachments", None)
+
+        snap_content = raw_content.strip() if isinstance(raw_content, str) else ""
+        att_names: list[str] = []
+        if isinstance(snap_attachments, (list, tuple)):
+            for att in snap_attachments:
+                if isinstance(att, dict):
+                    fname = att.get("filename") or att.get("name")
+                else:
+                    fname = getattr(att, "filename", None) or getattr(att, "name", None)
+                if isinstance(fname, str):
+                    clean_name = " ".join(fname.split())
+                    if clean_name:
+                        att_names.append(clean_name)
+
+        snap_parts: list[str] = []
+        if snap_content:
+            snap_parts.append(snap_content)
+        if att_names:
+            snap_parts.append("[attachments: " + ", ".join(att_names) + "]")
+        if snap_parts:
+            parts.append(" ".join(snap_parts))
+
+    if not parts:
+        return ""
+    return "[Forwarded] " + "\n---\n".join(parts)
+
+
 def create_discord_bot(config: dict):
     """Create and configure the Discord bot.
 
@@ -3958,6 +4114,8 @@ def create_discord_bot(config: dict):
 
     async def should_ignore_reply_to_other(message: discord.Message) -> bool:
         if not ignore_replies_to_others:
+            return False
+        if getattr(message, "message_snapshots", None):
             return False
 
         reference = getattr(message, "reference", None)
@@ -4183,9 +4341,11 @@ def create_discord_bot(config: dict):
             return
         if await should_ignore_reply_to_other(message):
             return
-        text = message.content
+        text = message.content or ""
         if listen_mode in ("mentions", "mentions_all_channels"):
             text = strip_bot_mentions(text)
+        if not text.strip():
+            text = extract_discord_forwarded_text(message)
         # Ignore empty messages
         if not text:
             return
@@ -5022,7 +5182,7 @@ def _os_heartbeat_daemon_installed() -> bool:
     return False
 
 
-# Scan-only NEED forwarding state (issue #2426). Lives next to the conductors
+# Scan-only ASK forwarding state (issue #2426). Lives next to the conductors
 # so it follows AGENT_DECK_CONDUCTOR_DIR and the legacy ~/.agent-deck layout.
 NEED_SCAN_STATE_FILE = "need-scan-state.json"
 
@@ -5036,7 +5196,7 @@ def load_need_scan_state(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as e:
-        log.warning("NEED scan: ignoring unreadable state %s: %s", path, e)
+        log.warning("ASK scan: ignoring unreadable state %s: %s", path, e)
         return {}
     conductors = data.get("conductors") if isinstance(data, dict) else None
     if not isinstance(conductors, dict):
@@ -5065,7 +5225,7 @@ def save_need_scan_state(path: Path, state: dict) -> None:
             os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError as e:
-        log.error("NEED scan: state save failed (%s): %s", path, e)
+        log.error("ASK scan: state save failed (%s): %s", path, e)
 
 
 async def need_scan_cycle(
@@ -5082,7 +5242,7 @@ async def need_scan_cycle(
     A reply is processed once: a NEW reply goes through filter_need_lines
     (#971), exactly like the in-process loop, so first sight forwards,
     repeats escalate then retire, and counts keep only the lines present in
-    that reply (a NEED that disappears and later recurs alerts again). An
+    that reply (an ASK that disappears and later recurs alerts again). An
     unchanged reply is skipped. need_state is updated only after the alert
     was delivered to at least one channel (otherwise the reply is retried on
     the next scan), and save_state() runs when anything changed.
@@ -5116,7 +5276,7 @@ async def need_scan_cycle(
                     get_session_output, conductor_session_title(name), profile=profile,
                 ),
             )
-            # A failed read is not a reply without NEED lines: keep the counts.
+            # A failed read is not a reply without ASK lines: keep the counts.
             if not response or response.startswith(SESSION_OUTPUT_ERROR_PREFIX):
                 continue
             reply_id = hashlib.sha256(response.encode("utf-8")).hexdigest()
@@ -5135,17 +5295,17 @@ async def need_scan_cycle(
                 prefix = f"[{name}] " if len(all_conductors) > 1 else ""
                 if not await deliver_tiered_reply(loop, name, profile, filtered, prefix, deliver):
                     log.error(
-                        "NEED scan [%s]: %d NEED line(s) NOT delivered (no channel ok); retrying next scan",
+                        "ASK scan [%s]: %d ASK line(s) NOT delivered (no channel ok); retrying next scan",
                         name, len(lines),
                     )
                     continue
                 if lines:
-                    log.info("NEED scan [%s]: forwarded %d NEED line(s)", name, len(lines))
+                    log.info("ASK scan [%s]: forwarded %d ASK line(s)", name, len(lines))
 
             need_state[name] = {"reply": reply_id, "counts": filtered["counts"]}
             changed = True
         except Exception as e:
-            log.error("NEED scan [%s] error: %s", name, e)
+            log.error("ASK scan [%s] error: %s", name, e)
 
     if changed:
         save_state()
@@ -5155,7 +5315,7 @@ async def _deliver_need_alert(
     alert_msg: str, tg_user_id, telegram_bot, slack_app, slack_channel_id,
     discord_bot, discord_channel_id, mattermost_bot=None,
 ) -> bool:
-    """Send a NEED alert to every configured channel; True if any accepted it."""
+    """Send an ASK alert to every configured channel; True if any accepted it."""
     delivered = False
     if telegram_bot and tg_user_id:
         try:
@@ -5193,23 +5353,23 @@ async def heartbeat_need_scan_loop(
     config: dict, telegram_bot=None, slack_app=None, slack_channel_id=None,
     discord_bot=None, discord_channel_id=None, mattermost_bot=None,
 ):
-    """Scan-only NEED: forwarder for OS-heartbeat mode (issue #2426).
+    """Scan-only ASK forwarder for OS-heartbeat mode (issue #2426).
 
     When systemd/launchd heartbeat timers drive the conductors, the bridge
-    must not send its own ticks (double-trigger). But NEED: -> channel
+    must not send its own ticks (double-trigger). But ASK -> channel
     forwarding used to live in the send-loop's reply handling, so with OS
     heartbeats installed (the default since conductor setup installs them)
-    NEED: lines never reached Slack/Telegram/Discord at all.
+    ASK lines never reached Slack/Telegram/Discord at all.
 
     This loop sends nothing. On entry and then every half heartbeat interval
     it runs need_scan_cycle. get_session_output returns only the latest
     reply and the OS timer is not phase-locked with this loop, so scanning
     at half the interval narrows the window in which two replies land
-    between scans and the earlier one's NEED lines are never seen; unchanged
+    between scans and the earlier one's ASK lines are never seen; unchanged
     replies are skipped, so the extra scans cost one read per conductor.
 
     State persists to CONDUCTOR_DIR/need-scan-state.json so a restart does
-    not re-alert. On the first start without that file, NEED lines in each
+    not re-alert. On the first start without that file, ASK lines in each
     conductor's current reply are forwarded once (they were never forwarded
     before, since OS-heartbeat mode dropped them).
     """
@@ -5218,7 +5378,7 @@ async def heartbeat_need_scan_loop(
     need_state = load_need_scan_state(state_path)
 
     log.info(
-        "NEED scan loop active (scan-only; OS heartbeat drives ticks; scan every %d s)",
+        "ASK scan loop active (scan-only; OS heartbeat drives ticks; scan every %d s)",
         scan_seconds,
     )
 
@@ -5230,7 +5390,7 @@ async def heartbeat_need_scan_loop(
                 discord_bot, discord_channel_id, mattermost_bot,
             )
         except Exception as e:
-            log.error("NEED scan cycle failed: %s", e)
+            log.error("ASK scan cycle failed: %s", e)
         await asyncio.sleep(scan_seconds)
 
 
@@ -5245,7 +5405,7 @@ async def heartbeat_loop(
         return
 
     if _os_heartbeat_daemon_installed():
-        log.info("OS heartbeat daemon detected; switching to scan-only NEED forwarding (no bridge ticks)")
+        log.info("OS heartbeat daemon detected; switching to scan-only ASK forwarding (no bridge ticks)")
         await heartbeat_need_scan_loop(
             config, telegram_bot, slack_app, slack_channel_id,
             discord_bot, discord_channel_id, mattermost_bot,
@@ -5259,8 +5419,8 @@ async def heartbeat_loop(
         mattermost_bot,
     )
 
-    # Per-conductor NEED: dedup state for issue #971 — tracks consecutive
-    # identical NEED lines so we can escalate-once-then-drop instead of
+    # Per-conductor ASK dedup state for issue #971 — tracks consecutive
+    # identical ASK lines so we can escalate-once-then-drop instead of
     # firing the same alert verbatim for 12+ hours.
     need_state_by_conductor: dict[str, dict] = {}
 
@@ -5290,23 +5450,10 @@ async def heartbeat_loop(
 
                 session_title = conductor_session_title(name)
 
-                # Scope heartbeat monitoring to this conductor's own group
-                # (mirrors the deployed bridge: per-conductor, not profile-wide).
+                # `sessions` keeps every row: the inbox lookup below reads the
+                # full list.
                 sessions = get_sessions_list(profile)
-                scoped_sessions = []
-                for s in sessions:
-                    s_title = s.get("title", "untitled")
-                    s_group = s.get("group", "") or ""
-                    if s_title.startswith("conductor-"):
-                        continue
-                    if s_group != name and not s_group.startswith(f"{name}/"):
-                        continue
-                    # Archived children neither count nor wake the conductor, as
-                    # in `status`. `sessions` keeps them: the inbox lookup below
-                    # reads the full list.
-                    if s.get("archived"):
-                        continue
-                    scoped_sessions.append(s)
+                scoped_sessions = _supervised_sessions(sessions, name)
 
                 waiting = sum(1 for s in scoped_sessions if s.get("status", "") == "waiting")
                 running = sum(1 for s in scoped_sessions if s.get("status", "") == "running")
@@ -5331,25 +5478,20 @@ async def heartbeat_loop(
                     continue
 
                 # Build heartbeat message with waiting/error session details
-                waiting_details = []
-                error_details = []
-                for s in scoped_sessions:
-                    s_title = s.get("title", "untitled")
-                    s_status = s.get("status", "")
-                    s_path = s.get("path", "")
-                    if s_status == "waiting":
-                        waiting_details.append(f"{s_title} (project: {s_path})")
-                    elif s_status == "error":
-                        error_details.append(f"{s_title} (project: {s_path})")
+                delivered = delivered_fingerprint_by_conductor.get(name, "")
+                waiting_details = _heartbeat_list(
+                    [s for s in scoped_sessions if s.get("status") == "waiting"], delivered)
+                error_details = _heartbeat_list(
+                    [s for s in scoped_sessions if s.get("status") == "error"], delivered)
 
                 parts = [
                     f"[HEARTBEAT] [{name}] Status: {waiting} waiting, "
                     f"{running} running, {idle} idle, {error} error, {stopped} stopped."
                 ]
                 if waiting_details:
-                    parts.append(f"Waiting sessions: {', '.join(waiting_details)}.")
+                    parts.append(f"Waiting sessions: {waiting_details}.")
                 if error_details:
-                    parts.append(f"Error sessions: {', '.join(error_details)}.")
+                    parts.append(f"Error sessions: {error_details}.")
                 if inbox_pending:
                     parts.append(f"Inbox: {inbox_pending} pending, run `agent-deck inbox drain self` first.")
                 if inbox_error:
@@ -5494,6 +5636,7 @@ async def heartbeat_loop(
                         wait_for_reply=True,
                         response_timeout=RESPONSE_TIMEOUT,
                         source=f"heartbeat:{name}",
+                        require_input_prompt=True,
                     ),
                 )
                 if not ok:
@@ -5513,7 +5656,7 @@ async def heartbeat_loop(
                 )
 
                 # Tier the reply (issue #2469): urgent lines now, with repeating
-                # NEED lines escalated once then retired (#971, counts on disk
+                # ASK lines escalated once then retired (#971, counts on disk
                 # via `conductor tier-filter`), info into the human outbox, a due
                 # digest as its own message. Falls back to the in-process
                 # filter_need_lines when the CLI call fails. The retire counts

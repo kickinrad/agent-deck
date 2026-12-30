@@ -27,7 +27,7 @@ func isFooterNotice(err error) bool {
 func (h *Home) setNotice(format string, args ...any) {
 	h.err = footerNotice{text: fmt.Sprintf(format, args...)}
 	h.errTime = time.Now()
-	uiLog.Info("ui_notice", slog.String("msg", h.err.Error()))
+	uiLog.Info("ui_notice", slog.String("msg", h.redactLog(h.err.Error())))
 }
 
 // lineCount words a number of lines: "1 line", "3 lines".
@@ -61,5 +61,7 @@ func (h *Home) explainKeyNeedsSession(action string) {
 // forkNotPossible is the footer reason for f/F on a session that cannot fork,
 // in the words `agent-deck session fork` uses.
 func forkNotPossible(inst *session.Instance) error {
-	return fmt.Errorf("session '%s' cannot be forked: no resumable session for tool %s", inst.Title, inst.Tool)
+	// Under the session's lock: a web PATCH writes title and tool (#3639).
+	f := inst.DisplayFieldsThreadSafe()
+	return fmt.Errorf("session '%s' cannot be forked: no resumable session for tool %s", f.Title, f.Tool)
 }

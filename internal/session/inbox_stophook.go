@@ -115,11 +115,12 @@ func drainForStopHook(instanceID string, stopHookActive bool, shown func(Transit
 	if !InboxHasPending(instanceID) {
 		return StopHookDecision{}, false, nil, nil
 	}
-	// A turn edge, even an untiered legacy one or a question, is not proof
-	// that the child's task completed. Leave it for inbox drain or the next
-	// prompt. A sentinel or terminal status blocks without labelling the
-	// ordinary edges as completed.
-	if !inboxHasStopHookWork(instanceID, shown) {
+	// Issue #2469, design principle 4: a busy parent is interrupted at its
+	// turn boundary only for urgent records. Info records stay queued and are
+	// injected by the prompt-time drain of the next turn the parent takes
+	// anyway (or by the info digest). When an urgent record is present the
+	// whole queue is drained so the info rides along in the same block.
+	if !InboxHasUrgentPending(instanceID) {
 		return StopHookDecision{}, false, nil, nil
 	}
 
@@ -151,18 +152,7 @@ func drainForStopHook(instanceID string, stopHookActive bool, shown func(Transit
 		return StopHookDecision{}, false, nil, err
 	}
 
-	// Recheck under the inbox lock: the triggering record could have been
-	// drained by another consumer since the peek. Select only completions and
-	// already shown records; plain edges stay queued for inbox drain.
-	drained, err := DrainInboxForParentWhere(instanceID, func(pending []TransitionNotificationEvent) []TransitionNotificationEvent {
-		var selected []TransitionNotificationEvent
-		for _, ev := range pending {
-			if stopHookTrigger(ev) || (shown != nil && shown(ev)) {
-				selected = append(selected, ev)
-			}
-		}
-		return selected
-	})
+	drained, err := DrainInboxForParent(instanceID)
 	if err != nil {
 		return StopHookDecision{}, false, nil, err
 	}
@@ -201,28 +191,6 @@ func drainForStopHook(instanceID string, stopHookActive bool, shown func(Transit
 	}, true, events, nil
 }
 
-func stopHookTrigger(ev TransitionNotificationEvent) bool {
-	status := normalizeStatusString(ev.ToStatus)
-	return ev.Kind == transitionKindFinished || status == string(StatusError) || status == string(StatusStopped)
-}
-
-func inboxHasStopHookWork(parentID string, shown func(TransitionNotificationEvent) bool) bool {
-	if fileHasContent(inboxInflightPathFor(parentID)) {
-		return true // recover an interrupted drain under the inbox lock
-	}
-	events, err := ReadInboxEventsForDisplay(parentID)
-	if err != nil {
-		return true // leave delivery to the durable consumer
-	}
-	reads := loadResultReads(parentID)
-	for _, ev := range events {
-		if (stopHookTrigger(ev) && !reads.covers(ev)) || (shown != nil && shown(ev)) {
-			return true
-		}
-	}
-	return false
-}
-
 // urgentLatencyMS returns the age of the newest urgent record in ms, or 0.
 func urgentLatencyMS(events []TransitionNotificationEvent, now time.Time) int64 {
 	var newest time.Time
@@ -255,6 +223,9 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if ev.Kind == transitionKindFinished && ev.DoneStatus != "" {
 			status = ev.DoneStatus
 		}
+		if ev.Reason != StopNone && (ev.Kind != transitionKindFinished || ev.needsAnswer()) {
+			status = string(ev.Reason)
+		}
 		title := ev.ChildTitle
 		if title == "" {
 			title = ev.ChildSessionID
@@ -286,6 +257,13 @@ func FormatInboxRecords(events []TransitionNotificationEvent, header string) str
 		if text := strings.TrimSpace(ev.Text); text != "" && text != strings.TrimSpace(ev.DoneSummary) {
 			b.WriteString(indentLines(text, "    "))
 			b.WriteByte('\n')
+		}
+		for _, ask := range ev.Asks {
+			b.WriteString(indentLines("open: "+ask.line(), "    "))
+			b.WriteByte('\n')
+		}
+		if len(ev.Asks) > 0 {
+			fmt.Fprintf(&b, "    answer each with: agent-deck session send %s 'Re \"<the ask>\": <answer>'\n", ev.ChildSessionID)
 		}
 	}
 	return b.String()

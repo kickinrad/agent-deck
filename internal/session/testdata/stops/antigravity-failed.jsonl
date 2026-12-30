@@ -1,0 +1,2 @@
+{"step_index": 0, "status": "DONE", "created_at": "2026-12-30T10:00:01Z", "type": "USER_INPUT", "content": "<USER_REQUEST>\nPaint the shed.\n</USER_REQUEST>"}
+{"step_index": 1, "status": "DONE", "created_at": "2026-12-30T10:00:02Z", "type": "PLANNER_RESPONSE", "content": "The brush broke.\n\n===AGENTDECK_DONE=== status=fail summary=no brush"}

@@ -120,11 +120,15 @@ func SeedSessionCacheForTest(t testing.TB, names ...string) {
 	sessionCacheMu.Lock()
 	sessionCacheData = data
 	sessionCacheTime = time.Now()
+	sessionCacheListsDefault = true
+	sessionCacheEpoch = pollStateEpoch.Load()
 	sessionCacheMu.Unlock()
 	t.Cleanup(func() {
 		sessionCacheMu.Lock()
 		sessionCacheData = nil
 		sessionCacheTime = time.Time{}
+		sessionCacheListsDefault = false
+		sessionCacheEpoch = 0
 		sessionCacheMu.Unlock()
 	})
 }
@@ -164,10 +168,12 @@ func SetServerAliveForTest(t testing.TB, alive bool) {
 	serverAliveVal = alive
 	serverAliveTime = time.Now()
 	serverAliveMu.Unlock()
-	t.Cleanup(func() {
-		serverAliveMu.Lock()
-		serverAliveVal = true
-		serverAliveTime = time.Time{}
-		serverAliveMu.Unlock()
-	})
+	t.Cleanup(resetServerAliveCache)
+}
+
+func resetServerAliveCache() {
+	serverAliveMu.Lock()
+	serverAliveVal = true
+	serverAliveTime = time.Time{}
+	serverAliveMu.Unlock()
 }

@@ -61,6 +61,7 @@ func loadFixture(t *testing.T) *fakeDeck {
 				s.WaitingSeconds = int64(r.Minutes * 60)
 			}
 		}
+		s.NeedsOwner = s.Status == "waiting"
 		d.sessions = append(d.sessions, s)
 	}
 	d.replies["a1000002-1700000002"] = "## Progress\n\nTests are running on the **new** build. I will report when they finish. Then I merge.\n\n```go\nfunc main() {}\n```"
@@ -84,7 +85,7 @@ func (d *fakeDeck) NeedsMe(context.Context) ([]Session, []HostError) {
 	d.lists++
 	var out []Session
 	for _, s := range d.sessions {
-		if s.Status == "waiting" && !s.Archived {
+		if s.NeedsOwner && !s.Archived {
 			out = append(out, s)
 		}
 	}

@@ -7,13 +7,16 @@ import (
 
 // PromptDetectorTool maps a session tool to the prompt detector arm that
 // reads its pane: Claude-compatible tools read as "claude", Codex-compatible
-// ones as "codex", anything else as itself.
+// ones as "codex", Antigravity-compatible ones as "antigravity", anything
+// else as itself.
 func PromptDetectorTool(tool string) string {
 	switch {
 	case IsClaudeCompatible(tool):
 		return "claude"
 	case IsCodexCompatible(tool):
 		return "codex"
+	case IsAntigravityCompatible(tool):
+		return "antigravity"
 	}
 	return tool
 }
@@ -24,8 +27,16 @@ func PromptDetectorTool(tool string) string {
 // is open, keys typed into the pane choose an option (digits, y/n/a, Escape),
 // so no automated path may type there. This is the rule `session send`'s
 // prompt guard applies before every key batch.
+//
+// For Codex it asks tmux.CodexMenuOpen directly: the substate ranks a
+// usage-limit or auth banner above the menu, and the model-switch picker is
+// drawn under such a banner.
 func InteractiveMenuOpen(tool, content string) bool {
-	return tmux.NewPromptDetector(PromptDetectorTool(tool)).ClassifySubstate(content) == tmux.SubstateInteractiveMenu
+	detectorTool := PromptDetectorTool(tool)
+	if detectorTool == "codex" {
+		return tmux.CodexMenuOpen(content)
+	}
+	return tmux.NewPromptDetector(detectorTool).ClassifySubstate(content) == tmux.SubstateInteractiveMenu
 }
 
 // PaneMenuOpen is InteractiveMenuOpen on a raw capture (ANSI intact), widened

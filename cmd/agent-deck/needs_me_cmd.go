@@ -36,8 +36,9 @@ func runNeedsMe(_ string, args []string, stdout, stderr io.Writer, sources func(
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: agent-deck needs-me [--json] [--timeout 3s]")
 		fmt.Fprintln(stderr)
-		fmt.Fprintln(stderr, "Sessions waiting for you, longest first: every local profile plus every configured")
-		fmt.Fprintln(stderr, "remote, asked in parallel. An unreachable host is listed under errors, never a failure.")
+		fmt.Fprintln(stderr, "Sessions that ask you something or are blocked on a prompt, and report to no other")
+		fmt.Fprintln(stderr, "session. Longest first, from every local profile and every configured remote, asked")
+		fmt.Fprintln(stderr, "in parallel. An unreachable host is listed under errors, never a failure.")
 		fmt.Fprintln(stderr, "Plain text prints one line per session. Read-only.")
 		fmt.Fprintln(stderr, "A remote is asked for its configured profile only; local: every profile.")
 		fs.PrintDefaults()

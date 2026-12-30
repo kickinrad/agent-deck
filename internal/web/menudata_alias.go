@@ -18,18 +18,15 @@ const (
 )
 
 type (
-	MenuSnapshot            = menudata.MenuSnapshot
-	MenuItem                = menudata.MenuItem
-	MenuGroup               = menudata.MenuGroup
-	MenuSession             = menudata.MenuSession
-	MenuDataLoader          = menudata.MenuDataLoader
-	MenuDataRevisionLoader  = menudata.MenuDataRevisionLoader
-	LiveStateMenuDataLoader = menudata.LiveStateMenuDataLoader
-	MenuSessionState        = menudata.MenuSessionState
-	MemoryMenuData          = menudata.MemoryMenuData
-	SessionMutator          = menudata.SessionMutator
-	WorktreeFinishOptions   = menudata.WorktreeFinishOptions
-	WorktreeFinishResult    = menudata.WorktreeFinishResult
+	MenuSnapshot          = menudata.MenuSnapshot
+	MenuItem              = menudata.MenuItem
+	MenuGroup             = menudata.MenuGroup
+	MenuSession           = menudata.MenuSession
+	MenuDataLoader        = menudata.MenuDataLoader
+	MemoryMenuData        = menudata.MemoryMenuData
+	SessionMutator        = menudata.SessionMutator
+	WorktreeFinishOptions = menudata.WorktreeFinishOptions
+	WorktreeFinishResult  = menudata.WorktreeFinishResult
 )
 
 // MemoryMenuData finds these optional interfaces on its fallback by type
@@ -37,11 +34,12 @@ type (
 // MenuDataRevision or ResolveMenuSession fails to compile instead of silently
 // turning off the live-state and revision refresh paths or the session lookup.
 var (
-	_ menudata.MenuDataLoader          = (*SessionDataService)(nil)
-	_ menudata.MenuDataRevisionLoader  = (*SessionDataService)(nil)
-	_ menudata.LiveStateMenuDataLoader = (*SessionDataService)(nil)
-	_ menudata.MenuSessionResolver     = (*SessionDataService)(nil)
-	_ menudata.MenuSessionResolver     = (*MemoryMenuData)(nil)
+	_ menudata.MenuDataLoader             = (*SessionDataService)(nil)
+	_ menudata.MenuDataRevisionLoader     = (*SessionDataService)(nil)
+	_ menudata.LiveStateMenuDataLoader    = (*SessionDataService)(nil)
+	_ menudata.LiveStateFingerprintLoader = (*SessionDataService)(nil)
+	_ menudata.MenuSessionResolver        = (*SessionDataService)(nil)
+	_ menudata.MenuSessionResolver        = (*MemoryMenuData)(nil)
 )
 
 // Same error values (not copies), so errors.Is matches either name.

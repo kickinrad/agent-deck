@@ -50,9 +50,6 @@ persist(rightRailPanelsSignal, 'agentdeck.rightRailPanels')
 // Sidebar status filter chips (running/waiting/error/idle).
 export const statusFiltersSignal = signal([])
 
-// Mobile bottom tab (mirror of activeTab on phones).
-export const mobileTabSignal = signal('fleet')
-
 // Sidebar column show/hide menu state.
 // Options added after a viewer persisted their choice are merged in with
 // their default, so the menu checkbox matches what the row renders; an
@@ -98,6 +95,17 @@ effect(() => {
 // sidebarRowsSignal — and therefore keyboard nav — sees the same filter the
 // user does. Session-scoped, as before.
 export const sidebarFilterSignal = signal('')
+
+// Remote section collapse map: { [remoteName]: true } while collapsed. Lifted
+// out of Sidebar.js useState for the same reason as the filter: keyboard nav
+// must skip the rows a collapsed section hides. Session-scoped, as before.
+export const remoteClosedSignal = signal({})
+
+// The remote session id that j/k selected and nothing has opened yet. Its
+// terminal waits for Enter, a row click or the Terminal tab, so keyboard
+// traversal never opens a remote socket (each takes one of the host's few
+// slots). selectSession clears it; only AppShell's moveFocus sets it.
+export const remotePendingSignal = signal(null)
 
 // Group collapse map: { [groupPath]: false }. Only collapsed groups appear;
 // an absent entry means open (the predicate Sidebar.js already used).

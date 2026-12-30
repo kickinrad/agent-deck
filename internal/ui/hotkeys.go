@@ -27,16 +27,21 @@ const (
 	hotkeyTogglePreview    = "toggle_preview"
 	hotkeyCycleGroupView   = "cycle_group_view"
 	hotkeyCycleTimeFilter  = "cycle_time_filter"
-	hotkeyMarkUnread       = "mark_unread"
-	hotkeyQuickApprove     = "quick_approve"
-	hotkeyPersonaPicker    = "persona_picker"
-	hotkeyPromptSession    = "prompt_session" // #1410: prompt the highlighted session without attaching
-	hotkeyQueueMessage     = "queue_message"
-	hotkeyToggleYolo       = "toggle_yolo"
-	hotkeyQuickFork        = "quick_fork"
-	hotkeyForkWithOptions  = "fork_with_options"
-	hotkeyCopyOutput       = "copy_output"
-	hotkeyCopyPane         = "copy_pane"
+	// hotkeySortOrder cycles the list's sort mode (manual → longest waiting →
+	// newest started → name → status). Unlike group_sort in config.toml it is a
+	// viewing preference of this machine and lives in ui_state, so pressing it
+	// reorders the list immediately, remote rows included.
+	hotkeySortOrder       = "sort_order"
+	hotkeyMarkUnread      = "mark_unread"
+	hotkeyQuickApprove    = "quick_approve"
+	hotkeyPersonaPicker   = "persona_picker"
+	hotkeyPromptSession   = "prompt_session" // #1410: prompt the highlighted session without attaching
+	hotkeyQueueMessage    = "queue_message"
+	hotkeyToggleYolo      = "toggle_yolo"
+	hotkeyQuickFork       = "quick_fork"
+	hotkeyForkWithOptions = "fork_with_options"
+	hotkeyCopyOutput      = "copy_output"
+	hotkeyCopyPane        = "copy_pane"
 	// hotkeyCopyInfo copies the preview pane's Repo / Path / Branch block
 	// (#791). It shipped hardcoded on "C"; that key now opens the context
 	// inspector, so this moved to "B" and became rebindable like everything
@@ -52,23 +57,35 @@ const (
 	hotkeyEditNotes        = "edit_notes"
 	hotkeyEditPaths        = "edit_paths"
 	hotkeyEditSession      = "edit_session"
-	hotkeyWorktreeSetup    = "worktree_setup"
-	hotkeyWorktreeFinish   = "worktree_finish"
-	hotkeyCreateGroup      = "create_group"
-	hotkeySearch           = "search"
-	hotkeyHelp             = "help"
-	hotkeySettings         = "settings"
-	hotkeyImport           = "import"
-	hotkeyReload           = "reload"
-	hotkeyRestartDeck      = "restart_deck"   // in-place TUI restart after an update landed on disk (restart.go)
-	hotkeyInstallUpdate    = "install_update" // run `agent-deck update` from the TUI (update_install.go)
-	hotkeyDetach           = "detach"
-	hotkeyWatcherPanel     = "watcher_panel"
-	hotkeyDeadLetters      = "dead_letters"
+	// hotkeySwitchHarness opens the Edit Session harness switcher while
+	// attached/embedded. Opt-in only: no control byte is stolen by default.
+	// It is not a home-screen key (Shift+P is), so it stays out of
+	// hotkeyActionOrder and never claims a key from the overview.
+	hotkeySwitchHarness  = "switch_harness"
+	hotkeyWorktreeSetup  = "worktree_setup"
+	hotkeyWorktreeFinish = "worktree_finish"
+	hotkeyCreateGroup    = "create_group"
+	hotkeySearch         = "search"
+	hotkeyHelp           = "help"
+	hotkeySettings       = "settings"
+	hotkeyImport         = "import"
+	hotkeyReload         = "reload"
+	hotkeyRestartDeck    = "restart_deck"   // in-place TUI restart after an update landed on disk (restart.go)
+	hotkeyInstallUpdate  = "install_update" // run `agent-deck update` from the TUI (update_install.go)
+	hotkeyDetach         = "detach"
+	hotkeyWatcherPanel   = "watcher_panel"
+	hotkeyDeadLetters    = "dead_letters"
 	// hotkeyTodos opens the owner's to-do list (docs/todos.md). Every
 	// letter is taken (see hotkeyReportProblem); "alt+o" (to-dO) is a chord
 	// no main-screen action, dialog or attach-loop intercept uses.
 	hotkeyTodos = "todos"
+	// hotkeyRemoteChat opens Chat mode on a remote session row (#3404):
+	// the conversation, a status line and a composer whose messages a local
+	// outbox delivers. Enter stays Terminal. Every letter is taken (see
+	// hotkeyReportProblem); "alt+c" (chat) is a chord no main-screen action
+	// or attach-loop intercept uses. Text areas bind it (capitalize a word);
+	// the Chat view checks its close key before its composer does.
+	hotkeyRemoteChat = "remote_chat"
 	// hotkeyTriggers opens the Triggers panel (#2702): every launchd job,
 	// systemd unit, watcher and bridge that wakes a session. The mockup asks
 	// for "T", which is restart_fresh; "alt+t" keeps the mnemonic on a chord
@@ -151,6 +168,7 @@ var hotkeyActionOrder = []string{
 	hotkeyTogglePreview,
 	hotkeyCycleGroupView,
 	hotkeyCycleTimeFilter,
+	hotkeySortOrder,
 	hotkeyMarkUnread,
 	hotkeyQuickApprove,
 	hotkeyPersonaPicker,
@@ -184,6 +202,7 @@ var hotkeyActionOrder = []string{
 	hotkeyWatcherPanel,
 	hotkeyDeadLetters,
 	hotkeyTodos,
+	hotkeyRemoteChat,
 	hotkeyTriggers,
 	hotkeyAgentsPanel,
 	hotkeyReportProblem,
@@ -215,6 +234,7 @@ var defaultHotkeyBindings = map[string]string{
 	hotkeyTogglePreview:    "v",
 	hotkeyCycleGroupView:   "t",
 	hotkeyCycleTimeFilter:  "*",
+	hotkeySortOrder:        "alt+s",
 	hotkeyMarkUnread:       "u",
 	hotkeyQuickApprove:     "alt+y",
 	hotkeyPersonaPicker:    "a",
@@ -234,6 +254,7 @@ var defaultHotkeyBindings = map[string]string{
 	hotkeyEditNotes:        "e",
 	hotkeyEditPaths:        "p",
 	hotkeyEditSession:      "P",
+	hotkeySwitchHarness:    "ctrl+]",
 	hotkeyWorktreeSetup:    "b",
 	hotkeyWorktreeFinish:   "W",
 	hotkeyCreateGroup:      "g",
@@ -248,6 +269,7 @@ var defaultHotkeyBindings = map[string]string{
 	hotkeyWatcherPanel:     "w",
 	hotkeyDeadLetters:      "alt+d",
 	hotkeyTodos:            "alt+o",
+	hotkeyRemoteChat:       "alt+c",
 	hotkeyTriggers:         "alt+t",
 	hotkeyAgentsPanel:      "alt+a",
 	hotkeyReportProblem:    "Z",
@@ -270,6 +292,9 @@ var hotkeyActionDefaultTriggers = map[string][]string{
 // renamedHotkeys maps old action names to new names for backward compatibility.
 var renamedHotkeys = map[string]string{
 	"toggle_gemini_yolo": hotkeyToggleYolo,
+	"handoff":            hotkeySwitchHarness,
+	"context_handoff":    hotkeySwitchHarness,
+	"switch_context":     hotkeySwitchHarness,
 }
 
 // defaultDisabledHotkeys are actions that keep a canonical key in
@@ -282,6 +307,7 @@ var renamedHotkeys = map[string]string{
 // attached tool.
 var defaultDisabledHotkeys = map[string]bool{
 	hotkeySwitchSession: true,
+	hotkeySwitchHarness: true,
 }
 
 func resolveHotkeys(overrides map[string]string) map[string]string {
@@ -682,6 +708,33 @@ func ResolvedSwitchByte(overrides map[string]string) byte {
 	return ctrlByteFromBinding(actionHotkey(bindings, hotkeySwitchSession))
 }
 
+// ResolvedSwitchHarnessByte returns the configured in-attach/embedded shortcut
+// byte that opens the harness/context handoff dialog for the focused session,
+// or 0 when it is unbound or refused. It is unbound by default (opt-in like
+// switch_session), because stealing a control byte from the attached program
+// needs explicit operator consent.
+func ResolvedSwitchHarnessByte(overrides map[string]string) byte {
+	return switchHarnessByte(resolveHotkeys(overrides))
+}
+
+// switchHarnessByte is the one place that decides whether the switch_harness
+// binding takes effect, so the attach loop, the embedded pane and the help all
+// agree. It yields to the detach and switch_session keys. Ctrl+I and Ctrl+M are
+// refused because terminals send the same byte for Tab and Enter, Ctrl+G
+// because it is the embedded pane's sidebar signal, and Ctrl+Q because the
+// embedded pane always detaches on it, even when detach is rebound.
+func switchHarnessByte(bindings map[string]string) byte {
+	key := ctrlByteFromBinding(actionHotkey(bindings, hotkeySwitchHarness))
+	switch key {
+	case '\t', '\r', embeddedSidebarToggleSignal, 0x11,
+		DetachByteFromBinding(actionHotkey(bindings, hotkeyDetach)),
+		ctrlByteFromBinding(actionHotkey(bindings, hotkeySwitchSession)):
+		return 0
+	default:
+		return key
+	}
+}
+
 // ScrollbackTrigger describes how the in-attach scrollback pager is opened.
 // The zero value means scrollback is disabled.
 type ScrollbackTrigger struct {
@@ -689,11 +742,6 @@ type ScrollbackTrigger struct {
 	KeyByte byte
 	// OnPageUp reports whether a bare PageUp opens the pager.
 	OnPageUp bool
-}
-
-// Enabled reports whether any trigger is configured.
-func (t ScrollbackTrigger) Enabled() bool {
-	return t.KeyByte != 0 || t.OnPageUp
 }
 
 // Label returns a short human-readable label for the configured trigger

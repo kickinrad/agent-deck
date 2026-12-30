@@ -16,10 +16,8 @@ func TestIssue3131_IdentityBlockSaysWhoIsWoken(t *testing.T) {
 		t.Errorf("the block must not promise a wake to every parent:\n%s", got)
 	}
 	for _, want := range []string{
-		"Your parent then receives one urgent record",
-		"start a line with NEED:",
-		"wakes an idle parent that is a conductor, that sent you the message you are answering, or that set `[inbox] wake_parents`",
-		"any other parent reads it on its next turn",
+		"Your parent hears of every stop",
+		"ASK question|approval|task: <words> [choice | choice]",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("identity block missing %q:\n%s", want, got)

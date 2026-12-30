@@ -88,8 +88,8 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `A` | Archive session — stops tmux, hides from default list; conversations/metadata untouched (**rebindable**) |
 | `Shift+U` | Unarchive session; does NOT auto-start tmux (**rebindable**) |
 | `^` | Toggle archived view (**rebindable**) |
-| `M` | Move session to a different group (**rebindable**) |
-| `m` | MCP Manager (Claude/Gemini/Cursor) (**rebindable**) |
+| `M` | Move session to a different group, or across hosts between this machine and an attached remote (**rebindable**) |
+| `m` | MCP Manager (Claude/Codex/Gemini/Cursor/OpenCode) (**rebindable**) |
 | `L` | Plugin Manager (Claude) (**rebindable**) |
 | `s` | Skills Manager (**rebindable**) |
 | `$` | Cost Dashboard |
@@ -99,8 +99,8 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `u` | Mark unread, idle -> waiting (**rebindable**) |
 | `Alt+y` | Quick approve — sends `1` to Claude (**rebindable**) |
 | `a` | New session for a persona in `~/.personas` (**rebindable**) |
-| `o` | Prompt session — send a one-line prompt without attaching (**rebindable**) |
-| `Q` | Queue a message for after the current turn (`queue_message`, **rebindable**) |
+| `o` | Prompt session — send a message without attaching, on a local or remote session row (**rebindable**) |
+| `Q` | Queue a message for after the current turn, on a local or remote session row (`queue_message`, **rebindable**) |
 | `C` | Inspect full context — everything the agent is being sent, ranked by cost (`context_inspector`, **rebindable**) |
 | `I` | Insert mode: keystrokes go straight to the selected session's pane until `Esc`; `Enter` submits. Insert mode is raw by design: it can submit unsent composer text, whatever is in the composer, including an operator's unsent draft |
 | `y` | Toggle YOLO mode (**rebindable**) |
@@ -110,8 +110,9 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `Shift+→` / `Shift+←` | Indent / outdent within current group (single-level nesting) |
 | `,` | Pin (cycles off -> top -> bottom -> off) |
 | `f` / `F` | Quick fork / fork with options (Claude/OpenCode/Pi/Codex/Oh My Pi/Antigravity) (**rebindable**) |
-| `x` | Send output to another session (**rebindable**) |
+| `x` | Send the selected session's output to another session, local or remote — prefilled in the target's composer, not submitted (**rebindable**) |
 | `alt+l` | Hand a reference to another session: pick this one, move to the target, `Enter` (or `alt+l`) drops, `Esc` cancels. Types a one-line pointer to the picked session (title, id, path, status, `agent-deck session output <id> -q`) into the target's composer and never presses Enter. Group rows, the same session and remote sessions are refused in place; nothing moves (**rebindable**: `[hotkeys].session_ref`) |
+| `alt+c` | Chat with the selected remote session: its conversation, a status line (pending, held, uncertain, last sync, Offline) and a composer; `Enter` on the row still opens Terminal (**rebindable**: `[hotkeys].remote_chat`). See [Chat mode](#chat-mode-for-remote-sessions) |
 | `E` | Exec shell in sandbox container (**rebindable**) |
 | `H` | Open a shell in a local or remote session's worktree (or project directory), split pane / window (**rebindable**) |
 | `p` | Edit multi-repo paths (**rebindable**) |
@@ -121,11 +122,21 @@ the setup wizard. It shows once; `Esc` skips it and it does not come back.
 | `W` | Finish worktree — merge + cleanup (**rebindable**) |
 | `w` | Watcher panel (**rebindable**) |
 
-On a running remote session, `H` opens the shell on that host and attaches using the configured SSH or mosh transport. The controller's `[ui].shell_split` setting still applies: `tmux` and `window` attach inline, while `iterm` opens the attach in a local iTerm2 split. The remote must also run an agent-deck version that supports `session attach --shell`.
+On a running remote session, `o` and `Q` open the same message composer as on a local row and reuse the remote chat SSH delivery path with the message on stdin (`o` uses `--no-wait --json`; `Q` uses durable `--queue --json --idempotency-key=...`, returning at once). Both probe the remote for required flags, pass `--message-sha256`, enforce a 1 MiB cap and a two-minute local timeout, report `sent`/`pending`/`refused`/`unknown`, and never retry a timeout on their own. Offline, stopped and queued remote rows refuse the composer locally, as local rows without a running pane do. `x` on either a local or remote row opens the send-output picker (windowed around the cursor down to 12 rows and re-windowed on resize) offering active, unarchived local and online remote sessions; cross-host forwarding requires a verified draft-capable agent composer on both local and remote destinations, strips control/escape sequences with no trailing newline, reads remote sources with bounded capture and `session_id` verification, pastes local targets through the input gate's framed paste transport under the send lock, and pre-fills remote targets via `session send --draft --require-input-prompt --require-draft-composer --message-sha256` (refusing older remotes that cannot guarantee a draft). `H` opens the shell on that host and attaches using the configured SSH or mosh transport. The controller's `[ui].shell_split` setting still applies: `tmux` and `window` attach inline, while `iterm` opens the attach in a local iTerm2 split. The remote must also run an agent-deck version that supports `session attach --shell`.
 
-For remote group headers, `Enter`/`Tab` toggles collapse and `h`/Left collapses or moves to the parent. A remote host header shows `v1.15.0 ↑` after its count when the remote runs an older agent-deck than this controller (the version is asked once per hour per remote on the session poll); `u` on that header opens "Update remote <name> from v<old> to v<new>?" and runs the same verified deploy as `agent-deck remote update <name>`. A remote session whose parent (for example its conductor) is in the same remote group is shown one level under it, as local sub-sessions are; with the parent absent it is shown flat. Remote-session reorder keys move only within the current remote group (a child only among its parent's children); the order is saved on the viewing machine, while remote group headers remain name-sorted.
+For remote group headers, `Enter`/`Tab` toggles collapse and `h`/Left collapses or moves to the parent. A remote host header shows `v1.15.0 ↑` after its count when the remote runs an older agent-deck than this controller (the version is asked once per hour per remote on the session poll); `u` on that header opens "Update remote <name> from v<old> to v<new>?" and runs the same verified deploy as `agent-deck remote update <name>`. A remote session whose parent (for example its conductor) is in the same remote group is shown one level under it, as local sub-sessions are; with the parent absent it is shown flat. Remote-session reorder keys require manual sort and move only within the current remote group (a child only among its parent's children); the session order is saved on the viewing machine. Remote group headers follow the order returned by the remote; siblings missing from its group list follow in name order, and a remote too old to report the list shows name order throughout. In "Active on top", this order applies separately above and below the divider. `K`/`J` (or `Shift+Up`/`Shift+Down`) on a remote group header moves it among sibling groups on that remote, where the order is persisted; other viewers see the updated order on their next refresh of that remote. The outer remote host headers are sorted by name and cannot be moved with these keys.
 
 Local parent rows with sub-sessions (for example a conductor and the sessions it spawned) carry a `▾N`/`▸N` child-fold badge after the row title. `Tab`/`l`/`→` toggles just that child list; `h`/`←` folds it shut, and on an already-folded parent continues to the window fold or the group collapse. Unfolding a parent also reopens its window rows, and a search jump or focus request to a hidden child unfolds its parent. Folded parents keep their own row, mirroring a collapsed group header, and the fold state persists per machine alongside the other view preferences. A remote parent row with children nested under it folds the same way, with the same badge in the classic list; on an already-folded remote parent `h`/`←` collapses its remote group. Remote folds are kept per remote, so the same session ID on two remotes folds independently, and a `session focus --remote` request to a hidden child unfolds its parent.
+
+### Chat mode for remote sessions
+
+`alt+c` on a remote session row opens Chat: the session's user and assistant messages, read from the owner host and cached under this profile, and a composer. Typing makes no remote call (the draft is saved locally); `Enter` writes the message to a local outbox and the TUI delivers it with `session send --queue` under an idempotency key, so a retry never queues it twice. Each message you wrote shows its state: `pending` (not sent yet), `claimed` (being sent), `sent`, `landed`, `held` (the remote refused it; `r` retries), `uncertain` or `failed`. `Tab` moves to your messages: `e` edits and `x` cancels one not sent yet, `r` retries a held one, `d` dismisses a finished or held one; `Esc` closes. While this TUI shows the same session in Terminal (attached, or in the embedded pane), unsent messages wait. A session whose harness Chat cannot read (anything but Claude, Codex and Pi) shows why, and `Enter` opens Terminal instead. On a remote whose agent-deck is too old, a banner says so: what you write waits in the outbox (still editable and cancellable) until the remote is updated, and `Enter` on an empty message opens Terminal. A message shows at most 12 lines. Chat syncs only while the TUI runs, and only for chats opened since it started. The cache keeps `[remote] chat_cache_rows` rows per chat (default 2000) and finished messages for `chat_retain_days` (default 7); `agent-deck remote clear-chat-cache <name> [session]` drops it.
+
+### Moving a session between local and a remote
+
+`M` on a local session offers the local groups followed by `Move to remote: <name>` for every attached remote; `M` on a remote session offers that remote's groups followed by `Move to this machine (local)`. The move uses the session captured when the menu opened. A cross-host move preflights the destination, stops the source, and transfers session metadata and chat history for supported tools (Claude Code, Codex, Gemini CLI, Pi, Oh My Pi and OpenCode). OpenCode 2 uses its chat export/import and requires OpenCode 2 on both hosts and the project or a parent directory in the destination's `[security] trusted_folders`. Oh My Pi chats that reference external image data are refused. The project must be outside the destination's Agent Deck and harness data directories. Agent Deck removes the source row after the destination confirms. The moved session is left stopped for you to review and start using the destination's local tool configuration. If the source is mid-turn or a foreground command is still running in its shell, a confirmation first asks before cancelling that turn or command; declining leaves the session untouched. Both hosts need an agent-deck version that supports the move.
+
+Only shell sessions can move without history. New transcript files use `0600` rather than the source permissions. A failed export or confirmed import failure triggers a restart attempt for a previously running source. Cancelled turns and commands cannot be restored. If the import outcome is unknown in either direction, leave the source stopped and retry from the CLI with the `--transfer-id` shown in the notice. Copy the ID before dismissing it.
 
 ### Copy & Text Selection
 
@@ -185,6 +196,7 @@ its own mouse capture regardless.
 | `^` | Filter: view archived sessions (toggle) |
 | `t` | Cycle group view: active-on-top / populated-on-top (**rebindable**). Active-on-top puts running/waiting/starting sessions above an `idle / done` divider; set `[ui] active_includes_idle = true` to keep idle sessions with a live pane on top as well (divider becomes `stopped / done`) |
 | `*` | Cycle time filter: today / 3 days / 7 days / 30 days / all (**rebindable**) |
+| `alt+s` | Cycle the list's sort mode: manual / longest waiting / newest started / name / status (**rebindable**: `[hotkeys].sort_order`). Applies at once to local groups and to every remote host's rows, and the choice is remembered across restarts until you cycle back to the configured mode. `longest waiting` puts error → waiting → idle first and, within each, the session that has waited longest on top (the order is held for 30 seconds); `manual` is the creation order and keeps the `K`/`J` arrangement. `K`/`J` is refused while a sort mode is active — switch back to manual to reorder |
 
 Inside the search prompt, the words `waiting`, `running`, `idle`, `error` and `stopped` filter by status; a leading slash (`/waiting`) is accepted too.
 
@@ -198,6 +210,7 @@ Inside the search prompt, the words `waiting`, `running`, `idle`, `error` and `s
 | `Ctrl+R` | Manual refresh / reload from disk (**rebindable**) |
 | `Ctrl+Q` | Detach, keeps tmux running (**rebindable**) |
 | `Ctrl+S` | Switch session, here or attached — unbound by default (**rebindable**) |
+| `Ctrl+]` | Switch harness / open Edit Session for the focused session, only while attached or embedded — unbound by default (**rebindable** as `switch_harness`; aliases `handoff`, `context_handoff`, `switch_context`) |
 | `PageUp` | Scrollback pager, while attached |
 | `Alt+A` | Agents panel; appears once an agent is adopted (**rebindable**) |
 | `$` | Cost Dashboard |
@@ -254,7 +267,7 @@ completion content are never rendered.
 
 **Fields (order: Name → Tool → Model → Reasoning effort → Path):**
 - Session name (optional: left empty, it is the folder name, made unique and cut to 50 characters; the empty field previews that exact name). With a worktree on, an empty name's branch is taken from that name
-- Command (claude/gemini/opencode/codex/kimi/custom) — the dialog remembers the last-used tool (persisted per profile, never written to config.toml; an explicit `default_tool` in config wins)
+- Command (claude/gemini/opencode/codex/kimi/devin/custom) — the dialog remembers the last-used tool (persisted per profile, never written to config.toml; an explicit `default_tool` in config wins)
 - Model ID (claude/codex/gemini/opencode/kimi): empty means the tool default; `↓` or `Space` opens the list of known IDs, or type any ID (CLI: `--model`)
 - Reasoning effort (claude/codex/antigravity): `←`/`→` or `Space` cycles the levels (CLI: `--effort`)
 - Project path (required, supports `~/`)
@@ -278,6 +291,8 @@ Edits the fields a session iterates on at runtime: Title, Harness (tool), Pin po
 **Controls:** `Tab`/`↓` `Shift+Tab`/`↑` move rows | `←`/`→` choose (pills) | `Space` toggle (checkboxes) | `Enter` save | `Esc` cancel. The footer says what the keys do on the focused row; on a changed harness or account row it reads "Enter switch (asks first)".
 
 A harness or account change is saved on its own (not together with other edits) and always asks first: a same-harness account change shows "Switch Account?" (from → to, what happens), a different harness shows the transfer disclosure. `y`/Switch runs it, `n`/Esc returns to the row with nothing written; the outcome is reported in a notice. CLI equivalents: `agent-deck session switch-account <session> <account>` (same flow), `agent-deck session set <session> account <name>`, `agent-deck session switch <session> --to-harness <tool> [--to-account <account>]` (preview with `session switch-preview`); `agent-deck accounts` lists the slots.
+
+While attached or embedded, the opt-in `[hotkeys].switch_harness` chord (unbound by default) opens this same dialog for the focused session without detaching first.
 
 ### MCP Manager (`m`)
 
@@ -335,6 +350,8 @@ A harness or account change is saved on its own (not together with other edits) 
 
 **Controls:** `Enter` fork | `Esc` cancel
 
+**Fork link:** a fork stays at the same level as other sessions and shows `⑂` on its row. Its preview header reads `⑂ fork of <origin title>`, with the title looked up live, so a renamed origin shows its new name and a removed one shows `(deleted)` (on a remote, an origin not loaded by the active-only view shows by its short id instead), and an origin switched to another harness is followed to its replacement. While a fork is selected its origin's row shows a highlighted `⑂`, and while an origin is selected its forks' `⑂` is highlighted.
+
 ### Delete Confirmation (`d`)
 
 **For sessions:** Warning about tmux kill, process termination
@@ -349,6 +366,7 @@ A harness or account change is saved on its own (not together with other edits) 
 
 - Fuzzy search session titles and groups
 - Max 10 results
+- Local sessions only by default; `[ui] search_remote_sessions = true` adds remote sessions (row ends in `@<remote>`, Enter jumps to the remote row). Closer matches come first; on equal matches local sessions come before remote ones
 - `↑/↓` or `Ctrl+K/J` navigate
 - `Enter` select | `Tab` switch to global | `Esc` close
 
@@ -401,6 +419,7 @@ Before the restart is armed (by the key or on its own) the TUI checks the file i
 | Cursor | 📝 | Blue |
 | Shell | 🐚 | Default |
 | Kimi Code | 🌙 | Purple |
+| Devin CLI | ◇ | Purple |
 
 ## Color Scheme (Tokyo Night)
 

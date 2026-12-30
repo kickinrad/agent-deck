@@ -39,8 +39,12 @@ type TurnJournalEntry struct {
 	Text        string    `json:"text,omitempty"`
 	DoneStatus  string    `json:"done,omitempty"`
 	DoneSummary string    `json:"summary,omitempty"`
-	Question    bool      `json:"q,omitempty"`
-	FromID      string    `json:"from_id,omitempty"`
+	// Reason and Asks are the stop this turn ended in (stop.go).
+	Reason StopReason `json:"reason,omitempty"`
+	Asks   []Ask      `json:"asks,omitempty"`
+	FromID string     `json:"from_id,omitempty"`
+	// Signal names a stop with no turn of its own (isStopSignal); empty on a turn.
+	Signal string `json:"sig,omitempty"`
 }
 
 // DefaultTurnJournalKeep bounds a child's journal when [inbox] journal_keep
@@ -149,22 +153,21 @@ func LastTurnJournalEntry(childID string) *TurnJournalEntry {
 	return last
 }
 
-// ReadTurnJournal returns the child's journaled turns with Seq > sinceSeq,
-// oldest first. sinceSeq 0 returns everything retained.
-func ReadTurnJournal(childID string, sinceSeq int64) ([]TurnJournalEntry, error) {
+// lastJournaledTurn is the newest journaled line that is a turn: last, or the
+// one before the stops (isStopSignal) that follow it.
+func lastJournaledTurn(last *TurnJournalEntry) *TurnJournalEntry {
+	if last == nil || last.Signal == "" {
+		return last
+	}
 	turnJournalMu.Lock()
 	defer turnJournalMu.Unlock()
-	entries, err := readTurnJournalLocked(TurnJournalPath(childID))
-	if err != nil {
-		return nil, err
-	}
-	out := entries[:0]
-	for _, e := range entries {
-		if e.Seq > sinceSeq {
-			out = append(out, e)
+	entries, _ := readTurnJournalLocked(TurnJournalPath(last.Child))
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Signal == "" {
+			return &entries[i]
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // RemoveTurnJournal deletes a child's journal (session removal sweep).
@@ -282,9 +285,6 @@ type InboxConfig struct {
 	// anyway before a digest wakes an idle parent (default 15; 0 = never
 	// wake for info).
 	InfoDigestMinutes *int `toml:"info_digest_minutes,omitempty"`
-	// QuestionWakes treats a trailing "?" / NEED: / QUESTION: line as urgent
-	// (default true).
-	QuestionWakes *bool `toml:"question_wakes,omitempty"`
 	// JournalKeep bounds each child's turn journal (default 256 lines).
 	JournalKeep int `toml:"journal_keep,omitzero"`
 	// WakeParents lets a record whose tier is in wake_on wake an idle
@@ -308,9 +308,6 @@ func (c InboxConfig) merged(o *InboxConfig) InboxConfig {
 	}
 	if o.InfoDigestMinutes != nil {
 		c.InfoDigestMinutes = o.InfoDigestMinutes
-	}
-	if o.QuestionWakes != nil {
-		c.QuestionWakes = o.QuestionWakes
 	}
 	if o.JournalKeep > 0 {
 		c.JournalKeep = o.JournalKeep
@@ -356,11 +353,6 @@ func (c InboxConfig) GetInfoDigestMinutes() int {
 	return *c.InfoDigestMinutes
 }
 
-// GetQuestionWakes returns whether questions are urgent (default true).
-func (c InboxConfig) GetQuestionWakes() bool {
-	return c.QuestionWakes == nil || *c.QuestionWakes
-}
-
 // GetWakeParents reports whether an idle non-conductor Claude or Codex parent is
 // woken for a record that wakes (default false).
 func (c InboxConfig) GetWakeParents() bool {
@@ -377,15 +369,6 @@ func (c InboxConfig) GetJournalKeep() int {
 
 // inboxConfigOverride is a test seam: when set it replaces the loaded config.
 var inboxConfigOverride *InboxConfig
-
-// ResolveInboxConfig returns the [inbox] settings for a parent, with the
-// conductor's [conductors.<name>.inbox] override applied when the parent title
-// is (a possibly decorated) conductor-<name>. A missing config yields the
-// defaults. Prefer ResolveInboxConfigForInstance when the parent instance is
-// at hand: it also follows a renamed conductor's stored name.
-func ResolveInboxConfig(parentTitle string) InboxConfig {
-	return resolveInboxConfigForConductor(inboxConductorNameFromTitle(parentTitle))
-}
 
 // ResolveInboxConfigForInstance is ResolveInboxConfig keyed by the parent's
 // resolved conductor name (ResolveConductorName). A nil parent yields the

@@ -1,6 +1,6 @@
  ●●○ Agent Deck  11 sessions                                           <version>
   All    ● 1   ◐ 2   ○ 6   ■ 1   ✕ 1   !@#& filter • 0 all • % open • …
- ⬆ <version> installed, press ctrl+t to restart agent-deck
+            ⬆ <version> installed, press ctrl+t to restart agent-deck
 SESSIONS                     │ PREVIEW
 ──────────────────────────── │ ─────────────────────────────────────────────────
 1·▾ alpha (7) ● 1 ◐ 1        │ claude-waiting  ◐ waiting
@@ -17,8 +17,8 @@ SESSIONS                     │ PREVIEW
    ├─ ○ pi-idle              │ ────────────────── Output ──────────────────
    ├─ ◐ claude-i18n          │ Claude Code synthetic fixture
    └─ ○ shell-live           │ ❯
-  ▾ remotes/lab (0) · host … │
+  ▾ remotes/lab (0) · offli… │
                              │
                              │
 ────────────────────────────────────────────────────────────────────────────────
-⏎ Attach n/N New R Restart o Send │    ↑↓ Nav / Search S Settings ? Help q Quit
+⏎ Attach n/N New R Restart o Msg │     ↑↓ Nav / Search S Settings ? Help q Quit

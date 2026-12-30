@@ -16,9 +16,9 @@ SESSIONS                     │ PREVIEW
    ├─ ○ pi-idle              │
    ├─ ◐ claude-i18n          │ ■ Process exited
    └─ ○ shell-live           │
-  ▾ remotes/lab (0) · host … │ The process ended or was stopped.
+  ▾ remotes/lab (0) · offli… │ The process ended or was stopped.
                              │ The session record is preserved for resuming.
                              │
                              │ Actions:
 ────────────────────────────────────────────────────────────────────────────────
-⏎ Attach n/N New R Restart o Send │    ↑↓ Nav / Search S Settings ? Help q Quit
+⏎ Attach n/N New R Restart o Msg │     ↑↓ Nav / Search S Settings ? Help q Quit

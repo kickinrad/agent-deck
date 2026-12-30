@@ -22,7 +22,7 @@ repo are right. Run `agent-deck --version` for the installed version.
 **Your AI agent command center**
 
 [![GitHub Stars](https://img.shields.io/github/stars/asheshgoplani/agent-deck?style=for-the-badge&logo=github&color=yellow&labelColor=1a1b26)](https://github.com/asheshgoplani/agent-deck/stargazers)
-[![Go Version](https://img.shields.io/badge/Go-1.26.11-00ADD8?style=for-the-badge&logo=go&labelColor=1a1b26)](https://go.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.26.12-00ADD8?style=for-the-badge&logo=go&labelColor=1a1b26)](https://go.dev)
 [![License](https://img.shields.io/badge/License-MIT-9ece6a?style=for-the-badge&labelColor=1a1b26)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20WSL-7aa2f7?style=for-the-badge&labelColor=1a1b26)](https://github.com/asheshgoplani/agent-deck)
 [![Latest Release](https://img.shields.io/github/v/release/asheshgoplani/agent-deck?style=for-the-badge&color=e0af68&labelColor=1a1b26)](https://github.com/asheshgoplani/agent-deck/releases)
@@ -158,11 +158,14 @@ Agent Deck works with any terminal-based AI tool:
 | **Codex** | Status detection, organization |
 | **Cursor** (terminal) | Status detection, organization |
 | **Kimi Code** (`kimi`) | Status detection (hook-driven with pane fallback), organization, launch, native session-ID persistence, restart/resume, model catalog |
+| **Devin CLI** (`devin`) | Status detection, organization, launch, native session-ID persistence, restart/resume |
 | **Custom tools** | Configurable via `[tools.*]` in config.toml |
 
 ## Installation
 
 **Works on:** macOS, Linux, Windows (WSL)
+
+**Windows:** [install WSL](https://learn.microsoft.com/en-us/windows/wsl/install) first, then run the command below inside WSL, not in PowerShell or Command Prompt.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/asheshgoplani/agent-deck/main/install.sh | bash
@@ -234,7 +237,7 @@ agent-deck mcp attach my-proj exa # Attach MCP to session
 | `/` / `G` | Search / Global search |
 | `r` | Restart session |
 | `d` | Delete |
-| `?` | Help (`Tab` for all keys) |
+| `?` | Help (`Tab` for all keys, `/` to search shortcuts) |
 
 See [TUI Reference](skills/agent-deck/references/tui-reference.md) for all shortcuts and [CLI Reference](skills/agent-deck/references/cli-reference.md) for all commands.
 
@@ -267,7 +270,7 @@ Agent Deck adds AI-specific intelligence on top of tmux: smart status detection 
 <details>
 <summary><b>Can I use it on Windows?</b></summary>
 
-Yes, via WSL (Windows Subsystem for Linux). [Install WSL](https://learn.microsoft.com/en-us/windows/wsl/install), then run the installer inside WSL. WSL2 is recommended for full feature support including MCP socket pooling.
+Yes, via WSL (Windows Subsystem for Linux). [Install WSL](https://learn.microsoft.com/en-us/windows/wsl/install), then run the installer inside WSL, not in PowerShell or Command Prompt. WSL2 is recommended for full feature support including MCP socket pooling.
 
 </details>
 
@@ -345,7 +348,7 @@ $SKILL_DIR/scripts/launch-subagent.sh "Title" "Prompt" --wait
 
 **Common mistake:** Do NOT use `<project-root>/scripts/launch-subagent.sh`. The scripts live inside the skill's own directory (plugin cache or project skills folder), NOT in the user's project root.
 
-**For plugin users**, the path looks like: `~/.claude/plugins/cache/agent-deck/agent-deck/<hash>/skills/agent-deck/scripts/`
+**For plugin users**, the path looks like: `~/.claude/plugins/cache/agent-deck/agent-deck/<hash>/agent-deck/scripts/`
 **For local development**, the path looks like: `<repo>/skills/agent-deck/scripts/`
 
 ## Quick Start
@@ -698,7 +701,7 @@ agent-deck add [path] [options]
 |------|-------------|
 | `-t, --title` | Session title |
 | `-g, --group` | Group path |
-| `-c, --cmd` | Command (claude, gemini, opencode, codex, kimi, custom) |
+| `-c, --cmd` | Command (claude, gemini, opencode, codex, kimi, devin, custom) |
 | `--parent` | Parent session (creates child) |
 | `--mcp` | Attach MCP (repeatable) |
 
@@ -720,7 +723,7 @@ agent-deck ls  # Alias
 
 `list --json --sync` is the remote poller's form (wire contract v1): one line of compact JSON, `{"sync":1,"epoch","cursor","full","more","next","scope","sessions","removed","counts":{"active","archived"}}`. `sessions` rows carry the fields a remote client decodes (`RemoteSessionInfo`) plus `order`. `--scope active|archived|all` (default `all`) picks the rows, `--cursor <epoch>.<seq>` from the previous reply asks only for what changed since (rows to upsert, ids in `removed`), and a missing or unusable cursor (another epoch, a lost journal) gets a full listing (`"full": true`). `--limit N` pages a reply: a delta page has `"more": true` and its own cursor, a full page a `next` token for `--page`. `--focus id,id` refreshes only those sessions plus running, waiting, starting, conductor and favourite ones and echoes the cursor. The server keeps its change journal in `list-sync.json` beside the profile's `state.db`. A build without `--sync` rejects it with `flag provided but not defined: -sync` (exit 2), and plain `list --json` output is unchanged.
 
-`list --cached --json` is the read path for tools that watch many sessions (status feed v1, issue #3220). It reads the profile's `state.db` read-only and starts no tmux process and captures no pane, so its cost stays flat under CPU load (about 30 ms for 500 sessions). It prints one line of JSON, `{"format":"agent-deck/status-feed","version":1,"profile","generated_at","sessions":[...]}`, versioned on its own, separate from the `list --json` array. Each row has `id`, `title`, `tool`, `group`, `parent_session_id` (when set), `archived`, `archived_at` (when archived), `status` (the status last stored by the TUI, the notify daemon or a lifecycle command), `status_changed_at` (when known), and `substate`: the last substate a status pass recorded (`""` = none), with `substate_detail`, `substate_changed_at`, `substate_observed_at` and `substate_age_ms` (`generated_at` minus `substate_observed_at`). The `substate_*` times are absent when no pass ever recorded one. `substate_observed_at` is when agent-deck last classified that session's pane (or recorded a verdict such as a terminated pane); a running TUI or notify daemon records a change on the pass that sees it and re-writes an unchanged substate at most every 30 s when the pane was classified again. A pass that reads status from hooks does not re-read the pane, so for hook-driven sessions (Claude, Codex) the substate can be older than the status: if `status_changed_at` is later than `substate_observed_at`, the substate predates the current status. A large `substate_age_ms` means nothing has classified that pane lately (no TUI or daemon running, or the session is not polled); a tool that needs a fresh answer can call `session show <id>` for it. `--no-archived` and `--include-superseded` work as for `list`; `--cached` needs `--json` and cannot be combined with `--all`, `--sync` or `--stats`. Fields are only added within a version; a removal or change of meaning bumps `version`. A missing `state.db` is an empty feed.
+`list --cached --json` is the read path for tools that watch many sessions (status feed v1, issue #3220). It reads the profile's `state.db` read-only and starts no tmux process and captures no pane, so its cost stays flat under CPU load (about 30 ms for 500 sessions). It prints one line of JSON, `{"format":"agent-deck/status-feed","version":1,"profile","generated_at","sessions":[...]}`, versioned on its own, separate from the `list --json` array. Each row has `id`, `title`, `tool`, `group`, `parent_session_id` (when set), `forked_from` (the id of the session it was forked from, when it is a fork), `archived`, `archived_at` (when archived), `status` (the status last stored by the TUI, the notify daemon or a lifecycle command), `status_changed_at` (when known), and `substate`: the last substate a status pass recorded (`""` = none), with `substate_detail`, `substate_changed_at`, `substate_observed_at` and `substate_age_ms` (`generated_at` minus `substate_observed_at`). The `substate_*` times are absent when no pass ever recorded one. `substate_observed_at` is when agent-deck last classified that session's pane (or recorded a verdict such as a terminated pane); a running TUI or notify daemon records a change on the pass that sees it and re-writes an unchanged substate at most every 30 s when the pane was classified again. A pass that reads status from hooks does not re-read the pane, so for hook-driven sessions (Claude, Codex) the substate can be older than the status: if `status_changed_at` is later than `substate_observed_at`, the substate predates the current status. A large `substate_age_ms` means nothing has classified that pane lately (no TUI or daemon running, or the session is not polled); a tool that needs a fresh answer can call `session show <id>` for it. `--no-archived` and `--include-superseded` work as for `list`; `--cached` needs `--json` and cannot be combined with `--all`, `--sync` or `--stats`. Fields are only added within a version; a removal or change of meaning bumps `version`. A missing `state.db` is an empty feed.
 
 ### remove - Remove session
 
@@ -776,7 +779,7 @@ agent-deck session unarchive <id|title>
 Archive stops the session and hides it from active lists; the row, transcript and data stay, and `session unarchive` restores it. The guarded form is for a parent cleaning up its own Claude or Codex worker: pass the parent's id and the `content_version` it read from `session output --json`. It archives only when the worker's parent (or report target) matches and the exact transcript version is unchanged, and the worker is either:
 
 - `waiting` with a completed, flushed terminal turn (`"outcome": "completed"`), or
-- definitely gone: its tmux session is proven absent on its own socket, every process its ownership receipt records is proven dead, it is not pinned, not queued, not `starting` within 5 minutes of its creation or last attach, and it was not created, attached or sent to in the last minute. Nothing is killed. The archive is written under the per-instance spawn lock with a compare-and-set on the row, so a start or restart since the worker was judged, or a send, attach, pin or re-parent before the write, makes it refuse. `"outcome"` is `gone`, or `gone_unfinished` when the worker died mid-turn (no completed terminal report).
+- definitely gone: its tmux session is proven absent on its own socket, every process its ownership receipt records is proven dead, it is not pinned, not queued, not `starting` within 5 minutes of its creation or last attach, and it was not created, attached or sent to in the last minute. Nothing is killed. The archive is written under the per-instance spawn lock with a compare-and-set on the row, so a start or restart since the worker was judged, or a send, attach, pin or re-parent before the write, makes it refuse. A start or restart that was waiting on that lock refuses once the archive is written, so the archived worker is not spawned. `"outcome"` is `gone`, or `gone_unfinished` when the worker died mid-turn (no completed terminal report).
 
 A worker whose tmux probe or ownership check is inconclusive counts as not gone, and a transcript or Codex submission marker that cannot be checked refuses rather than reporting `gone_unfinished`. A refusal exits 1 and changes nothing (an unknown id exits 2).
 
@@ -795,6 +798,8 @@ agent-deck session fork <id|title> [-t "title"] [-g "group"]
 ```
 
 Creates a new session with the same conversation context for supported tools.
+The fork records its origin as `forked_from` (the origin's id) in its `--json`
+output, `session show --json` and `list --json`; look the title up by id.
 
 **Requirements:**
 - Claude sessions must have a valid Claude session ID
@@ -815,6 +820,24 @@ agent-deck session attach <id|title>
 
 Interactive PTY mode. Press `Ctrl+Q` to detach.
 
+### session focus
+
+```bash
+agent-deck session focus <id|title> [--attach [--viewer-of <id|title> | --all-clients]] [--json]
+```
+
+Asks the running TUI (same profile) to select the session. `--attach` opens it and moves ONE terminal: the one viewing `--viewer-of`, else the one viewing the calling session, else the most recently active one on the target's tmux server (your own user's terminals only). When none moves, the TUI opens it on its next refresh. `--all-clients` keeps the old behaviour (every terminal on the target's tmux server switches).
+
+### switch
+
+```bash
+agent-deck switch "api server" [--json]         # in the AgentDeck Mac app, else this terminal
+agent-deck switch "api server" --viewer         # in the terminal where the user reads the calling session
+agent-deck switch "api server" --viewer-of docs # in the terminal where the user reads "docs"
+```
+
+`--viewer` / `--viewer-of` move only the most recently active terminal (of your own user) viewing that session: same tmux server, its client switches; another server, the agent-deck TUI reattaches through its focus request and a plain terminal is replaced by an attach. Nobody viewing: nothing moves, exit 4, JSON `status` `no_viewer` with `viewer_of` `{id, title}`; a move adds `client` (the tty). Without the flags the Mac app path is unchanged. Details: docs/switch.md.
+
 ### session show
 
 ```bash
@@ -825,9 +848,11 @@ Auto-detects current session if no ID provided.
 
 **JSON output includes:**
 - Session details (id, title, status, path, group, tool)
+- `color` matches `list --json`. It is a hex string such as `"#2f86d6"` or an ANSI palette index such as `"203"`. Both commands omit it when unset.
 - Claude/Gemini session ID
 - Attached MCPs (local, global, project)
 - tmux session name
+- `hook_status` / `hook_status_fresh`: the last status the agent's hooks reported and whether it is still fresh (`""` and `false` when no hook fired). Besides `running` and `waiting` it can be `dead` (the session ended; the closed pane reads error) or `exited` (the user quit with `/exit` or `logout`; the closed pane reads stopped). A Claude `/clear` or `/resume` reads `waiting` only while the pane is alive. See docs/claude-status-hooks.md for the hook file's `exit_disposition` field.
 
 ### session current
 
@@ -1082,7 +1107,7 @@ Auto-update settings.
 ```toml
 [updates]
 auto_update = false           # Auto-install updates
-check_enabled = true          # Check on startup
+check_enabled = true          # Automatic update checks and installs (false = none)
 check_interval_hours = 24     # Check frequency
 notify_in_cli = true          # Show in CLI commands
 ```
@@ -1090,7 +1115,7 @@ notify_in_cli = true          # Show in CLI commands
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `auto_update` | bool | `false` | Install updates without prompting. |
-| `check_enabled` | bool | `true` | Enable startup update checks. |
+| `check_enabled` | bool | `true` | Automatic update checks and installs. `false` turns off every automatic path (TUI, `web --no-tui`, `notify-daemon`, the daily timer, remote nudges, timer heal, remote sweep); `agent-deck update` still works. A `config.toml` that does not parse, or that agent-deck cannot reach (a config dir it cannot search, an unknown `HOME`), keeps them off too, until it can be read. The key is per host: what a controller pushes to its remotes follows the controller's `[updates]`, not the remote's. There is one daily timer per user, and it reads one `config.toml`: with a custom absolute `XDG_CONFIG_HOME`, `--install-timer` and a new install write it into the timer's environment (systemd `Environment=`, launchd `EnvironmentVariables`). With `false` (or an unreadable file), the automatic runs that still happen (the TUI and `web --no-tui` once per process, the timer's own run, notify-daemon start and `--ensure-timer`) check and install nothing, but when the installed timer reads another `config.toml` that does not turn updates off (for example `~/.config/agent-deck/config.toml` while you use a custom `XDG_CONFIG_HOME`, or the reverse), they rewrite its service (or plist) so it reads this one, keeping a backup of the old file; nothing else changes, and an inactive timer stays inactive. An automatic run never points the timer away from a `config.toml` that turns updates off; with updates on, the heal only adds a custom `XDG_CONFIG_HOME` to a timer that has none. `manage_timer = false`, a dev build and a test, CI or script-driven process leave the timer as it is; on macOS the timer's own run never rewrites its loaded plist (it would unload itself), so the next run outside it does. To choose by hand, run `agent-deck update --install-timer` from the environment you want, or remove the timer with `--uninstall-timer`. A value with a newline, another control character, a Unicode noncharacter or bytes that are not UTF-8 is refused and nothing is written. The other background services agent-deck writes (the notify daemon, the conductor bridge and heartbeat, and the standing-orders tick) carry a custom absolute `XDG_CONFIG_HOME` the same way, so they read the same `config.toml` as the run that set them up; With `false`, the same automatic runs also point one written by an older version (notify daemon, conductor heartbeat, standing-orders tick) that reads another, updates-on `config.toml` at this one: one `XDG_CONFIG_HOME` line or entry is added, the old file is kept as a backup, nothing is installed; systemd reloads and restarts only a unit that is running, launchd reloads only a loaded plist (never from inside that job, never from the Background domain). The timer check also reads the service's `<unit>.d/*.conf` drop-ins in the user unit dir, and a repoint moves a drop-in that overrides `XDG_CONFIG_HOME` to a backup. After turning updates off under a custom config folder, run `agent-deck conductor setup` once from that environment, so every service is written fresh, then restart the notify daemon so it picks up the new environment (Linux: `systemctl --user restart agent-deck-transition-notifier`; macOS: `launchctl kickstart -k gui/$(id -u)/com.agentdeck.transition-notifier`). With `false`, an active hand-made `agentdeck-autoupdate.timer` in `~/.config/systemd/user` whose service reads another, updates-on `config.toml` is stopped (`systemctl --user disable --now`, its files kept), since it cannot be pointed at this one; and an updates-on run that repairs a timer whose pinned binary is gone keeps the `XDG_CONFIG_HOME` the old service passed when that `config.toml` turns updates off. |
 | `check_interval_hours` | int | `24` | Hours between checks. |
 | `notify_in_cli` | bool | `true` | Show updates in CLI (not just TUI). |
 
@@ -1122,11 +1147,9 @@ Share MCP processes across sessions via Unix sockets.
 ```toml
 [mcp_pool]
 enabled = false             # Enable socket pooling
-auto_start = true           # Start pool on launch
 pool_all = false            # Pool ALL MCPs
 exclude_mcps = []           # Exclude from pool_all
 fallback_to_stdio = true    # Fallback if socket fails
-show_pool_status = true     # Show 🔌 indicator
 ```
 
 | Key | Type | Default | Description |
@@ -1135,6 +1158,8 @@ show_pool_status = true     # Show 🔌 indicator
 | `pool_all` | bool | `false` | Pool all available MCPs. |
 | `exclude_mcps` | array | `[]` | MCPs to exclude when `pool_all=true`. |
 | `fallback_to_stdio` | bool | `true` | Use stdio if socket unavailable. |
+
+**Deprecated, no effect:** `auto_start`, `shutdown_on_exit`, `show_pool_status`, `port_start`, `port_end`, `start_on_demand` and `socket_wait_timeout` still load but change nothing (the pool starts whenever `enabled = true`, and quitting the TUI asks whether to stop it). Loading a config that sets one logs a `config_key_ignored` warning; remove them.
 
 **Benefits:** 30 sessions x 5 MCPs = 150 processes -> 5 shared processes (90% memory savings).
 
@@ -1316,6 +1341,7 @@ description = "GitHub access"
 | Variable | Purpose |
 |----------|---------|
 | `AGENTDECK_PROFILE` | Override default profile |
+| `AGENT_DECK_HOME` | Absolute directory for a separate local deck’s config, data and caches. The deck selects its own tmux socket. Empty or unset keeps the usual layout. |
 | `CLAUDE_CONFIG_DIR` | Override Claude config dir |
 | `AGENTDECK_DEBUG=1` | Enable debug logging |
 
@@ -1520,8 +1546,8 @@ curl -fsSL https://raw.githubusercontent.com/asheshgoplani/agent-deck/main/unins
 **What gets removed:**
 - **Binary:** `~/.local/bin/agent-deck` or `/usr/local/bin/agent-deck`
 - **Homebrew:** `agent-deck` package (if installed via brew)
-- **tmux config:** The `# agent-deck configuration` block in `~/.tmux.conf`
-- **Data directory:** `~/.agent-deck/` (sessions, logs, config)
+- **tmux config:** The `# agent-deck configuration` block in `~/.tmux.conf` <!-- docsgen:ignore -->
+- **Data:** the XDG config/data/cache dirs (`~/.config/agent-deck/`, `~/.local/share/agent-deck/`, `~/.cache/agent-deck/`) and a legacy `~/.agent-deck/`
 
 Use `--keep-data` to preserve your sessions and configuration.
 
@@ -1568,7 +1594,7 @@ Complete reference for agent-deck Terminal UI features.
 | `R` | Restart session (reloads MCPs) |
 | `K` / `J` | Move item up/down in order |
 | `M` | Move session to different group |
-| `m` | Open MCP Manager (Claude/Gemini) |
+| `m` | Open MCP Manager (Claude/Codex/Gemini/Cursor/OpenCode) |
 | `s` | Open Skills Manager (Claude) |
 | `d` | Delete session or group |
 | `u` | Mark unread (idle -> waiting) |
@@ -1622,7 +1648,7 @@ Complete reference for agent-deck Terminal UI features.
 **Fields:**
 - Session name (required)
 - Project path (required, supports `~/`)
-- Command (claude/gemini/opencode/codex/kimi/custom)
+- Command (claude/gemini/opencode/codex/kimi/devin/custom)
 - Parent group (auto-selected)
 
 **Controls:** `Tab` move fields | `Enter` create | `Esc` cancel
@@ -1656,6 +1682,8 @@ Complete reference for agent-deck Terminal UI features.
 
 **Controls:** `Enter` fork | `Esc` cancel
 
+**Fork link:** a fork stays at the same level as other sessions and shows `⑂` on its row. Its preview header reads `⑂ fork of <origin title>`, with the title looked up live, so a renamed origin shows its new name and a removed one shows `(deleted)` (on a remote, an origin not loaded by the active-only view shows by its short id instead), and an origin switched to another harness is followed to its replacement. While a fork is selected its origin's row shows a highlighted `⑂`, and while an origin is selected its forks' `⑂` is highlighted.
+
 ### Delete Confirmation (`d`)
 
 **For sessions:** Warning about tmux kill, process termination
@@ -1670,6 +1698,7 @@ Complete reference for agent-deck Terminal UI features.
 
 - Fuzzy search session titles and groups
 - Max 10 results
+- Local sessions only by default; `[ui] search_remote_sessions = true` adds remote sessions (row ends in `@<remote>`, Enter jumps to the remote row). Closer matches come first; on equal matches local sessions come before remote ones
 - `↑/↓` or `Ctrl+K/J` navigate
 - `Enter` select | `Tab` switch to global | `Esc` close
 

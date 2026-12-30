@@ -3,15 +3,20 @@
 import { html } from 'htm/preact'
 import { useEffect, useRef, useCallback, useState } from 'preact/hooks'
 import { effect } from '@preact/signals'
-import { selectedIdSignal, sessionsSignal, authTokenSignal, wsStateSignal, readOnlySignal } from './state.js'
+import { selectedIdSignal, sessionsSignal, authTokenSignal, wsStateSignal, readOnlySignal, osc52ClipboardSignal, remoteControlEnabledSignal } from './state.js'
 import { apiFetch } from './api.js'
 import { EmptyStateDashboard } from './EmptyStateDashboard.js'
 import { terminalKeymap } from './terminalKeys.js'
 import { createPasteHandler } from './terminalPaste.js'
 import { installTerminalTouch } from './terminalTouch.js'
-import { registerOsc52Handler } from './terminalClipboard.js'
-import { createTerminalLinkHandler, installModifierClickLinks } from './terminalLinks.js'
-import { observeSession, shouldReattach, sessionStartedSignal, noteSessionStarted } from './terminalReconnect.js'
+import { fitPreservingScroll } from './terminalFit.js'
+import { registerOsc52Handler, trackTerminalGestures } from './terminalClipboard.js'
+import { createTerminalLinkHandler, createPlainUrlLinkProvider, installModifierClickLinks } from './terminalLinks.js'
+import {
+  observeSession, shouldReattach, sessionStartedSignal, noteSessionStarted,
+  wakeTerminalConnection, clearTerminalPongTimer,
+} from './terminalReconnect.js'
+import { parseRemoteSessionKey } from './phoneList.js'
 
 // xterm and its addons are ~145 KB gzipped and only needed once a session is
 // selected, so they load on demand instead of in the first-paint payload (the
@@ -35,22 +40,30 @@ function isMobileDevice() {
     window.matchMedia('(pointer: coarse)').matches
 }
 
-// Build WebSocket URL for a session (same pattern as app.js wsURLForSession)
+// Build WebSocket URL for a local or remote session (same pattern as app.js wsURLForSession)
 function wsURLForSession(sessionId, token, ignoreSize) {
   const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = new URL(
-    wsProto + '://' + window.location.host + '/ws/session/' + encodeURIComponent(sessionId)
-  )
+  const remote = parseRemoteSessionKey(sessionId)
+  const wsPath = remote
+    ? '/ws/remotes/' + encodeURIComponent(remote.remoteName) + '/sessions/' + encodeURIComponent(remote.sessionId)
+    : '/ws/session/' + encodeURIComponent(sessionId)
+  const url = new URL(wsProto + '://' + window.location.host + wsPath)
   // A phone attaches with ignore-size so it never shrinks the shared window.
   if (ignoreSize) url.searchParams.set('ignore-size', '1')
   if (token) url.searchParams.set('token', token)
   return url.toString()
 }
 
-export function TerminalPanel() {
+export function TerminalPanel({ visible = true } = {}) {
   const containerRef = useRef(null)
   const ctxRef = useRef(null)  // { terminal, fitAddon, ws, resizeObserver, controller, decoder, reconnectTimer, reconnectAttempt, wsReconnectEnabled, terminalAttached }
   const sessionId = selectedIdSignal.value
+  const remoteBlocked = !!parseRemoteSessionKey(sessionId) && !remoteControlEnabledSignal.value
+  // A remote socket holds one of the remote host's few terminal slots, so a
+  // remote session waits for its first attach until the pane says it is
+  // visible (TerminalPane also holds it back while j/k left the row unopened).
+  // Once attached it stays false, so tab switches never tear the live socket down.
+  const deferRemoteAttach = !visible && !!parseRemoteSessionKey(sessionId) && ctxRef.current?.sessionId !== sessionId
   // #782: terminal-fatal errors (e.g. TMUX_SESSION_NOT_FOUND) render as a
   // banner overlay rather than a `[error:CODE]` line on every WS reconnect.
   // null when there's no fatal error; an object { code, message, hint }
@@ -77,6 +90,7 @@ export function TerminalPanel() {
     const ctx = ctxRef.current
     if (!ctx) return
     if (ctx.reconnectTimer) clearTimeout(ctx.reconnectTimer)
+    clearTerminalPongTimer(ctx)
     if (ctx.ws) { ctx.ws.close(); ctx.ws = null }
     if (ctx.resizeObserver) ctx.resizeObserver.disconnect()
     if (ctx.controller) ctx.controller.abort()
@@ -88,6 +102,22 @@ export function TerminalPanel() {
   useEffect(() => {
     if (!containerRef.current || !sessionId) {
       cleanup()
+      setFatalError(null)
+      return
+    }
+    if (remoteBlocked) {
+      cleanup()
+      setFatalError({
+        code: 'REMOTE_CONTROL_DISABLED',
+        message: 'Remote terminal control is off.',
+        hint: 'Set [web] remote_control = true in config.toml to open remote terminals.',
+      })
+      return
+    }
+    if (deferRemoteAttach) {
+      cleanup()
+      // The previous session's banner (and its Reconnect) do not apply to this row.
+      setFatalError(null)
       return
     }
 
@@ -196,7 +226,7 @@ export function TerminalPanel() {
     }
 
     if (container.offsetWidth && container.offsetHeight) {
-      fitAddon.fit()
+      fitPreservingScroll(terminal, fitAddon)
     }
 
     // PERF-E: single AbortController for every listener registered in this
@@ -236,6 +266,8 @@ export function TerminalPanel() {
       controller,
       decoder: new TextDecoder(),
       reconnectTimer: null,
+      pongTimer: null,
+      pingsOutstanding: 0,
       reconnectAttempt: 0,
       wsReconnectEnabled: true,
       terminalAttached: false,
@@ -248,7 +280,7 @@ export function TerminalPanel() {
       clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
         if (!container.offsetWidth || !container.offsetHeight) return
-        fitAddon.fit()
+        fitPreservingScroll(terminal, fitAddon)
         const { cols, rows } = terminal
         if (cols >= 10 && rows >= 3 && ctx.ws && ctx.ws.readyState === WebSocket.OPEN && ctx.terminalAttached) {
           ctx.ws.send(JSON.stringify({ type: 'resize', cols, rows }))
@@ -270,6 +302,11 @@ export function TerminalPanel() {
     window.addEventListener('resize', () => scheduleFitAndResize(120), {
       signal: controller.signal,
     })
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', () => scheduleFitAndResize(90), {
+        signal: controller.signal,
+      })
+    }
 
     // Touch: one-finger drag scrolls, one-finger tap focuses so the phone
     // keyboard opens (#2680; tap-to-focus idea from #2765). Read-only
@@ -281,6 +318,11 @@ export function TerminalPanel() {
       controller,
     })
 
+    // Issue #3475: plain-text http(s) and file:// URLs are links too, opened
+    // through the same handler and policy as OSC 8 links. terminal.dispose()
+    // drops the provider with the terminal.
+    terminal.registerLinkProvider(createPlainUrlLinkProvider(terminal, linkHandler))
+
     // Issue #2675: Cmd-click (Ctrl-click off macOS) opens the hovered link even
     // when the app captures the mouse (tmux `mouse on`, Claude Code), where a
     // plain click goes to the app as mouse input.
@@ -288,10 +330,28 @@ export function TerminalPanel() {
 
     // Keyboard input forwarding (desktop + mobile; server gates on ReadOnly).
     // sendInput is the single guarded path to the pane -- every producer
-    // (onData, the key remapper, paste) funnels through it.
+    // (onData, the key remapper, paste) funnels through it. For remote sockets
+    // only (which enforce a 64 KiB read limit), large pastes are chunked at
+    // 8192 UTF-16 code units (<=48 KiB even if every character is 6-byte
+    // JSON-escaped) without splitting surrogate pairs; local terminals send
+    // input in a single frame unchanged.
+    const isRemote = !!parseRemoteSessionKey(sessionId)
+    const MAX_REMOTE_INPUT_CHUNK = 8192
     const sendInput = (data) => {
       if (!ctx.ws || ctx.ws.readyState !== WebSocket.OPEN || !ctx.terminalAttached || readOnlySignal.value) return
-      ctx.ws.send(JSON.stringify({ type: 'input', data }))
+      if (!isRemote || data.length <= MAX_REMOTE_INPUT_CHUNK) {
+        ctx.ws.send(JSON.stringify({ type: 'input', data }))
+        return
+      }
+      for (let i = 0; i < data.length; ) {
+        let end = Math.min(i + MAX_REMOTE_INPUT_CHUNK, data.length)
+        if (end < data.length) {
+          const code = data.charCodeAt(end - 1)
+          if (code >= 0xd800 && code <= 0xdbff) end -= 1
+        }
+        ctx.ws.send(JSON.stringify({ type: 'input', data: data.slice(i, end) }))
+        i = end
+      }
     }
     const inputDisposable = terminal.onData(sendInput)
 
@@ -324,8 +384,14 @@ export function TerminalPanel() {
 
     // #2370: OSC 52 copies from the pane (tmux copy mode, Claude Code's
     // selection) reach the browser clipboard. Writes only; see
-    // registerOsc52Handler. Disposed with the terminal.
-    registerOsc52Handler(terminal)
+    // registerOsc52Handler. Disposed with the terminal. WUI-1: gated by the
+    // live `[web] osc52_clipboard` and by real (trusted) keypresses, clicks
+    // and mouse releases in this panel's own container (default: within 2 s
+    // of one).
+    registerOsc52Handler(terminal, undefined, {
+      mode: () => osc52ClipboardSignal.value,
+      gestures: trackTerminalGestures(container, { signal: controller.signal }),
+    })
 
     terminal.writeln('Connecting to terminal...')
 
@@ -348,6 +414,8 @@ export function TerminalPanel() {
     }
 
     function connectWS(reconnecting) {
+      clearTerminalPongTimer(ctx)
+      ctx.pingsOutstanding = 0
       if (ctx.ws) { ctx.ws.close(); ctx.ws = null }
       ctx.terminalAttached = false
       ctx.wsReconnectEnabled = true
@@ -356,6 +424,7 @@ export function TerminalPanel() {
       const ws = new WebSocket(wsURLForSession(sessionId, token, mobile))
       ws.binaryType = 'arraybuffer'
       ctx.ws = ws
+      ctx.wsStartedAt = Date.now()
 
       // PERF-E: extract handlers so each addEventListener call stays compact
       // and the { signal: controller.signal } option sits within a few chars
@@ -367,13 +436,24 @@ export function TerminalPanel() {
         ctx.reconnectAttempt = 0
         wsStateSignal.value = 'connected'
         ws.send(JSON.stringify({ type: 'ping' }))
+        ctx.pingsOutstanding += 1
       }
       function onWsMessage(event) {
         if (ctx.ws !== ws) return
         if (typeof event.data === 'string') {
           try {
             const payload = JSON.parse(event.data)
+            const isRemoteSession = !!parseRemoteSessionKey(sessionId)
             if (payload.type === 'status') {
+              // Only the pong proves the server read the wake ping; output
+              // buffered before a sleep can still arrive on a dead socket.
+              // The server answers pings in order, so the deadline ends only
+              // when every ping sent on this socket has its pong (a late pong
+              // for the open-time ping must not satisfy a wake ping).
+              if (payload.event === 'pong') {
+                ctx.pingsOutstanding = Math.max(0, ctx.pingsOutstanding - 1)
+                if (ctx.pingsOutstanding === 0) clearTerminalPongTimer(ctx)
+              }
               if (payload.event === 'connected') {
                 readOnlySignal.value = !!payload.readOnly
                 if (terminal) terminal.options.disableStdin = !!payload.readOnly
@@ -383,21 +463,40 @@ export function TerminalPanel() {
                 scheduleFitAndResize(0)
               } else if (payload.event === 'session_closed') {
                 ctx.terminalAttached = false
+                // For remote sessions, SSH exits cleanly when the remote tmux
+                // session is stopped, queued, or exits. Stop auto-reconnecting
+                // so the browser does not hammer the remote with dedicated SSH
+                // handshakes every 350ms; surface the Reconnect banner instead.
+                if (isRemoteSession) {
+                  if (ctx.pendingRestartUntil && Date.now() <= ctx.pendingRestartUntil && !ctx.reattachQueued) {
+                    ctx.pendingRestartUntil = 0
+                    ctx.reattachQueued = true
+                    setFatalError(null)
+                    setReconnectKey((k) => k + 1)
+                    return
+                  }
+                  ctx.pendingRestartUntil = 0
+                  ctx.wsReconnectEnabled = false
+                  setFatalError({
+                    code: 'REMOTE_SESSION_CLOSED',
+                    message: 'Remote terminal session disconnected.',
+                    hint: 'Use Reconnect below (or Start / Restart above) to attach again.',
+                  })
+                  wsStateSignal.value = 'disconnected'
+                }
               }
             } else if (payload.type === 'error') {
               if (payload.code === 'TERMINAL_ATTACH_FAILED' || payload.code === 'TMUX_SESSION_NOT_FOUND') {
                 ctx.terminalAttached = false
               }
-              // #782: TMUX_SESSION_NOT_FOUND is terminal-fatal — the
-              // session is gone, so reconnecting will just emit the same
-              // error in a tight loop and spam the terminal. Stop the
-              // reconnect cycle and surface a banner with the actionable
-              // hint from the server.
-              if (payload.code === 'TMUX_SESSION_NOT_FOUND') {
+              // #782: TMUX_SESSION_NOT_FOUND (and remote TERMINAL_ATTACH_FAILED)
+              // is terminal-fatal — stop the reconnect cycle and surface a
+              // banner with the actionable hint from the server.
+              if (payload.code === 'TMUX_SESSION_NOT_FOUND' || (isRemoteSession && payload.code === 'TERMINAL_ATTACH_FAILED')) {
                 ctx.wsReconnectEnabled = false
                 setFatalError({
                   code: payload.code,
-                  message: payload.message || 'tmux session is not available',
+                  message: payload.message || (isRemoteSession ? 'failed to attach remote terminal' : 'tmux session is not available'),
                   hint: payload.hint || '',
                 })
                 wsStateSignal.value = 'disconnected'
@@ -419,8 +518,17 @@ export function TerminalPanel() {
       }
       function onWsClose() {
         if (ctx.ws !== ws) return
+        clearTerminalPongTimer(ctx)
         ctx.ws = null
         ctx.terminalAttached = false
+        if (ctx.pendingRestartUntil && Date.now() <= ctx.pendingRestartUntil && !ctx.reattachQueued) {
+          ctx.pendingRestartUntil = 0
+          ctx.reattachQueued = true
+          setFatalError(null)
+          setReconnectKey((k) => k + 1)
+          return
+        }
+        ctx.pendingRestartUntil = 0
         if (ctx.wsReconnectEnabled) {
           scheduleReconnect()
           return
@@ -434,6 +542,23 @@ export function TerminalPanel() {
       ws.addEventListener('close', onWsClose, { signal: controller.signal })
     }
 
+    function wakeTerminalWS() {
+      // A hidden page waits for its visibilitychange wake (e.g. 'online' while hidden).
+      if (document.visibilityState !== 'visible') return
+      wakeTerminalConnection(ctx, connectWS, { cancelled, openState: WebSocket.OPEN, connectingState: WebSocket.CONNECTING, remote: !!parseRemoteSessionKey(sessionId) })
+    }
+    function onTerminalPageShow(event) {
+      if (event.persisted) wakeTerminalWS()
+    }
+    function onTerminalVisibilityChange() {
+      if (document.visibilityState === 'visible') wakeTerminalWS()
+      // A probe pending at hide time must not fire while hidden or shorten the next wake's deadline.
+      else clearTerminalPongTimer(ctx)
+    }
+    window.addEventListener('online', wakeTerminalWS, { signal: controller.signal })
+    window.addEventListener('pageshow', onTerminalPageShow, { signal: controller.signal })
+    document.addEventListener('visibilitychange', onTerminalVisibilityChange, { signal: controller.signal })
+
     connectWS(false)
     if (!mobile) terminal.focus()
 
@@ -444,15 +569,32 @@ export function TerminalPanel() {
       cleanup()
     }
     }
-  }, [sessionId, reconnectKey, cleanup])
+  }, [sessionId, reconnectKey, cleanup, remoteBlocked, deferRemoteAttach])
 
-  // #2432: a terminal halted by TMUX_SESSION_NOT_FOUND reattaches by itself
-  // once its session runs again, however it was started: the banner, the
-  // header or sidebar Start/Restart (noteSessionStarted), or the CLI/TUI
-  // (the SSE status turning live). Same rebuild as the banner's Restart:
-  // clear the banner and bump reconnectKey.
+  // #2432: a terminal halted by TMUX_SESSION_NOT_FOUND (or remote
+  // session_closed / TERMINAL_ATTACH_FAILED) reattaches by itself once its
+  // session runs again, however it was started: the banner, the header or
+  // sidebar Start/Restart (noteSessionStarted), or the CLI/TUI (local SSE).
   useEffect(() => {
     if (!sessionId) return
+    if (parseRemoteSessionKey(sessionId)) {
+      let seenSeq = sessionStartedSignal.peek()?.seq ?? 0
+      return effect(() => {
+        const started = sessionStartedSignal.value
+        if (!started || started.seq <= seenSeq) return
+        seenSeq = started.seq
+        if (started.id !== sessionId) return
+        const ctx = ctxRef.current
+        if (!ctx || ctx.sessionId !== sessionId || ctx.reattachQueued) return
+        if (!ctx.wsReconnectEnabled) {
+          ctx.reattachQueued = true
+          setFatalError(null)
+          setReconnectKey((k) => k + 1)
+        } else {
+          ctx.pendingRestartUntil = Date.now() + 15000
+        }
+      })
+    }
     let prev = null
     return effect(() => {
       const next = observeSession(sessionsSignal.value, sessionStartedSignal.value, sessionId, prev)
@@ -470,6 +612,8 @@ export function TerminalPanel() {
   if (!sessionId) {
     return html`<${EmptyStateDashboard} />`
   }
+
+  const remoteTarget = parseRemoteSessionKey(sessionId)
 
   // #782: actionable banner for terminal-fatal errors (currently only
   // TMUX_SESSION_NOT_FOUND). The xterm canvas stays mounted underneath so
@@ -496,7 +640,7 @@ export function TerminalPanel() {
     <div class="term-frame" style="position: relative;">
       <div class="term-strip">
         <span class="tdots"><i/><i/><i/></span>
-        <span class="tpath">session · ${sessionId}</span>
+        <span class="tpath">${remoteTarget ? `remote · ${remoteTarget.remoteName} · ${remoteTarget.sessionId}` : `session · ${sessionId}`}</span>
         <span style="flex: 1;"/>
       </div>
       <div style="flex: 1; min-height: 0; min-width: 0; overflow: hidden; padding: 14px 16px;">
@@ -522,8 +666,8 @@ export function TerminalPanel() {
               <div style="font-size: 12.5px; color: var(--text); margin-top: 4px;">${fatalError.message}</div>
               ${fatalError.hint && html`<div style="font-size: 11.5px; color: var(--muted); margin-top: 6px;">${fatalError.hint}</div>`}
               <div style="display: flex; gap: 8px; margin-top: 10px;">
-                ${fatalError.loadFailed
-                  ? html`<button type="button" class="btn primary" onClick=${() => setReconnectKey((k) => k + 1)}>Retry</button>`
+                ${fatalError.loadFailed || remoteTarget
+                  ? html`<button type="button" class="btn primary" onClick=${() => setReconnectKey((k) => k + 1)}>${fatalError.loadFailed ? 'Retry' : 'Reconnect'}</button>`
                   : html`<button type="button" class="btn primary" onClick=${handleFatalRestart}>Restart session</button>`}
                 <button type="button" class="btn ghost" onClick=${() => setFatalError(null)}>Dismiss</button>
               </div>

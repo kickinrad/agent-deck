@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -204,11 +205,11 @@ func (h *Home) partitionParentFolds(now time.Time) (folds map[string]bool, filte
 			if s == nil || !h.parentChildrenCollapsed[s.ID] || s.IsArchived() != viewArchived {
 				continue
 			}
-			if h.statusFilter != "" && !viewArchived && !h.matchesStatusFilter(h.statusFilter, s.Status) {
+			if h.statusFilter != "" && !viewArchived && !h.matchesStatusFilter(h.statusFilter, h.sessionStatus(s)) {
 				filtered = true
 				continue
 			}
-			if h.timeFilter != session.TimeFilterAll && !h.timeFilter.Matches(s.DisplayLastActivityTime(), now) {
+			if h.timeFilter != session.TimeFilterAll && !h.timeFilter.Matches(h.sessionActivityTime(s), now) {
 				filtered = true
 				continue
 			}
@@ -397,7 +398,12 @@ func (h *Home) captureSelectedItemIdentity() selectedItemIdentity {
 		return selectedItemIdentity{windowIndex: -1}
 	}
 
-	item := h.flatItems[h.cursor]
+	return identityForItem(h.flatItems[h.cursor])
+}
+
+// identityForItem is the stable identity of one row: what the cursor (or a
+// jump hint) points at, independent of the row's index.
+func identityForItem(item session.Item) selectedItemIdentity {
 	identity := selectedItemIdentity{windowIndex: -1}
 	switch item.Type {
 	case session.ItemTypeGroup:
@@ -474,16 +480,40 @@ func (h *Home) rebuildFlatItemsPreservingSelectionAt(identity selectedItemIdenti
 
 // rebuildFlatItems rebuilds the flattened view from group tree
 func (h *Home) rebuildFlatItems() {
+	// Sorted rebuilds can move a session even when the caller only changed
+	// an unrelated group. Manual moves still use their explicit row index.
+	h.applySortModeOverride()
+	if session.CurrentGroupSortMode() != session.GroupSortCreation {
+		selected := h.captureSelectedItemIdentity()
+		if selected.sessionID != "" || selected.remoteSessionID != "" || selected.windowSessionID != "" {
+			h.rebuildFlatItemsPreservingSelection(selected)
+			return
+		}
+	}
 	h.rebuildFlatItemsAt(time.Now())
 }
 
 func (h *Home) rebuildFlatItemsAt(now time.Time) {
+	// The sort key's choice outranks config.toml's group_sort; re-assert it
+	// before reading the order, in case a config reload just applied the file.
+	h.applySortModeOverride()
 	// Tell poll goroutines which view is open and what is selected
 	// (remote_sync.go), once this rebuild has settled the filters.
 	defer h.noteRemoteHotTargets()
 	h.nextTimeFilterExpiry = time.Time{}
-	h.jumpMode = false
-	h.jumpBuffer = ""
+	// Jump hints are handed out by row position. A background rebuild (a
+	// tick in a grouped view, a storage reload, a remote poll) that leaves
+	// every hint on the same row must not close jump mode or drop the letters
+	// typed so far; close it only when a hint would now select another row.
+	if h.jumpMode {
+		before := jumpTargetIdentities(h.flatItems)
+		defer func() {
+			if !slices.Equal(before, jumpTargetIdentities(h.flatItems)) {
+				h.jumpMode = false
+				h.jumpBuffer = ""
+			}
+		}()
+	}
 
 	startStatusFilter, startTimeFilter := h.statusFilter, h.timeFilter
 	parentFolds, foldsFiltered := h.partitionParentFolds(now)
@@ -531,7 +561,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
 				continue
 			}
 			for _, inst := range group.Sessions {
-				if inst != nil && !inst.IsArchived() && h.matchesStatusFilter(h.statusFilter, inst.Status) {
+				if inst != nil && !inst.IsArchived() && h.matchesStatusFilter(h.statusFilter, h.sessionStatus(inst)) {
 					markGroupPathAndAncestors(groupsWithMatches, group.Path)
 				}
 			}
@@ -547,7 +577,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
 				}
 			} else if item.Type == session.ItemTypeSession && item.Session != nil {
 				// Keep session if it matches the filter
-				if h.matchesStatusFilter(h.statusFilter, item.Session.Status) {
+				if h.matchesStatusFilter(h.statusFilter, h.sessionStatus(item.Session)) {
 					filtered = append(filtered, item)
 				}
 			}
@@ -644,13 +674,13 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
 				if inst == nil || inst.IsArchived() != viewArchived {
 					continue
 				}
-				if h.statusFilter != "" && !viewArchived && !h.matchesStatusFilter(h.statusFilter, inst.Status) {
+				if h.statusFilter != "" && !viewArchived && !h.matchesStatusFilter(h.statusFilter, h.sessionStatus(inst)) {
 					continue
 				}
 				hasCandidates = true
-				if h.timeFilter.Matches(inst.DisplayLastActivityTime(), now) {
+				if h.timeFilter.Matches(h.sessionActivityTime(inst), now) {
 					hasMatches = true
-					h.recordTimeFilterExpiry(inst.DisplayLastActivityTime(), now)
+					h.recordTimeFilterExpiry(h.sessionActivityTime(inst), now)
 					markGroupPathAndAncestors(groupsWithMatches, group.Path)
 				}
 			}
@@ -679,7 +709,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
 			for _, item := range h.flatItems {
 				if item.Type == session.ItemTypeGroup && groupsWithMatches[item.Path] {
 					filtered = append(filtered, item)
-				} else if item.Type == session.ItemTypeSession && item.Session != nil && h.timeFilter.Matches(item.Session.DisplayLastActivityTime(), now) {
+				} else if item.Type == session.ItemTypeSession && item.Session != nil && h.timeFilter.Matches(h.sessionActivityTime(item.Session), now) {
 					filtered = append(filtered, item)
 				}
 			}
@@ -958,7 +988,7 @@ func (h *Home) sidebarLineBudget() (lineBudget int, sidebarWidth int) {
 
 	// contentHeight = total height for main content area
 	// MUST match View(): subtract debugBarHeight when the debug footer is rendered.
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight - h.promptInputDialog.ReservedHeight() - h.hintBarHeight()
+	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight - h.promptInputDialog.ReservedHeight() - h.hintBarHeight() - h.webAccessHeight()
 
 	// CRITICAL: Calculate panelContentHeight based on current layout mode
 	// This MUST match the calculations in renderStackedLayout/renderDualColumnLayout/renderSingleColumnLayout
@@ -1064,7 +1094,7 @@ func (h *Home) getVisibleHeight() int {
 		debugBarHeight = 1
 	}
 
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight - h.promptInputDialog.ReservedHeight() - h.hintBarHeight()
+	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight - h.promptInputDialog.ReservedHeight() - h.hintBarHeight() - h.webAccessHeight()
 
 	var panelContentHeight int
 	layoutMode := h.getLayoutMode()

@@ -60,8 +60,8 @@ func TestIssue2469PR3R4_SnapshotEdgeRepeatShipsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Written != 1 || wakes != 0 {
-		t.Fatalf("one info turn (a plain reply): want written=1 wakes=0, got written=%d wakes=%d", res.Written, wakes)
+	if res.Written != 1 || wakes != 1 {
+		t.Fatalf("one turn (a plain reply): want written=1 wakes=1, got written=%d wakes=%d", res.Written, wakes)
 	}
 }
 
@@ -97,10 +97,9 @@ func TestIssue2469PR3R4_SnapshotEdgeRepeatOfConsumedTurnStaysHome(t *testing.T) 
 	}
 }
 
-// A background turn is info and must never wake. Its snapshot-edge repeat is
-// not journaled again (issue #2481: it used to be journaled as urgent); it
-// must not cross and wake the cross-host conductor.
-func TestIssue2469PR3R4_InfoTurnSnapshotRepeatDoesNotWake(t *testing.T) {
+// A background turn's snapshot-edge repeat is not journaled again (issue
+// #2481) and wakes the cross-host conductor no second time.
+func TestIssue2469PR3R4_SnapshotRepeatOfABackgroundTurnWakesOnce(t *testing.T) {
 	f := newTurnTestFixture(t)
 	parentOnOtherHost(t, f)
 	f.appendTurn(t, fxHuman("u0", "run the board"), fxAssistantText("a0", "Starting lanes."))
@@ -120,15 +119,15 @@ func TestIssue2469PR3R4_InfoTurnSnapshotRepeatDoesNotWake(t *testing.T) {
 	f.d.recordTerminalTurns("default", f.byID, statuses, nil)
 	f.d.emitTurn("default", f.child, f.byID, "running", "waiting", time.Now(), true)
 	journal, _ := ReadTurnJournal(f.child.ID, 0)
-	if len(journal) != 2 || journal[1].Tier != TurnTierInfo || journal[1].UUID != "a1" {
-		t.Fatalf("setup: want the info line and no urgent repeat, got %+v", journal)
+	if len(journal) != 2 || journal[1].Tier != TurnTierUrgent || journal[1].UUID != "a1" {
+		t.Fatalf("setup: want one line for the turn, got %+v", journal)
 	}
 	res, err := RunRemoteTalkback(context.Background(), "boxd", "conductor-x", deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Written != 1 || wakes != 0 || len(res.Stored) != 1 || res.Stored[0].Tier != TurnTierInfo {
-		t.Fatalf("background turn: want one info record and no wake, got written=%d wakes=%d stored=%+v", res.Written, wakes, res.Stored)
+	if res.Written != 1 || wakes != 1 || len(res.Stored) != 1 {
+		t.Fatalf("background turn: want one record and one wake, got written=%d wakes=%d stored=%+v", res.Written, wakes, res.Stored)
 	}
 }
 

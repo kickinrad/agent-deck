@@ -86,7 +86,7 @@ Tells the conductor what its scope is, what agents live in its group, and the re
 
 The auto-response contract.
 Reads something like: "Messages that match pattern X -> auto-respond with Y.
-Messages that ask for Z -> escalate to the user with `NEED: ...`."
+Messages that ask for Z -> escalate to the user with an `ASK question: ...` line."
 The shared default is installed into the conductor base dir; `--policy-md` on `conductor setup` overrides it per conductor.
 You own this file; edit it directly when you want the conductor to behave differently.
 
@@ -213,6 +213,15 @@ Each ping is a simple message:
 [HEARTBEAT]
 ```
 
+It is sent only when something needs the conductor: a waiting or errored session, or a pending inbox record, that the last heartbeat did not have.
+Which sessions a conductor's heartbeat counts:
+
+- its children: every session that reports to it, directly or through another worker, in whatever group they are;
+- sessions with no conductor above them, when they are in the group named after the conductor (`my-conductor`, `my-conductor/...`).
+
+A child of another conductor is never counted, also not when it sits in this conductor's group. Archived sessions and other conductors are left out. `agent-deck list --json` names the conductor of each session in `supervised_by`.
+A heartbeat names at most 20 waiting and 20 errored sessions, new ones first, and says how many more there are.
+
 The first action on every heartbeat is to drain the conductor's inbox:
 
 ```bash
@@ -233,11 +242,11 @@ The conductor then responds with either:
 when everything is on track, or:
 
 ```
-NEED: {question or decision point}
+ASK question: {question or decision point} [{choice} | {choice}]
 ```
 
 when it is blocked and wants to escalate.
-If a remote channel is attached, the reply is routed by tier: `NEED:` / `[urgent]` lines are forwarded to your chat at once (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, and `[STATUS]` / `AUTO:` lines stay local (task log) and are only surfaced if you ask.
+If a remote channel is attached, the reply is routed by tier: `ASK` / `[urgent]` lines are forwarded to your chat at once (retired after 3 unanswered cycles), `[info]` lines are batched into a digest, and `[STATUS]` / `AUTO:` lines stay local (task log) and are only surfaced if you ask.
 Outside a heartbeat the conductor reaches you with `agent-deck conductor notify --tier urgent|info "<one line>"`.
 
 The heartbeat prevents a failure mode where a conductor appears healthy (tmux alive, Claude alive) but has silently drifted: it thinks it is waiting on you, you think it is waiting on a worker, nothing moves for hours.
@@ -319,9 +328,10 @@ Existing orphans can be relinked with `agent-deck session set-parent <child> "$A
 
 ### 7. Children land in the wrong group
 
-Children inherit the conductor's group at creation time.
+`launch` puts a child in the `-g` group, else in the project group of its folder; a child in a linked git worktree takes its parent's group.
 The `conductor` group is reserved for conductor sessions themselves; children belong in a project group.
 Either pass `-g <my-project-group>` on the launch command, or run `agent-deck group move <child> <my-project-group>` after creation.
+The group does not matter for the heartbeat: it finds children by their parent link.
 
 ### 8. Resume-from-summary picker stalls long-running conductors
 

@@ -1,6 +1,6 @@
 // panes/ConductorPane.js -- Live conductor view from GET /api/conductor/status:
-// the bridge and notifier daemons, each configured conductor with its session
-// state and heartbeat, and the sessions waiting on the owner.
+// the bridge and notifier daemons, and each configured conductor with its
+// session state and heartbeat.
 import { html } from 'htm/preact'
 import { Dot } from '../icons.js'
 import { selectSession, openTab } from '../state.js'
@@ -64,18 +64,6 @@ export function ConductorPane() {
         <div class="card-body">
           <${DaemonRow} label="bridge" running=${data.bridgeRunning}/>
           <${DaemonRow} label="notifier" running=${data.notifierRunning}/>
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-head"><span class="name">NEEDS ME</span><span class="pill">${data.needsMe.length}</span></div>
-        <div class="card-body">
-          ${data.needsMe.length === 0
-            ? html`<div class="kv"><span class="k">clear</span><span class="v">nothing is waiting on you</span></div>`
-            : data.needsMe.map(n => html`
-              <div class="kv" key=${n.id}>
-                <span class="k"><a href=${`/s/${n.id}`} onClick=${e => { e.preventDefault(); openSession(n.id) }}>${n.title}</a></span>
-                <span class="v warn">${n.reason}</span>
-              </div>`)}
         </div>
       </div>
       ${data.conductors.length === 0

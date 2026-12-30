@@ -179,7 +179,10 @@ func MoshArgsWithSSHConfig(host, moshServer, sshConfig string, argv []string) []
 	if server := strings.TrimSpace(moshServer); server != "" {
 		args = append(args, "--server="+server)
 	}
-	args = append(args, host, "--")
+	// mosh's grammar is `mosh [options] [--] host [command...]`: the "--"
+	// goes before the host so neither the host nor the remote command is
+	// ever read as one of mosh's own options.
+	args = append(args, "--", host)
 	return append(args, argv...)
 }
 
@@ -194,14 +197,8 @@ func MoshArgsWithSSHConfig(host, moshServer, sshConfig string, argv []string) []
 // BuildAttachCommand returns the shell command string that, when executed
 // inside a fresh terminal window, attaches to the requested session.
 //
-// For local requests (Remote == nil) it produces a `tmux attach …`
-// invocation, run with the socket's [tmux.binaries] binary when it has one. For remote requests it produces an `ssh -tt …
-// '<agent-deck-path> [-p profile] session attach <name>'` invocation
-// that mirrors session.SSHRunner.Attach.
-//
-// It is exported (and pure) so platform implementations and tests can
-// share the exact same string-building logic without depending on
-// os/exec.
+// The embedded PTY and both iTerm2 launchers use the same local executable
+// and version gate. A remote request leaves tmux selection to the remote CLI.
 func BuildAttachCommand(req AttachRequest) string {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -211,13 +208,10 @@ func BuildAttachCommand(req AttachRequest) string {
 		return buildRemoteAttachCommand(name, req.Remote)
 	}
 	var b strings.Builder
-	// The socket's own binary ([tmux.binaries]), as on every other tmux
-	// call: a tmux client only talks to a server of its own version.
-	if bin := tmux.BinaryFor(req.SocketName); bin == "tmux" {
-		b.WriteString(bin)
-	} else {
-		b.WriteString(shellQuote(bin))
-	}
+	// The new terminal may have a different PATH. Launch the same client
+	// whose version we checked, including when the socket has no override.
+	exe := tmux.ResolveExecutable(tmux.BinaryFor(req.SocketName))
+	b.WriteString(shellQuote(exe))
 	if req.ForceUTF8 {
 		b.WriteString(" -u")
 	}
@@ -225,7 +219,10 @@ func BuildAttachCommand(req AttachRequest) string {
 		b.WriteString(" -L ")
 		b.WriteString(shellQuote(s))
 	}
-	b.WriteString(" attach -t ")
+	// Only fixed tmux flags and the verb are joined as shell syntax.
+	b.WriteByte(' ')
+	b.WriteString(strings.Join(tmux.AttachArgsForBinary(exe, "attach", "-t"), " "))
+	b.WriteByte(' ')
 	b.WriteString(shellQuote(name))
 	return b.String()
 }
@@ -241,7 +238,8 @@ func BuildAttachCommand(req AttachRequest) string {
 // command string.
 func buildRemoteAttachCommand(remoteName string, r *RemoteAttach) string {
 	host := strings.TrimSpace(r.Host)
-	if host == "" {
+	if sshcontrol.ValidateHost(host) != nil {
+		// Empty, option-shaped or whitespace-bearing: no attach command.
 		return ""
 	}
 	if cli, remote := strings.TrimSpace(r.LocalCLI), strings.TrimSpace(r.RemoteName); cli != "" && remote != "" {
@@ -281,7 +279,7 @@ func buildRemoteAttachCommand(remoteName string, r *RemoteAttach) string {
 	// mosh's bootstrap errors. The probe reuses the ControlMaster, and both
 	// branches exec so the attach keeps the shell's pid (signals reach it).
 	probe := "ssh -n" + sshConfigFlag(sshConfig) + " -o ControlMaster=auto -o ControlPath=" + shellQuote(sshcontrol.ControlPathFor(sshConfig)) +
-		" -o ControlPersist=600 -o ConnectTimeout=10 -o BatchMode=yes " + shellQuote(host) + " " +
+		" -o ControlPersist=600 -o ConnectTimeout=10 -o BatchMode=yes -- " + shellQuote(host) + " " +
 		shellQuote(MoshServerProbe(r.MoshServer))
 	script := "if " + probe + " >/dev/null 2>&1; then exec " + strings.Join(parts, " ") + "; else exec " + sshCmd + "; fi"
 	return "/bin/sh -c " + shellQuote(script)
@@ -299,7 +297,8 @@ func buildRemoteSSHAttachCommand(host, agentDeckPath, profile, remoteName, sshCo
 	b.WriteString(" -o ControlPath=")
 	b.WriteString(shellQuote(sshcontrol.ControlPathFor(sshConfig)))
 	b.WriteString(" -o ControlPersist=600")
-	b.WriteString(" ")
+	// "--" ends ssh's options, so the host is only ever read as a host.
+	b.WriteString(" -- ")
 	b.WriteString(shellQuote(host))
 	b.WriteString(" ")
 	b.WriteString(shellQuote(agentDeckPath))

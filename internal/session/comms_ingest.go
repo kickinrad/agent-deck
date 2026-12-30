@@ -297,9 +297,6 @@ func (d *TransitionDaemon) ingestCommsEntry(l *comms.Ledger, profile string, ins
 	if IsClaudeCompatible(inst.Tool) && !notOwn {
 		facts.FromID, owed = commsHeldSendReplyTo(inst, facts, classified)
 	}
-	if !cfg.GetQuestionWakes() {
-		facts.Question = false
-	}
 
 	// Identity, most stable first: the transcript uuid, the harness thread
 	// and turn id, else the spool entry itself (its file name is minted once
@@ -336,7 +333,7 @@ func (d *TransitionDaemon) ingestCommsEntry(l *comms.Ledger, profile string, ins
 	rec.Trigger = facts.Trigger
 	rec.Text = CapTurnText(facts.Text, cfg.GetMaxTextBytes())
 	rec.TH = facts.TextHash
-	rec.Q = facts.Question
+	rec.Q = len(AsksIn(facts.Text)) > 0
 	if facts.HasDone {
 		rec.Done, rec.Summary = facts.Done.Status, CapTurnText(facts.Done.Summary, cfg.GetMaxTextBytes())
 	}
@@ -463,7 +460,7 @@ func commsHeldSendReplyTo(inst *Instance, facts TurnFacts, classified bool) (str
 // question are read from the spooled text (capped at commsSpoolTextBytes,
 // which keeps the end of any ordinary reply).
 func commsTurnFacts(inst *Instance, e CommsSpoolEntry, prompt CommsSpoolEntry) (TurnFacts, bool) {
-	text := strings.TrimSpace(e.Text)
+	text := comms.TrimBlank(e.Text)
 	if IsClaudeCompatible(inst.Tool) && e.Harness != "pi" { // a pi run's turn is not in the Claude transcript
 		path := e.TranscriptPath
 		if path == "" {
@@ -480,7 +477,6 @@ func commsTurnFacts(inst *Instance, e CommsSpoolEntry, prompt CommsSpoolEntry) (
 	if facts.TextHash == "" {
 		facts.TextHash = turnTextHash(text)
 	}
-	facts.Question = textAsksParent(text)
 	facts.Done, facts.HasDone = ScanDoneSentinel(text)
 	trigger := e.Prompt
 	if trigger == "" {

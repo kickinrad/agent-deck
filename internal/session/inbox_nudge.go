@@ -10,9 +10,8 @@ import (
 // that wakes an IDLE parent sooner than its heartbeat by firing one debounced
 // `send-keys` into its pane. It is gated on idle because a send-keys into a
 // busy pane only queues the keystroke (issue #36326) — the exact failure the
-// old push model died on. Correctness never depends on the nudge landing: a
-// dropped or suppressed nudge just means the record waits for the next
-// heartbeat/turn boundary.
+// old push model died on. A dropped or suppressed nudge is still owed, and the
+// daemon sends it once the parent is free (inbox_owed_wakes.go).
 //
 // The OS-level trigger (an inotify IN_CLOSE_WRITE watcher on the inboxes dir
 // that calls Nudge) is daemon glue flagged for maintainer wiring; this type is

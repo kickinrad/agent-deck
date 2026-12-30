@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -171,6 +172,8 @@ func (d *PromptDetector) ClassifySubstate(content string) Substate {
 		return d.classifyClaudeSubstate(content)
 	case "codex":
 		return classifyCodexSubstate(content)
+	case "antigravity":
+		return ClassifyAntigravitySubstate(content)
 	default:
 		return SubstateNone
 	}
@@ -197,9 +200,12 @@ func (d *PromptDetector) SubstateDetail(content string) string {
 	return ""
 }
 
-// classifyCodexSubstate is the codex arm of ClassifySubstate. Codex has no
-// idle-at-empty-prompt heuristic (its composer placeholder is always drawn),
-// so the only verdicts are the ones its own banners and pickers spell out.
+// classifyCodexSubstate is the codex arm of ClassifySubstate. The pane alone
+// has no idle-at-empty-prompt heuristic (its composer placeholder is always
+// drawn), so the only verdicts here are the ones its own banners and pickers
+// spell out. idle-at-empty-prompt is added by the session layer when the
+// session's rollout ends in task_complete and CodexPaneAtComposer holds
+// (issue #3483).
 func classifyCodexSubstate(content string) Substate {
 	switch kind, _ := scanCodexErrorBanner(content); kind {
 	case codexBannerUsageLimit:
@@ -211,6 +217,44 @@ func classifyCodexSubstate(content string) Substate {
 		return SubstateInteractiveMenu
 	}
 	return SubstateNone
+}
+
+// codexComposerOptionRowRe matches a numbered option row drawn with Codex's
+// "›" cursor ("› 1. Yes, proceed (y)"). An approval picker draws it where the
+// composer prompt would be, so it reads as the "› " prompt marker.
+var codexComposerOptionRowRe = regexp.MustCompile(`^\s*›\s*\d+\.\s`)
+
+// CodexPaneAtComposer reports whether a codex pane (ANSI stripped) shows
+// its bare composer and nothing that waits on the operator: the "›" prompt
+// marker is drawn, no turn is working, no background terminal is running,
+// and there is no picker, approval prompt, dialog or error banner. Codex always draws its composer
+// placeholder, so this alone never means idle: it is the pane half of the
+// codex idle-at-empty-prompt verdict, and the session layer adds the other
+// half, a task_complete as the last turn event of the session's own rollout
+// (issue #3483). Any doubt reads as not at the composer.
+func CodexPaneAtComposer(content string) bool {
+	if classifyCodexSubstate(content) != SubstateNone {
+		return false // usage-limit or auth banner, or an open picker/dialog
+	}
+	d := NewPromptDetector("codex")
+	if !d.HasPrompt(content) || !d.hasCodexPromptMarker(content) {
+		return false // working, or no composer drawn
+	}
+	for _, line := range recentTailLines(content, 15) {
+		row := strings.ToLower(strings.TrimSpace(line))
+		if strings.Contains(row, "background terminal") {
+			// "1 background terminal running": work the turn started is
+			// still going, and closing the session would kill it.
+			return false
+		}
+		if codexComposerOptionRowRe.MatchString(line) ||
+			strings.HasSuffix(row, "esc to cancel") || strings.HasSuffix(row, "esc to go back") {
+			// An approval or picker row, even under a footer this
+			// version of the check does not know yet.
+			return false
+		}
+	}
+	return true
 }
 
 func (d *PromptDetector) classifyClaudeSubstate(content string) Substate {
@@ -332,12 +376,57 @@ var codexInteractiveMenuMarkers = []string{
 	"Press enter to confirm or esc to cancel",
 }
 
+// codexDialogFooterRows are the compact key-hint rows codex draws under its
+// startup dialogs and the screens they open (issue #3463), captured from a
+// live codex 0.162.1 pane and matching the 0.172.0 report: the hooks-review
+// dialog ("Hooks need review"), the hooks browser and per-hook review page it
+// opens, the update prompt, the folder-trust prompt and the sign-in screen.
+// While one is up the composer does not exist, so the session is blocked on
+// the operator, not idle. These rows are short enough to appear in prose, so
+// each counts only as a whole row of its own (see hasCodexDialogFooterRow).
+var codexDialogFooterRows = []string{
+	"enter confirm · esc skip",
+	"enter continue · esc skip",
+	"enter continue · esc back",
+	"t trust all · enter review · esc close",
+	"t trust · esc back",
+	"press enter to continue",
+}
+
+// CodexMenuOpen reports whether a codex pane (ANSI stripped) shows an open
+// picker or dialog. Unlike ClassifySubstate it does not rank the menu below a
+// usage-limit or auth banner: the model-switch picker is drawn under such a
+// banner, and keys typed there still pick an option. Readiness and the send
+// guard ask this question, not the prioritised substate.
+func CodexMenuOpen(content string) bool {
+	return hasCodexInteractiveMenu(content)
+}
+
 // hasCodexInteractiveMenu reports whether a codex pane shows an open picker,
 // scoped to the recent tail like the Claude check.
 func hasCodexInteractiveMenu(content string) bool {
 	recent := recentTailLower(content, 15)
 	for _, marker := range codexInteractiveMenuMarkers {
 		if strings.Contains(recent, strings.ToLower(marker)) {
+			return true
+		}
+	}
+	return hasCodexDialogFooterRow(content)
+}
+
+// hasCodexDialogFooterRow reports whether the last non-blank row of a codex
+// pane is one of codexDialogFooterRows. Codex draws the footer as the
+// dialog's bottom row, so a reply or a composer draft that quotes the words
+// (never the last row: the composer and its status rows sit below them) does
+// not match.
+func hasCodexDialogFooterRow(content string) bool {
+	tail := recentTailLines(content, 1)
+	if len(tail) == 0 {
+		return false
+	}
+	row := strings.ToLower(strings.TrimSpace(tail[0]))
+	for _, footer := range codexDialogFooterRows {
+		if row == footer {
 			return true
 		}
 	}
@@ -424,17 +513,49 @@ func mayShowInteractiveMenu(recent string) bool {
 	return false
 }
 
-// hasClaudeBusyIndicator reports whether the recent pane tail shows Claude
-// actively working (spinner char or an "esc|ctrl+c to interrupt" hint). It is
-// the substate-classification counterpart of the busy checks inside
-// hasClaudePrompt, scoped to the same recent-tail window.
+// Claude on Linux also cycles through ASCII '*'. Require elapsed time to
+// distinguish that frame from a Markdown bullet ending in an ellipsis.
+var claudeASCIISpinnerRe = regexp.MustCompile(`^\* +[\p{L}\p{M} -]+… +\(\d+[hms]\b[^)\r\n]*\)$`)
+
 // claudeLiveSpinnerRe excludes completed summaries and quoted prose. A bare
 // spinner is live only immediately above the current framed composer (#2502).
 var claudeLiveSpinnerRe = regexp.MustCompile(`^[✳✽✶✻✢·]\s+[\p{L}\p{M}]+(?:[ -][\p{L}\p{M}]+)*…(?: \([^\r\n]*\))?$`)
 
 func hasClaudeLiveSpinner(content string) bool {
+	candidate := claudeComposerStatusLine(content)
+	return claudeLiveSpinnerRe.MatchString(candidate) || claudeASCIISpinnerRe.MatchString(candidate)
+}
+
+// Avoid splitting the pane and scanning for menus for ordinary Markdown bullets.
+func hasClaudeASCIIFrame(content string) bool {
+	for line := range strings.Lines(content) {
+		if strings.Contains(line, "* ") && claudeASCIISpinnerRe.MatchString(strings.TrimSpace(StripANSI(line))) {
+			return claudeASCIISpinnerRe.MatchString(claudeComposerStatusLine(content))
+		}
+	}
+	return false
+}
+
+// Both callers have already ruled out a live spinner at the composer. Don't
+// let an older ASCII frame supply either half of a legacy token check.
+// Copy only on the first match so prompt checks still see the original rows.
+func claudeFallbackLines(lines []string) ([]string, bool) {
+	filtered := false
+	for i, line := range lines {
+		if strings.Contains(line, "* ") && claudeASCIISpinnerRe.MatchString(strings.TrimSpace(StripANSI(line))) {
+			if !filtered {
+				lines = slices.Clone(lines)
+				filtered = true
+			}
+			lines[i] = ""
+		}
+	}
+	return lines, filtered
+}
+
+func claudeComposerStatusLine(content string) string {
 	if hasOpenInteractiveMenu(content) {
-		return false
+		return ""
 	}
 	lines := lastNLines(StripANSI(content), 25)
 	for i := len(lines) - 1; i >= 2; i-- {
@@ -445,29 +566,34 @@ func hasClaudeLiveSpinner(content string) bool {
 		// Only the bottom-most prompt is the composer. Require its top
 		// border so an echoed user message cannot make old output live.
 		if !strings.HasPrefix(strings.TrimSpace(lines[i-1]), "────") {
-			return false
+			return ""
 		}
 		for j := i - 2; j >= 0; j-- {
 			candidate := strings.TrimSpace(lines[j])
 			if candidate == "" || strings.HasPrefix(candidate, "⎿") && strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(candidate, "⎿")), "Tip:") {
 				continue
 			}
-			return claudeLiveSpinnerRe.MatchString(candidate)
+			return candidate
 		}
-		return false
+		return ""
 	}
-	return false
+	return ""
 }
 
+// hasClaudeBusyIndicator reports whether the recent pane tail shows Claude
+// actively working (spinner char or an "esc|ctrl+c to interrupt" hint). It is
+// the substate-classification counterpart of the busy checks inside
+// hasClaudePrompt, scoped to the same recent-tail window.
 func (d *PromptDetector) hasClaudeBusyIndicator(content string) bool {
 	if hasClaudeLiveSpinner(content) {
 		return true
 	}
 	// Scope ALL checks to the recent tail: a spinner char left in scrollback
 	// must not permanently classify the session as running and mask a later
-	// auth/model failure. recentTailLower lowercases, which does not affect the
+	// auth/model failure. Lowercasing does not affect the
 	// (already non-alphabetic) spinner glyphs.
-	recent := recentTailLower(content, 15)
+	lines, _ := claudeFallbackLines(recentTailLines(content, 15))
+	recent := strings.ToLower(strings.Join(lines, "\n"))
 	// An explicit interrupt hint or the whimsical-word + timing pattern
 	// ("… (53s · ↓ 749 tokens)") is an unambiguous active-work signal. The
 	// timing pattern only counts when "…" and "tokens" share a LINE: an idle
@@ -540,4 +666,62 @@ func hasSameLineTimingCue(tail string) bool {
 		}
 	}
 	return false
+}
+
+var (
+	agyEmpty     = regexp.MustCompile(antigravityComposerTop + `[ \t]*>[ \t\x{00a0}]*\n` + antigravityComposerBot + `[^\n]*\? for shortcuts\b` + antigravityNoRuleFooterEnd)
+	agySelection = regexp.MustCompile(`^[>❯›▸▶]\s*\S`)
+	agyHeading   = regexp.MustCompile(`(?i)^(?:trust this folder\?|do you trust the contents of this project\?|select login method:|(?:choose|select) (?:your |a )?(?:colou?r scheme|rendering mode)[:?]?)$`)
+	agyOption    = regexp.MustCompile(`(?i)^(?:\d+\.\s+\S|yes(?:, (?:i )?trust this folder)?$|no(?:, exit)?$|default$|alternate$|dark$|light$)`)
+)
+
+// ClassifyAntigravitySubstate requires a pair of options. A single row
+// followed by keyboard instructions can be a partial redraw.
+func ClassifyAntigravitySubstate(content string) Substate {
+	content = StripANSI(content)
+	if NewPromptDetector("antigravity").HasPrompt(content) && agyEmpty.MatchString(content) {
+		return SubstateIdleAtEmptyPrompt
+	}
+	if _, complete := antigravityMenuState(content); complete {
+		return SubstateInteractiveMenu
+	}
+	return SubstateNone
+}
+
+func antigravityMenuChoices(content string) bool {
+	lines := strings.Split(strings.TrimSpace(content), "\n")
+	inMenu := false
+	selected, options := 0, 0
+	lines = lines[max(0, len(lines)-12):]
+	for i, line := range lines {
+		row := strings.TrimSpace(line)
+		choice := row
+		marked := agySelection.MatchString(row)
+		if marked {
+			choice = strings.TrimSpace(strings.TrimLeft(row, ">❯›▸▶"))
+		}
+		switch {
+		case agyHeading.MatchString(row):
+			inMenu = true
+			selected, options = 0, 0
+		case inMenu && selected+options == 0 && row == "Antigravity CLI requires permission to read, edit, and execute files here.":
+			// Explanation between the workspace trust question and choices.
+		case inMenu && agyOption.MatchString(choice):
+			if marked {
+				selected++
+			} else {
+				options++
+			}
+		case inMenu && selected+options == 0 && (strings.HasPrefix(row, "/") || strings.HasPrefix(row, "~/")):
+			// Workspace path between the trust question and its options.
+		case selected == 1 && options > 0 && (strings.EqualFold(row, "↑/↓ Navigate · enter Confirm") || i == len(lines)-1):
+			// Only the final row may be an arbitrary model name.
+		case row == "" || strings.Contains(strings.ToLower(row), "enter to ") ||
+			strings.EqualFold(row, "Esc to cancel") || strings.EqualFold(row, "↑/↓ to navigate"):
+		default:
+			inMenu = false
+			selected, options = 0, 0
+		}
+	}
+	return selected == 1 && options > 0
 }

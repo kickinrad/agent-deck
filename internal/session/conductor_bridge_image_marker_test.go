@@ -151,7 +151,7 @@ func TestBridgeImageMarkerOnlyUploadsSafeImages(t *testing.T) {
 		{"non-image inside conductor dir", "reply:demo", "[IMAGE:" + insideText + "]"},
 		{"oversized image", "reply:demo", "[IMAGE:" + big + "]"},
 		{"image in another conductor's dir", "reply:demo", "[IMAGE:" + otherPNG + "]"},
-		{"need alert with valid image", "need", "NEED: look [IMAGE:" + insidePNG + "]"},
+		{"need alert with valid image", "need", "ASK question: look [IMAGE:" + insidePNG + "]"},
 	}
 	for _, tc := range refused {
 		t.Run(tc.name, func(t *testing.T) {

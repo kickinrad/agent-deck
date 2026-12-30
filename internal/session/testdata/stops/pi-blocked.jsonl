@@ -1,0 +1,4 @@
+{"type": "session", "version": 3, "id": "SID", "timestamp": "2026-12-30T10:00:00.000Z", "cwd": "CWD"}
+{"type": "message", "id": "e1", "parentId": null, "timestamp": "2026-12-30T10:00:01.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "Paint the shed."}]}}
+{"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-12-30T10:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "I sand the door first."}], "stopReason": "stop"}}
+{"type": "message", "id": "e3", "parentId": "e2", "timestamp": "2026-12-30T10:00:03.000Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c3", "name": "bash", "arguments": {"command": "sand --grit 80 door"}}], "stopReason": "toolUse"}}

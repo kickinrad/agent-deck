@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/asheshgoplani/agent-deck/internal/comms"
 )
 
 // Prompt-time inbox delivery (issue #2469, design principle 2). The wake
@@ -183,6 +185,16 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 	if ev.Kind == transitionKindFinished && ev.DoneStatus != "" {
 		status = "done (" + ev.DoneStatus + ")"
 	}
+	detail := strings.TrimSpace(ev.DoneSummary)
+	switch {
+	case ev.needsAnswer():
+		status, detail = string(ev.Reason), stopHeadline(ev)
+	case detail != "":
+	case ev.Reason != StopNone:
+		status, detail = string(ev.Reason), firstLine(ev.Text)
+	default:
+		detail = firstLine(ev.Text)
+	}
 	tier := ev.Tier
 	if tier == "" {
 		tier = TurnTierUrgent
@@ -191,10 +203,6 @@ func NudgeHeadline(ev TransitionNotificationEvent) string {
 		tier = InboxTargetKindReply
 	}
 	head := fmt.Sprintf("[INBOX] %s · %s (%s): %s", tier, title, ev.ChildSessionID, status)
-	detail := strings.TrimSpace(ev.DoneSummary)
-	if detail == "" {
-		detail = firstLine(ev.Text)
-	}
 	if detail != "" {
 		head += " — " + CapTurnText(detail, 160)
 	}
@@ -238,7 +246,7 @@ func DigestNudgeMessage(records, children int) string {
 
 func firstLine(text string) string {
 	for _, raw := range strings.Split(text, "\n") {
-		if line := strings.TrimSpace(raw); line != "" {
+		if line := comms.TrimBlank(raw); line != "" {
 			return line
 		}
 	}

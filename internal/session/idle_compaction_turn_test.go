@@ -63,7 +63,7 @@ func TestClassifyTranscriptTail_IdleCompactionIsNotAPendingTurn(t *testing.T) {
 	if facts.Pending {
 		t.Fatalf("an idle compaction is not a prompt awaiting its reply: %+v", facts)
 	}
-	if facts.UUID != "" || facts.Text != "" || facts.HasDone || facts.Question {
+	if facts.UUID != "" || facts.Text != "" || facts.HasDone {
 		t.Fatalf("an idle compaction carries no turn: %+v", facts)
 	}
 }
@@ -87,7 +87,7 @@ func TestIdleCompaction_SendsParentNoRecord(t *testing.T) {
 	if got := f.inboxRecords(t); len(got) != 1 {
 		t.Fatalf("idle compaction must add no parent record, inbox has %d: %+v", len(got), got[1:])
 	}
-	if *f.sends != 0 {
+	if *f.sends != 1 { // the reply before it
 		t.Fatalf("idle compaction must not wake the parent, sends=%d", *f.sends)
 	}
 }
@@ -119,7 +119,7 @@ func TestIdleCompaction_RealTurnAfterItIsDelivered(t *testing.T) {
 		t.Fatalf("the turn after the compaction was not recorded: %+v", got)
 	}
 	if rec.Text != "Not yet: CI is red on lint. Should I fix it?" ||
-		rec.Trigger != TurnTriggerHuman || rec.Tier != TurnTierUrgent || !rec.Question {
+		rec.Trigger != TurnTriggerHuman || rec.Tier != TurnTierUrgent || rec.Reason != StopSilent {
 		t.Fatalf("the turn after the compaction must be delivered with its text: %+v", rec)
 	}
 }

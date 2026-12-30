@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/needsme"
+	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
 // "take me to the next one" never picks a conductor (his, anyone's, a
@@ -52,21 +53,27 @@ func TestNextWaitingWords(t *testing.T) {
 
 // R11: the next line is a sentence for every reason.
 func TestNextLineIsGrammatical(t *testing.T) {
-	for _, c := range []struct{ sub, want string }{
-		{"", "Switching to garden planner, it is waiting for you."},
-		{"interactive-menu", "Switching to garden planner, it asks a question."},
-		{"idle-at-empty-prompt", "Switching to garden planner, it finished and is waiting for your next message."},
-		{"auth-401", "Switching to garden planner, it needs you to log in."},
-		{"usage-limit", "Switching to garden planner, it hit a usage limit."},
-		{"model-unavailable", "Switching to garden planner, its model is unavailable."},
-		{"account-blocked", "Switching to garden planner, its account is blocked."},
-		{"process-exited", "Switching to garden planner, its process exited."},
+	asking := func(words ...string) *session.Stop {
+		stop := &session.Stop{Reason: session.StopAsking}
+		for _, w := range words {
+			stop.Asks = append(stop.Asks, session.Ask{Text: w})
+		}
+		return stop
+	}
+	for _, c := range []struct {
+		stop *session.Stop
+		want string
+	}{
+		{asking("Which room?"), "Switching to garden planner, it asks: Which room?"},
+		{asking("Plug in the sensor", "Which room?"), "Switching to garden planner, it asks: Plug in the sensor (and 1 more)."},
+		{&session.Stop{Reason: session.StopBlocked, Text: "Bash make demo"}, "Switching to garden planner, it is blocked: Bash make demo."},
+		{&session.Stop{Reason: session.StopBlocked}, "Switching to garden planner, it is blocked."},
 	} {
 		h := newHarness(t)
 		h.addSession(Session{ID: "w4000001-1700000001", Title: "garden-planner", Group: "team/alex", Profile: "work", Status: "waiting",
-			Substate: c.sub, Reason: needsme.Reason(c.sub, ""), WaitingSeconds: 99999, LastActivity: t0})
+			Reason: needsme.Reason(c.stop), NeedsOwner: true, WaitingSeconds: 99999, LastActivity: t0})
 		if got := h.say("take me to the next one"); got.Say != c.want {
-			t.Errorf("%s: say %q, want %q", c.sub, got.Say, c.want)
+			t.Errorf("%+v: say %q, want %q", c.stop, got.Say, c.want)
 		}
 	}
 }

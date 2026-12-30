@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/events"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
+	"github.com/asheshgoplani/agent-deck/internal/procstart"
 )
 
 // PipeManager manages ControlPipes for all active tmux sessions.
@@ -75,11 +77,25 @@ func NewPipeManager(ctx context.Context, onOutput func(sessionName string)) *Pip
 // by socketName (Session.SocketName). Pass "" to target the user's default
 // server. Safe to call repeatedly; a live pipe short-circuits and returns nil.
 func (pm *PipeManager) Connect(sessionName, socketName string) error {
+	return pm.connect(sessionName, socketName, false)
+}
+
+// connect is Connect. tokenHeld says the caller already set
+// pm.reconnecting[sessionName] and clears it itself, as watchPipe does around
+// its retry loop. Without it, connect would take the caller's own token for
+// another goroutine's connect and return nil without starting a pipe (#3419
+// follow-up). Other callers still stop at the token check, which comes before
+// the stale-client sweep and the pipe spawn, so only the holder gets there.
+func (pm *PipeManager) connect(sessionName, socketName string, tokenHeld bool) error {
 	// Background sessions are not wanted — connecting them is what scaled pipe
 	// count to instances×sessions. Silent no-op so existing callers (startup
 	// loop, new-session hook, reviver, sweep) need no per-call gating.
-	if !pm.wants(sessionName) {
+	if !pm.Wants(sessionName) {
 		return nil
+	}
+
+	if err := pm.ctx.Err(); err != nil {
+		return fmt.Errorf("pipe manager closed: %w", err)
 	}
 
 	pm.mu.Lock()
@@ -103,19 +119,21 @@ func (pm *PipeManager) Connect(sessionName, socketName string) error {
 	}
 
 	// Prevent concurrent pipe creation for the same session (TOCTOU guard)
-	pm.reconnectMu.Lock()
-	if pm.reconnecting[sessionName] {
-		pm.reconnectMu.Unlock()
-		return nil // Another goroutine is already connecting
-	}
-	pm.reconnecting[sessionName] = true
-	pm.reconnectMu.Unlock()
-
-	defer func() {
+	if !tokenHeld {
 		pm.reconnectMu.Lock()
-		delete(pm.reconnecting, sessionName)
+		if pm.reconnecting[sessionName] {
+			pm.reconnectMu.Unlock()
+			return nil // Another goroutine is already connecting
+		}
+		pm.reconnecting[sessionName] = true
 		pm.reconnectMu.Unlock()
-	}()
+
+		defer func() {
+			pm.reconnectMu.Lock()
+			delete(pm.reconnecting, sessionName)
+			pm.reconnectMu.Unlock()
+		}()
+	}
 
 	// Kill stale control-mode clients left over from previous TUI instances.
 	// Without this, each TUI reconnect accumulates orphan `tmux -C attach-session`
@@ -131,6 +149,9 @@ func (pm *PipeManager) Connect(sessionName, socketName string) error {
 
 	// Create new pipe (outside lock since it spawns a process)
 	pipe, err := NewControlPipe(sessionName, socketName)
+	if errors.Is(err, errControlClientsHeld) {
+		return err // the process is leaving; nothing is wrong with the session
+	}
 	if err != nil {
 		pm.budget.failed(sessionName, err)
 		return fmt.Errorf("connect pipe for %s: %w", sessionName, err)
@@ -143,6 +164,12 @@ func (pm *PipeManager) Connect(sessionName, socketName string) error {
 		pm.mu.Unlock()
 		pipe.Close() // Discard the one we just created
 		return nil
+	}
+	if err := pm.ctx.Err(); err != nil {
+		// Close ran meanwhile and did not see this pipe.
+		pm.mu.Unlock()
+		pipe.Close()
+		return fmt.Errorf("pipe manager closed: %w", err)
 	}
 	pm.pipes[sessionName] = pipe
 	pm.mu.Unlock()
@@ -244,29 +271,62 @@ func selectPipesPerSocket(pipes map[string]*ControlPipe) []*ControlPipe {
 	return selected
 }
 
+// AttachedSessionsViaPipe runs list-clients through a live control pipe on
+// socket ("" = default server) and returns the sessions that have a client
+// that is not a control-mode client. It errors when this manager holds no
+// live pipe on that socket.
+func (pm *PipeManager) AttachedSessionsViaPipe(socket string) ([]string, error) {
+	socket = strings.TrimSpace(socket)
+	pm.mu.RLock()
+	var pipe *ControlPipe
+	for _, p := range pm.pipes {
+		if p != nil && p.IsAlive() && strings.TrimSpace(p.socketName) == socket {
+			pipe = p
+			break
+		}
+	}
+	pm.mu.RUnlock()
+	if pipe == nil {
+		return nil, fmt.Errorf("no alive pipe on socket %q", socket)
+	}
+	// tmux control mode requires the format string double-quoted.
+	out, err := pipe.SendCommand(`list-clients -F "` + tmuxFmt("#{session_name}", "#{client_control_mode}") + `"`)
+	if err != nil {
+		return nil, fmt.Errorf("list-clients via pipe: %w", err)
+	}
+	return parseAttachedClients(out), nil
+}
+
 // RefreshAllActivities sends a list-windows command through one pipe per distinct
 // socket to get activity timestamps for ALL sessions across every tmux server we
 // have a live pipe to. This replaces the subprocess call in RefreshSessionCache.
 // Session names carry random suffixes, so cross-socket name collisions are
 // effectively impossible and merging by name is safe.
 func (pm *PipeManager) RefreshAllActivities() (map[string]int64, map[string][]WindowInfo, error) {
+	sessions, windows, _, err := pm.refreshAllActivitiesBySocket()
+	return sessions, windows, err
+}
+
+// refreshAllActivitiesBySocket is RefreshAllActivities plus the set of sockets whose listing succeeded.
+func (pm *PipeManager) refreshAllActivitiesBySocket() (map[string]int64, map[string][]WindowInfo, map[string]bool, error) {
 	pm.mu.RLock()
 	pipes := selectPipesPerSocket(pm.pipes)
 	pm.mu.RUnlock()
 
 	if len(pipes) == 0 {
-		return nil, nil, fmt.Errorf("no alive pipes available")
+		return nil, nil, nil, fmt.Errorf("no alive pipes available")
 	}
 
 	sessionCache := make(map[string]int64)
 	windowCache := make(map[string][]WindowInfo)
+	listed := make(map[string]bool, len(pipes))
 	var firstErr error
-	gotAny := false
 	for _, pipe := range pipes {
 		// Must use the same tmuxFieldSep as parseListWindowsOutput (shared with the
 		// subprocess path). A control client negotiates UTF-8, so TAB would usually
 		// survive here, but the delimiter MUST still match what the parser splits on.
 		// tmux control mode requires the format string double-quoted.
+		started := time.Now()
 		output, err := pipe.SendCommand(`list-windows -a -F "` + tmuxFmt("#{session_name}", "#{window_activity}", "#{window_index}", "#{window_id}", "#{window_name}") + `"`)
 		if err != nil {
 			if firstErr == nil {
@@ -274,17 +334,18 @@ func (pm *PipeManager) RefreshAllActivities() (map[string]int64, map[string][]Wi
 			}
 			continue
 		}
-		gotAny = true
+		listed[pipe.socketName] = true
 		sc, wc := parseListWindowsOutput(output)
+		recordServerListing(pipe.socketName, sc, started, sessionCacheTTL)
 		maps.Copy(sessionCache, sc)
 		maps.Copy(windowCache, wc)
 	}
 
-	if !gotAny {
-		return nil, nil, fmt.Errorf("list-windows via pipe: %w", firstErr)
+	if len(listed) == 0 {
+		return nil, nil, nil, fmt.Errorf("list-windows via pipe: %w", firstErr)
 	}
 
-	return sessionCache, windowCache, nil
+	return sessionCache, windowCache, listed, nil
 }
 
 // RefreshAllPaneInfo sends a single list-panes command through any available
@@ -316,6 +377,136 @@ func (pm *PipeManager) RefreshAllPaneInfo() (map[string]PaneInfo, map[string]map
 
 	result, windowTools := parseListPanesOutput(output)
 	return result, windowTools, nil
+}
+
+// SocketPaneRefreshResult holds one tmux socket's parsed list-panes snapshot
+// returned by PipeManager.RefreshAllPaneAndActivityBySocket (issue #3419).
+type SocketPaneRefreshResult struct {
+	// Bound the age of this server's evidence even if another pipe stalls.
+	observedAt  time.Time
+	Sessions    map[string]int64
+	Panes       map[string]PaneInfo
+	WindowTools map[string]map[int]string
+	// AcquiredEpoch is the poll generation the data was acquired under. A
+	// publication is dropped when the generation changed while the data was
+	// being acquired, so a pre-change listing cannot be trusted after a
+	// local start/kill/respawn. Zero with AcquiredEpochSet false means no
+	// epoch check (test helpers).
+	AcquiredEpoch uint64
+	// AcquiredEpochSet records that AcquiredEpoch was captured with the data,
+	// even when the generation was zero.
+	AcquiredEpochSet bool
+	// AcquiredAt is when the listing behind this result started. Cache entries
+	// age from this time so a slow listing cannot renew its freshness. Zero
+	// falls back to the merge time (test helpers).
+	AcquiredAt time.Time
+}
+
+// PartialPipeRefreshError reports that one or more tmux sockets failed during a
+// multi-socket pipe refresh. Callers inspecting errors.As can see which sockets
+// failed while still merging data from sockets that succeeded.
+type PartialPipeRefreshError struct {
+	Failed map[string]error
+}
+
+func (e *PartialPipeRefreshError) Error() string {
+	if e == nil || len(e.Failed) == 0 {
+		return "partial pipe refresh failure"
+	}
+	sockets := make([]string, 0, len(e.Failed))
+	for sock := range e.Failed {
+		sockets = append(sockets, sock)
+	}
+	slices.Sort(sockets)
+	parts := make([]string, 0, len(sockets))
+	for _, sock := range sockets {
+		label := sock
+		if label == "" {
+			label = "default"
+		}
+		parts = append(parts, fmt.Sprintf("%s: %v", label, e.Failed[sock]))
+	}
+	return fmt.Sprintf("list-panes via pipe failed for %d socket(s) (%s)", len(sockets), strings.Join(parts, "; "))
+}
+
+func (e *PartialPipeRefreshError) Unwrap() []error {
+	if e == nil || len(e.Failed) == 0 {
+		return nil
+	}
+	sockets := make([]string, 0, len(e.Failed))
+	for sock := range e.Failed {
+		sockets = append(sockets, sock)
+	}
+	slices.Sort(sockets)
+	errs := make([]error, 0, len(sockets))
+	for _, sock := range sockets {
+		errs = append(errs, e.Failed[sock])
+	}
+	return errs
+}
+
+// RefreshAllPaneAndActivityBySocket sends a single list-panes command per
+// distinct socket through live control pipes and returns results partitioned by
+// socket name so callers can merge successful sockets without evicting
+// still-fresh entries from failed sockets (issue #3419).
+//
+// If all sockets fail, it returns nil results and a non-nil error.
+// If some sockets succeed and others fail, it returns the successful sockets'
+// snapshots alongside a *PartialPipeRefreshError describing the failures.
+func (pm *PipeManager) RefreshAllPaneAndActivityBySocket() (map[string]SocketPaneRefreshResult, error) {
+	pm.mu.RLock()
+	pipes := selectPipesPerSocket(pm.pipes)
+	pm.mu.RUnlock()
+
+	if len(pipes) == 0 {
+		return nil, fmt.Errorf("no alive pipes available")
+	}
+
+	bySocket := make(map[string]SocketPaneRefreshResult, len(pipes))
+	failed := make(map[string]error)
+	cmd := `list-panes -a -F "` + tmuxFmt("#{session_name}", "#{window_activity}", "#{pane_current_command}", "#{pane_dead}", "#{window_index}", "#{pane_index}", "#{pane_title}") + `"`
+	for _, pipe := range pipes {
+		started := time.Now()
+		output, err := pipe.SendCommand(cmd)
+		if err != nil {
+			failed[pipe.socketName] = err
+			continue
+		}
+		sc, pc, wt := parseListPanesWithActivityOutput(output)
+		bySocket[pipe.socketName] = SocketPaneRefreshResult{
+			observedAt:  started,
+			Sessions:    sc,
+			Panes:       pc,
+			WindowTools: wt,
+		}
+	}
+	if len(bySocket) == 0 {
+		return nil, &PartialPipeRefreshError{Failed: failed}
+	}
+	if len(failed) > 0 {
+		return bySocket, &PartialPipeRefreshError{Failed: failed}
+	}
+	return bySocket, nil
+}
+
+// RefreshAllPaneAndActivityInfo sends a single list-panes command per distinct
+// socket through live control pipes to populate session activity, pane info,
+// and per-window tool caches in one round-trip. On partial failure, it returns
+// data from the successful sockets together with a non-nil *PartialPipeRefreshError.
+func (pm *PipeManager) RefreshAllPaneAndActivityInfo() (map[string]int64, map[string]PaneInfo, map[string]map[int]string, error) {
+	bySocket, err := pm.RefreshAllPaneAndActivityBySocket()
+	if len(bySocket) == 0 {
+		return nil, nil, nil, err
+	}
+	sessionCache := make(map[string]int64)
+	paneCache := make(map[string]PaneInfo)
+	windowTools := make(map[string]map[int]string)
+	for _, res := range bySocket {
+		maps.Copy(sessionCache, res.Sessions)
+		maps.Copy(paneCache, res.Panes)
+		maps.Copy(windowTools, res.WindowTools)
+	}
+	return sessionCache, paneCache, windowTools, err
 }
 
 // LastOutputTime returns the last output time for a session from its pipe.
@@ -352,7 +543,8 @@ func (pm *PipeManager) ConnectedCount() int {
 	return count
 }
 
-// Close shuts down all pipes and cancels the context.
+// Close shuts down all pipes at the same time (controlCloseLimit) and cancels
+// the context, after which Connect starts nothing.
 func (pm *PipeManager) Close() {
 	pm.cancel()
 
@@ -362,10 +554,14 @@ func (pm *PipeManager) Close() {
 	pm.pipes = make(map[string]*ControlPipe)
 	pm.mu.Unlock()
 
+	closers := make([]func(), 0, len(pipes))
 	for name, pipe := range pipes {
-		pipe.Close()
-		pipeLog.Debug("pipe_shutdown", slog.String("session", name))
+		closers = append(closers, func() {
+			pipe.Close()
+			pipeLog.Debug("pipe_shutdown", slog.String("session", name))
+		})
 	}
+	closeTogether(closers)
 }
 
 // SetWindowChangeCallback sets the callback for window add/close events.
@@ -394,8 +590,8 @@ func (pm *PipeManager) SetWantPipe(fn func(sessionName string) bool) {
 	pm.mu.Unlock()
 }
 
-// wants reports whether sessionName is currently wanted. nil predicate => true.
-func (pm *PipeManager) wants(sessionName string) bool {
+// Wants reports whether sessionName is currently wanted. nil predicate => true.
+func (pm *PipeManager) Wants(sessionName string) bool {
 	pm.mu.RLock()
 	fn := pm.wantPipe
 	pm.mu.RUnlock()
@@ -477,6 +673,10 @@ func (pm *PipeManager) watchClientEvents(sessionName string, pipe *ControlPipe) 
 		default:
 		}
 		HandLatestToViewer(pipe.socketName, sessionName)
+		// The batched poll snapshot's client list predates this attach,
+		// detach, or session switch. Drop it so the status-bar refresh lists
+		// clients instead of reusing a membership that has already changed.
+		forgetPollSnapshot()
 	}
 }
 
@@ -601,10 +801,17 @@ func (pm *PipeManager) watchPipe(sessionName string, pipe *ControlPipe) {
 			continue
 		}
 
-		err := pm.Connect(sessionName, reconnectSocket)
-		if err == nil {
+		// This goroutine holds the reconnecting token, so connect must not
+		// try to take it again (#3419 follow-up).
+		err := pm.connect(sessionName, reconnectSocket, true)
+		if err == nil && pm.IsConnected(sessionName) {
 			pipeLog.Info("pipe_reconnected", slog.String("session", sessionName))
 			return
+		}
+		if err == nil {
+			// connect can return nil without a pipe (the session stopped
+			// being wanted in the meantime). Do not claim a reconnect.
+			err = errors.New("no live pipe after connect")
 		}
 
 		pipeLog.Debug("pipe_reconnect_failed",
@@ -1761,9 +1968,6 @@ const (
 	parentageCandidateGone
 )
 
-// reapable reports whether this verdict authorises a signal. Exactly one does.
-func (v parentageVerdict) reapable() bool { return v == parentageOrphaned }
-
 // controlClientOrphanOf is the seam both sweeps call through, so their handling
 // of an indeterminate verdict can be tested without a host on which /proc reads
 // genuinely fail. isControlClientOrphanFor covers the decision itself.
@@ -1909,20 +2113,35 @@ func readProcessExe(pid int) (string, error) {
 // state from "the identity changed" and is handled differently — see
 // softKillProcessChecked.
 func readProcessIdentity(budget context.Context, pid int) (string, error) {
-	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+	identity, _, err := readProcessIdentitySource(budget, pid)
+	return identity, err
+}
+
+// readProcessIdentitySource is readProcessIdentity, and also reports whether
+// the identity came from the `ps` fallback (an exec) rather than a /proc read.
+// ProcessStartTime caches only the ps reads (#3656): a /proc read is already
+// cheap and exact, so it is taken fresh every time.
+func readProcessIdentitySource(budget context.Context, pid int) (identity string, viaPS bool, err error) {
+	data, err := readProcStatWithin(pid)
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errProcStatReadsStalled)) {
+		// The read stalled. Do not fall back to ps, which reads the same file
+		// and would stall too: report no identity, which fails closed.
+		return "", false, err
+	}
+	if err == nil {
 		// Same parse as readParentPID: the comm field can contain ')', so
 		// split after the LAST one. Fields then start at state (field 3), so
 		// starttime (field 22) sits at index 19.
 		idx := strings.LastIndex(string(data), ")")
 		if idx < 0 {
-			return "", fmt.Errorf("malformed /proc/%d/stat", pid)
+			return "", false, fmt.Errorf("malformed /proc/%d/stat", pid)
 		}
 		fields := strings.Fields(string(data[idx+1:]))
 		const startTimeIndex = 19
 		if len(fields) <= startTimeIndex {
-			return "", fmt.Errorf("/proc/%d/stat: too few fields", pid)
+			return "", false, fmt.Errorf("/proc/%d/stat: too few fields", pid)
 		}
-		return fields[startTimeIndex], nil
+		return fields[startTimeIndex], false, nil
 	}
 	// Bounded, unlike the sibling ps probes, and bounded by the CALLER's budget
 	// as well as by its own cap. A deadline miss surfaces as an error, which
@@ -1932,13 +2151,13 @@ func readProcessIdentity(budget context.Context, pid int) (string, error) {
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "lstart=").Output()
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
-	identity := strings.TrimSpace(string(out))
+	identity = strings.TrimSpace(string(out))
 	if identity == "" {
-		return "", fmt.Errorf("no start time for pid %d", pid)
+		return "", true, fmt.Errorf("no start time for pid %d", pid)
 	}
-	return identity, nil
+	return identity, true, nil
 }
 
 // ProcessStartTime returns the start time of the process that holds pid now,
@@ -1946,19 +2165,99 @@ func readProcessIdentity(budget context.Context, pid int) (string, error) {
 // `ps -o lstart=`): an opaque token that tells one process holding a pid from
 // a later one that reuses it. Only equality between two reads is meaningful.
 // An error means it could not be read, never that the process changed.
+//
+// A start time read through `ps` is cached per pid (processStartTimes, #3656):
+// the status pass asks for the same live process every couple of seconds, and
+// its start time cannot change while it lives.
 func ProcessStartTime(pid int) (string, error) {
 	if pid <= 0 {
 		return "", fmt.Errorf("invalid pid %d", pid)
 	}
-	return readProcessIdentity(context.Background(), pid)
+	return processStartTimes.Read(pid, readProcessStartTimeUncached)
 }
+
+// processStartTimes caches the start times ProcessStartTime read with `ps`;
+// see procstart.Cache for when a cached value is used.
+var processStartTimes = procstart.New()
+
+func readProcessStartTimeUncached(pid int) (string, bool, error) {
+	return readProcessIdentitySource(context.Background(), pid)
+}
+
+// readProcStatFile reads /proc/<pid>/stat. It is a seam so a test can make the
+// read stall the way a kernel read can on a host with tasks in D state.
+var readProcStatFile = func(pid int) ([]byte, error) {
+	return os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+}
+
+// readProcStatWithin reads /proc/<pid>/stat within processProbeTimeout. The read itself has no deadline: on a host with tasks in
+// uninterruptible sleep it can block in the kernel, and the #3367 escalation
+// guard calls this with no budget of its own, so a stalled read would hang the
+// teardown. The read runs on its own goroutine; on a deadline miss it is
+// abandoned (it ends when the kernel lets it) and the caller gets an error.
+//
+// Abandoned reads are capped at maxStalledProcStatReads: past that, the kernel
+// is not answering these reads at all, and starting more would only pile up
+// blocked threads, one per probed pid per sweep. Further reads then fail at
+// once with errProcStatReadsStalled, which callers treat like a timeout: no
+// identity, no signal.
+//
+// The caller's budget deliberately does not bound this read (it bounds only
+// the ps fallback). A healthy read takes microseconds, and the sweeps re-check
+// identity before the SIGKILL after their budget may already be spent:
+// refusing there would spare a client that ignored SIGTERM.
+func readProcStatWithin(pid int) ([]byte, error) {
+	if procStatReadsInFlight.Add(1) > maxStalledProcStatReads {
+		procStatReadsInFlight.Add(-1)
+		return nil, fmt.Errorf("/proc/%d/stat: %w", pid, errProcStatReadsStalled)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), processProbeTimeout)
+	defer cancel()
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1) // buffered: an abandoned read never blocks on send
+	read := readProcStatFile     // load the seam here, not on the abandoned goroutine
+	go func() {
+		defer procStatReadsInFlight.Add(-1)
+		data, err := read(pid)
+		done <- result{data, err}
+	}()
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-ctx.Done():
+		// A read that finished as the deadline fired still counts.
+		select {
+		case r := <-done:
+			return r.data, r.err
+		default:
+		}
+		return nil, fmt.Errorf("/proc/%d/stat: %w", pid, ctx.Err())
+	}
+}
+
+// errProcStatReadsStalled says readProcStatWithin refused to start another
+// read because maxStalledProcStatReads earlier ones are still blocked.
+var errProcStatReadsStalled = errors.New("too many /proc/<pid>/stat reads still blocked")
+
+// maxStalledProcStatReads caps the /proc/<pid>/stat reads in flight at once,
+// including ones abandoned after a deadline miss. Healthy reads finish in
+// microseconds, so the cap is only ever reached while the kernel is stalled.
+var maxStalledProcStatReads int32 = 32
+
+// procStatReadsInFlight counts reads started by readProcStatWithin that have
+// not returned yet.
+var procStatReadsInFlight atomic.Int32
 
 // processIdentityOf is the seam the PID-reuse tests swap to make a pid appear
 // to change hands mid-grace. Forcing a real reuse would take a full pid_max
 // wrap inside a 100ms window.
 var processIdentityOf = readProcessIdentity
 
-// processProbeTimeout caps the `ps` fallback in readProcessIdentity. Like
+// processProbeTimeout caps both the /proc/<pid>/stat read and the `ps`
+// fallback in readProcessIdentity. Like
 // tmuxLiveQueryTimeout it nests inside whatever budget the caller passes — the
 // sweep's single deadline, or a background context for callers that have none —
 // so one wedged probe can spend at most this much of it. Matches
@@ -2207,13 +2506,11 @@ func softKillProcessGroup(pgid int, grace time.Duration, stillOurs func() bool) 
 // makes the reconnect loop tear control pipes down for sessions that are
 // alive.
 func tmuxSessionExistsOnSocket(socketName, name string) bool {
-	if hasSessionProvenGone(socketName) {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
-	defer cancel()
-	err := commandRun(tmuxExecContext(ctx, socketName, "has-session", "-t", name))
-	return hasSessionProbeAssumesAlive(ctx, socketName, err)
+	// A refused connect to a socket a server still holds is indeterminate
+	// and reads as alive (#3634, refused_socket.go).
+	return probeLivenessOnSocket(socketName, func(ctx context.Context) *exec.Cmd {
+		return tmuxExecContext(ctx, socketName, "has-session", "-t", name)
+	}) != LivenessAbsent
 }
 
 // --- Global singleton ---

@@ -573,6 +573,7 @@ func handleGroupShow(profile string, args []string) {
 		} else {
 			b.WriteString("  env:        (none)\n")
 		}
+		fmt.Fprintf(&b, "  skills:     %s\n", orNone(strings.Join(res.Skills, ", ")))
 		fmt.Fprintf(&b, "  plugins:    %s\n", orNone(strings.Join(res.Plugins, ", ")))
 		fmt.Fprintf(&b, "  mcps:       %s\n", orNone(strings.Join(res.MCPs, ", ")))
 	}
@@ -682,7 +683,7 @@ func handleGroupCreate(profile string, args []string) {
 	}
 
 	// Load sessions and groups
-	storage, err := session.NewStorageWithProfile(profile)
+	storage, err := session.OpenStorage(profile, session.MayCreateProfile) // the first group creates the profile (#3579)
 	if err != nil {
 		out.Error(fmt.Sprintf("failed to initialize storage: %v", err), ErrCodeNotFound)
 		exitCLI(1)

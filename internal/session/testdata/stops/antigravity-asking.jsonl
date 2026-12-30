@@ -1,0 +1,7 @@
+{"step_index": 0, "status": "DONE", "created_at": "2026-12-30T10:00:01Z", "type": "USER_INPUT", "content": "<USER_REQUEST>\nPaint the shed.\n</USER_REQUEST>"}
+{"step_index": 1, "status": "DONE", "created_at": "2026-12-30T10:00:02Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"ls paint\""}}]}
+{"step_index": 2, "status": "DONE", "created_at": "2026-12-30T10:00:03Z", "type": "GENERIC", "content": "oil.txt water.txt"}
+{"step_index": 3, "status": "DONE", "created_at": "2026-12-30T10:00:04Z", "type": "PLANNER_RESPONSE", "content": "The walls are ready.\n\nASK question: Which paint? [Oil | Water]\n\nI go on with the door."}
+{"step_index": 4, "status": "DONE", "created_at": "2026-12-30T10:00:05Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"sand door\""}}]}
+{"step_index": 5, "status": "DONE", "created_at": "2026-12-30T10:00:06Z", "type": "GENERIC", "content": "ok"}
+{"step_index": 6, "status": "DONE", "created_at": "2026-12-30T10:00:07Z", "type": "PLANNER_RESPONSE", "content": "The door is sanded."}

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/asheshgoplani/agent-deck/internal/comms"
 )
 
 // Turn classification (issue #2469). The notify-daemon used to key a child's
@@ -21,22 +23,17 @@ import (
 // This file reads the just-finished turn from the transcript tail and reduces
 // it to facts the producer can tier on: WHAT started the turn (trigger), WHAT
 // the child said (bounded text + hash), and whether it carries a completion
-// sentinel, an error, or a question. The tier rule is:
+// sentinel or an error. The tier rule is:
 //
 //	noise  — same text hash and same attention class as the last journaled
 //	         turn of this child, no new sentinel (hook re-fires, waiting→idle
 //	         flips, polls that saw nothing new). Never recorded in the inbox.
-//	urgent — a completion sentinel, an error status, or an explicit question
-//	         to the parent. Wakes the parent.
-//	info   — any other new text, whoever started the turn (a background task,
-//	         a system injection, an inbox prompt, a human, a send). Recorded
-//	         with its text; never wakes on its own (rides the parent's next
-//	         turn or the info digest).
+//	urgent — every other finished turn: a stop (stop.go). Wakes the parent.
+//	info   — a line about a restart or a boot, which is no stop. Rides the
+//	         parent's next turn or the info digest.
 //
 // An unreadable transcript takes the legacy path (no text, urgent on a new
-// signal), which is today's behaviour minus the duplicate re-fires; a readable
-// transcript with an unknown trigger is info unless it carries a sentinel, an
-// error or a question.
+// signal), which is today's behaviour minus the duplicate re-fires.
 
 // Turn tiers and triggers carried on TransitionNotificationEvent and the
 // per-child turn journal.
@@ -162,8 +159,6 @@ type TurnFacts struct {
 	Text string
 	// TextHash is the first 16 hex of sha256(Text), "" when Text is empty.
 	TextHash string
-	// Question reports a parent-facing question in Text.
-	Question bool
 	// Done is the completion sentinel when HasDone.
 	Done    DoneSignal
 	HasDone bool
@@ -180,6 +175,10 @@ type TurnFacts struct {
 	// isCompactSummary user record, no prompt, no reply). It is not a turn
 	// and carries nothing for the parent.
 	Compaction bool
+	// Blank means the assistant flushed a reply whose text is only whitespace
+	// and/or zero-width characters (U+200B/U+200C/U+200D/U+FEFF/U+2060) with
+	// no real text or tool call: a no-op turn rather than an unflushed reply.
+	Blank bool
 	// FinalTextPending means a tool call or tool result is newer than the
 	// assistant text found (text X, then a tool call, then the final text Y
 	// not yet flushed, #1186): Text and UUID name interim text, not the
@@ -257,6 +256,8 @@ func contentHasBlock(content json.RawMessage, blockType string) bool {
 func classifyTranscriptTail(lines []string) TurnFacts {
 	var facts TurnFacts
 	foundAssistant := false
+	sawBlankAssistant := false
+	blankUUID := ""
 	for i := len(lines) - 1; i >= 0; i-- {
 		var rec transcriptTurnRecord
 		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil || rec.IsSidechain {
@@ -267,8 +268,16 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 			if foundAssistant {
 				continue
 			}
-			text := strings.TrimSpace(transcriptText(rec.Message.Content))
+			rawText := transcriptText(rec.Message.Content)
+			text := comms.TrimBlank(rawText)
 			if text == "" {
+				if !contentHasBlock(rec.Message.Content, "tool_use") && rawText != "" {
+					sawBlankAssistant = true
+					if blankUUID == "" {
+						blankUUID = rec.UUID
+					}
+					continue
+				}
 				facts.FinalTextPending = true // a tool call after any text found below
 				continue                      // tool_use-only record; keep walking
 			}
@@ -283,7 +292,6 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 			}
 			facts.Text = text
 			facts.TextHash = turnTextHash(text)
-			facts.Question = textAsksParent(text)
 			facts.Done, facts.HasDone = ScanDoneSentinel(text)
 		case "system":
 			if rec.Subtype == "compact_boundary" && !foundAssistant && !facts.FinalTextPending {
@@ -306,6 +314,13 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 				continue
 			}
 			if !foundAssistant {
+				if sawBlankAssistant && !facts.FinalTextPending {
+					facts.Blank = true
+					facts.UUID = blankUUID
+					facts.Trigger, facts.FromID = classifyTrigger(rec)
+					facts.TypedCommand = transcriptTypedCommand(lines[:i+1])
+					return facts
+				}
 				// The reply to this prompt has not flushed yet.
 				facts.Pending = true
 				return facts
@@ -316,6 +331,10 @@ func classifyTranscriptTail(lines []string) TurnFacts {
 		}
 	}
 	if foundAssistant {
+		facts.Trigger = TurnTriggerUnknown
+	} else if sawBlankAssistant && !facts.FinalTextPending {
+		facts.Blank = true
+		facts.UUID = blankUUID
 		facts.Trigger = TurnTriggerUnknown
 	} else {
 		facts.Pending = true
@@ -367,35 +386,6 @@ func classifyTrigger(rec transcriptTurnRecord) (trigger, fromID string) {
 	default:
 		return TurnTriggerHuman, ""
 	}
-}
-
-// textAsksParent reports a parent-facing question: a NEED:/QUESTION:/ASK: line
-// (markdown emphasis and bullet prefixes ignored), or one of the last two
-// non-empty lines ending in "?" (closing punctuation and emphasis ignored, so
-// "…?)" and "…?**" count, and a question followed by a one-line sign-off is
-// still a question).
-func textAsksParent(text string) bool {
-	var tail []string
-	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		marker := strings.ToUpper(strings.TrimLeft(line, "-*>#•· \t_`"))
-		if strings.HasPrefix(marker, "NEED:") || strings.HasPrefix(marker, "QUESTION:") || strings.HasPrefix(marker, "ASK:") {
-			return true
-		}
-		tail = append(tail, line)
-		if len(tail) > 2 {
-			tail = tail[1:]
-		}
-	}
-	for _, line := range tail {
-		if strings.HasSuffix(strings.TrimRight(line, "*_`)]\"' "), "?") {
-			return true
-		}
-	}
-	return false
 }
 
 func turnTextHash(text string) string {
@@ -461,6 +451,9 @@ func attentionClass(status string) string {
 // printing the same line). A NEW turn a human or a send started is never
 // noise, even when the child answers with the same words: the answer is news.
 func ClassifyTurnTier(facts TurnFacts, status string, prev *TurnJournalEntry) string {
+	if !facts.HasDone && normalizeStatusString(status) != string(StatusError) && (facts.Blank || comms.IsBlankText(facts.Text)) {
+		return TurnTierNoise
+	}
 	if prev != nil && attentionClass(prev.Status) == attentionClass(status) &&
 		(!facts.HasDone || (prev.DoneStatus == facts.Done.Status && prev.DoneSummary == facts.Done.Summary)) {
 		sameTurn := facts.UUID != "" && prev.UUID == facts.UUID
@@ -471,16 +464,7 @@ func ClassifyTurnTier(facts TurnFacts, status string, prev *TurnJournalEntry) st
 			return TurnTierNoise
 		}
 	}
-	// Urgent is exactly: a completion sentinel, an error status, or an
-	// explicit question to the parent. Everything else is info, INCLUDING a
-	// reply to something the parent or a human sent: a progress note or an
-	// acknowledgement does not need the parent awake (conductor ruling,
-	// 2026-10-03: four such replies cost a wake each). The parent reads info on
-	// its next turn or in the digest; a sender that used --wait already has it.
-	if facts.HasDone || normalizeStatusString(status) == string(StatusError) || facts.Question {
-		return TurnTierUrgent
-	}
-	return TurnTierInfo
+	return TurnTierUrgent
 }
 
 // turnFactsCache memoises the transcript scan per path on (size, mtime), so
@@ -624,7 +608,3 @@ func hookPromptSenderForEndedTurn(instanceID string) string {
 	}
 	return from
 }
-
-// ClassifyTranscriptTailForReplay exposes the tail classifier for the
-// measurement tool under tools/; not used by the product.
-func ClassifyTranscriptTailForReplay(lines []string) TurnFacts { return classifyTranscriptTail(lines) }

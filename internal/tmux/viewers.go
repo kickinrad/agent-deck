@@ -30,6 +30,10 @@ type Viewer struct {
 	// User is the account the client runs as (tmux >= 3.2 reports it; older
 	// servers fall back to the owner of the tty). Empty when unknown.
 	User string `json:"user,omitempty"`
+	// PID is the tmux client process id. Only the viewer-targeting listing
+	// (ListViewersWithPID) asks tmux for it; zero otherwise. Not part of the
+	// JSON of `session viewers`.
+	PID int `json:"-"`
 }
 
 // viewerFormat is the list-clients format the viewer listings parse. Tab
@@ -60,7 +64,12 @@ func ListViewers(ctx context.Context, socketName, sessionName string) ([]Viewer,
 // row badges want. A socket with no server answers an empty map, not an
 // error: every session on it is stopped.
 func ListAllViewers(ctx context.Context, socketName string) (map[string][]Viewer, error) {
-	out, err := commandOutput(tmuxExecContext(ctx, socketName, "list-clients", "-F", viewerFormat))
+	return viewersFromListing(commandOutput(tmuxExecContext(ctx, socketName, "list-clients", "-F", viewerFormat)))
+}
+
+// viewersFromListing is ListAllViewers' answer for a list-clients listing
+// that printed out and failed with err.
+func viewersFromListing(out []byte, err error) (map[string][]Viewer, error) {
 	if err != nil {
 		if viewersListingIsEmpty(err) {
 			return map[string][]Viewer{}, nil
@@ -109,6 +118,11 @@ func parseViewers(out string, owner func(tty string) string) map[string][]Viewer
 		}
 		if len(fields) > 5 {
 			v.User = fields[5]
+		}
+		if len(fields) > 7 {
+			if pid, err := strconv.Atoi(fields[7]); err == nil && pid > 0 {
+				v.PID = pid
+			}
 		}
 		if v.User == "" && owner != nil {
 			v.User = owner(v.TTY)

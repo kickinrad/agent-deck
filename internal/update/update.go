@@ -12,15 +12,18 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+	"github.com/asheshgoplani/agent-deck/internal/atomicfile"
 	"github.com/asheshgoplani/agent-deck/internal/optiming"
 )
 
@@ -40,19 +43,26 @@ const (
 // SetCheckIntervalDuration)
 var checkInterval = DefaultCheckInterval
 
-// apiBaseURL is the base URL for GitHub API calls. Overridable in tests, and
-// at runtime via AGENTDECK_GITHUB_API_BASE_URL for driving a real binary
-// against a fake release server (sandboxed end-to-end proofs of the update
-// flow) without ever pointing it at the real GitHub API.
-var apiBaseURL = envOr("AGENTDECK_GITHUB_API_BASE_URL", "https://api.github.com")
+// Tests in this package may set apiBaseURL directly for loopback fixtures.
+// An invalid sandbox override must never fall back to live web or REST calls.
+var apiBaseURL = configuredAPIBase(os.Getenv("AGENTDECK_GITHUB_API_BASE_URL"))
 
-// envOr returns the trimmed value of the named env var, or fallback when
-// unset or blank.
-func envOr(name, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
-		return v
+func configuredAPIBase(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultAPIBaseURL
 	}
-	return fallback
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(raw, "?# \\") || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return ""
+		}
+	}
+	return strings.TrimRight(u.String(), "/")
 }
 
 // detectHomebrewManagedInstall is a test seam for self-update install paths.
@@ -91,8 +101,8 @@ const cacheFreshMarginMax = 10 * time.Second
 // it, and only every second tick reaches GitHub: a new release was noticed
 // up to twice check_interval (default 90s, so 3 min) after publishing. The
 // margin absorbs the lag so every tick polls, as check_interval documents.
-// Polls stay conditional (If-None-Match with the cached ETag), and a cache
-// another process saved moments ago is still shared.
+// REST fallbacks use conditional requests, and a cache another process
+// saved moments ago is still shared.
 func cacheFreshFor(interval time.Duration) time.Duration {
 	margin := interval / 10
 	if margin > cacheFreshMarginMax {
@@ -148,6 +158,16 @@ type UpdateCache struct {
 	// rate limit, so polling every check_interval (default 90s) stays cheap
 	// between releases.
 	ETag string `json:"etag,omitempty"`
+	// ReleasesETag and RecentTags are the ETag and tag names of the last
+	// /releases listing, so recounting ReleasesBehind after an upgrade
+	// revalidates the listing (304, free) instead of re-fetching it.
+	ReleasesETag string   `json:"releases_etag,omitempty"`
+	RecentTags   []string `json:"recent_tags,omitempty"`
+	// RecheckAt is set when a poll was refused for the rate limit: when
+	// GitHub said the budget comes back. Until then only web discovery
+	// and cached answers are available. At reset we refresh the API
+	// details even if a web check just refreshed CheckedAt.
+	RecheckAt time.Time `json:"recheck_at,omitempty"`
 }
 
 // UpdateInfo contains information about an available update
@@ -163,8 +183,9 @@ type UpdateInfo struct {
 	ReleasesBehind int
 	// PublishingVersion is set when the newest release on GitHub has no
 	// installable binary for this platform yet — i.e. the release is mid-publish
-	// (#1759). LatestVersion/DownloadURL then point at the newest release that
-	// IS installable, so an update still works; callers should mention
+	// (#1759). When the API has an installable fallback, LatestVersion and
+	// DownloadURL identify it. With only a web tag, Available is false and
+	// DownloadURL is empty. Callers should mention
 	// StillPublishingHint so the user knows a newer version is imminent.
 	// Empty in the normal case.
 	PublishingVersion string
@@ -223,6 +244,59 @@ func loadCache() (*UpdateCache, error) {
 
 // saveCache saves the update cache to disk
 func saveCache(cache *UpdateCache) error {
+	unlock := lockCacheWrites()
+	defer unlock()
+	// Another process may have recorded a refusal during web discovery.
+	if disk, err := loadCache(); err == nil && rateLimitPending(disk, timeNow()) && disk.RecheckAt.After(cache.RecheckAt) {
+		merged := *cache
+		merged.RecheckAt = disk.RecheckAt
+		return saveCacheLocked(&merged)
+	}
+	return saveCacheLocked(cache)
+}
+
+// cacheLockFileName serializes writers of the update cache across
+// processes, so a rate-limit mark (a read-modify-write) cannot overwrite an
+// answer another process saves in between.
+const cacheLockFileName = "update-cache.lock"
+
+// cacheLockWait bounds how long a cache writer waits for the lock before it
+// writes without it: the cache is best-effort and a stuck holder must not
+// block an update check.
+const cacheLockWait = 2 * time.Second
+
+// lockCacheWrites takes the cache write lock (an flock on Unix; a no-op on
+// Windows), waiting at most cacheLockWait. The returned func releases it.
+// When the lock cannot be taken it returns a no-op and the caller writes
+// unlocked, as before the lock existed.
+func lockCacheWrites() func() {
+	cacheDir, err := getCacheDir()
+	if err != nil {
+		return func() {}
+	}
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile(filepath.Join(cacheDir, cacheLockFileName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	deadline := time.Now().Add(cacheLockWait)
+	for {
+		ok, lockErr := flockExclusiveNB(f)
+		if ok && lockErr == nil {
+			return func() { flockRelease(f); _ = f.Close() }
+		}
+		if lockErr != nil || time.Now().After(deadline) {
+			_ = f.Close()
+			return func() {}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// saveCacheLocked writes the cache; the caller holds lockCacheWrites.
+func saveCacheLocked(cache *UpdateCache) error {
 	cacheDir, err := getCacheDir()
 	if err != nil {
 		return err
@@ -237,8 +311,10 @@ func saveCache(cache *UpdateCache) error {
 		return err
 	}
 
+	// Temp file + rename: a reader in another process (readers take no
+	// lock) sees the old cache or the new one, never a torn write.
 	cachePath := filepath.Join(cacheDir, CacheFileName)
-	return os.WriteFile(cachePath, data, 0644)
+	return atomicfile.WriteFile(cachePath, data, 0644)
 }
 
 // resolveGitHubToken returns a GitHub token from (in order) GITHUB_TOKEN,
@@ -249,6 +325,14 @@ func saveCache(cache *UpdateCache) error {
 // enterprise credential. Any failure invoking `gh` (including "no token
 // for github.com") is treated as "no token" so we fall back to anonymous
 // requests.
+//
+// When none of those yields a token, the fallback set with
+// SetGitHubTokenFallback (the CLI wires a GITHUB_TOKEN or GH_TOKEN the
+// user already stored with `agent-deck secret set`) is asked last. A
+// background service (the notify daemon, a controller's nudge over ssh)
+// often has no GITHUB_TOKEN and no usable gh login even where the user's
+// shell does. A token is never required: without one the request goes out
+// anonymously.
 func resolveGitHubToken() string {
 	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
 		return t
@@ -256,14 +340,58 @@ func resolveGitHubToken() string {
 	if t := strings.TrimSpace(os.Getenv("GH_TOKEN")); t != "" {
 		return t
 	}
-	if _, err := exec.LookPath("gh"); err != nil {
-		return ""
+	if _, err := exec.LookPath("gh"); err == nil {
+		if out, err := exec.Command("gh", "auth", "token", "--hostname", "github.com").Output(); err == nil {
+			if t := strings.TrimSpace(string(out)); t != "" {
+				return t
+			}
+		}
 	}
-	out, err := exec.Command("gh", "auth", "token", "--hostname", "github.com").Output()
-	if err != nil {
-		return ""
+	if githubTokenFallback != nil {
+		return strings.TrimSpace(githubTokenFallback())
 	}
-	return strings.TrimSpace(string(out))
+	return ""
+}
+
+// githubTokenFallback is the last token source resolveGitHubToken asks; see
+// SetGitHubTokenFallback.
+var githubTokenFallback func() string
+
+// SetGitHubTokenFallback sets a token source resolveGitHubToken asks after
+// the environment and gh. It must return "" when it has no token and must
+// never print or log the value.
+func SetGitHubTokenFallback(f func() string) {
+	githubTokenFallback = f
+}
+
+// dropTokenOffGitHub is the API client's redirect policy: Go's default
+// (at most 10 redirects) plus no Authorization header on a hop to a URL
+// tokenAllowedFor refuses. Go itself keeps the header on a redirect to the
+// same host name (any port) or a subdomain of it, which is wider than
+// "only https://api.github.com".
+func dropTokenOffGitHub(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("refusing non-HTTPS GitHub API redirect")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !tokenAllowedFor(req.URL) {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+// githubTokenHost is the only host a GitHub token is ever sent to.
+const githubTokenHost = "api.github.com" //nolint:gosec // G101: a host name, not a credential
+
+// tokenAllowedFor reports whether a GitHub token may be attached to a
+// request for u: only https://api.github.com. AGENTDECK_GITHUB_API_BASE_URL
+// can point the update check at another server (a fake release server in a
+// sandbox), and that server must never receive the user's token. A test
+// seam so fake-server tests can opt their httptest server in.
+var tokenAllowedFor = func(u *url.URL) bool {
+	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), githubTokenHost) && (u.Port() == "" || u.Port() == "443")
 }
 
 // githubAPIGet performs an authenticated GET against the GitHub API when a
@@ -277,61 +405,124 @@ func githubAPIGet(url string) (*http.Response, bool, error) {
 // sent when etag is non-empty, so an unchanged release answers 304 Not
 // Modified instead of re-sending (and re-billing the rate limit for) the
 // full body.
-func githubAPIGetConditional(url, etag string) (*http.Response, bool, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return nil, false, err
+//
+// A rate-limited answer (403/429, see rateLimitFromResponse) whose wait is
+// short is retried in place (inlineRateLimitWait); otherwise it comes back
+// as a *RateLimitError with the reset time, and resp is nil.
+func githubAPIGetConditional(rawURL, etag string) (*http.Response, bool, error) {
+	if apiBaseURL == "" {
+		return nil, false, errors.New("AGENTDECK_GITHUB_API_BASE_URL must be a valid HTTPS base URL")
 	}
-	token := resolveGitHubToken()
-	authed := token != ""
-	if authed {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if etag != "" {
-		req.Header.Set("If-None-Match", etag)
-	}
+	token := ""
+	authed := false
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if attempt == 0 && tokenAllowedFor(req.URL) {
+			token = resolveGitHubToken()
+			authed = token != ""
+		}
+		if authed {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, authed, err
+		// Check after any slow token lookup, immediately before sending.
+		// This guards direct tag fetches, optional listings and inline retries.
+		if c, err := loadCache(); err == nil && rateLimitPending(c, timeNow()) {
+			return nil, false, &RateLimitError{Status: http.StatusForbidden, ResetAt: c.RecheckAt, held: true}
+		}
+		client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: dropTokenOffGitHub}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, authed, err
+		}
+		rl, limited := rateLimitFromResponse(resp, authed, timeNow())
+		if !limited {
+			return resp, authed, nil
+		}
+		resp.Body.Close()
+		now := timeNow()
+		wait, retry := inlineRateLimitWait(rl, attempt, now)
+		if retry {
+			// Share the actual inline deadline, including its slack or the
+			// backoff for a missing reset. The next iteration rechecks for
+			// any longer hold published while this request slept.
+			deadline := now.Add(wait)
+			recordRateLimitReset(deadline)
+			if rateLimitSleep(context.Background(), deadline.Sub(timeNow())) == nil {
+				continue
+			}
+		}
+		recordRateLimitReset(recheckAtFor(rl))
+		return nil, authed, rl
 	}
-	return resp, authed, nil
 }
 
-// rateLimitError returns a friendlier error for an unauthenticated 403 from
-// GitHub, or the original status-based error otherwise.
-func rateLimitError(status int, authed bool) error {
+// statusError is the error for a non-OK GitHub answer that is not a rate
+// limit (those come back from githubAPIGetConditional as *RateLimitError).
+// An anonymous 403 without rate-limit signals still says how to
+// authenticate.
+func statusError(status int, authed bool) error {
 	if status == http.StatusForbidden && !authed {
-		return fmt.Errorf("GitHub API rate limit exceeded (anonymous limit is 60/hour). Set GITHUB_TOKEN or install/login with the gh CLI to authenticate")
+		return fmt.Errorf("GitHub API returned status 403 to an anonymous request. Set GITHUB_TOKEN or install/login with the gh CLI to authenticate")
 	}
 	return fmt.Errorf("GitHub API returned status %d", status)
 }
 
-// fetchRecentReleases fetches the most recent `limit` releases from GitHub
-// (newest first). Used by CheckForUpdate to compute ReleasesBehind.
-func fetchRecentReleases(limit int) ([]Release, error) {
+// fetchRecentReleasesConditional fetches the most recent `limit` releases from
+// GitHub (newest first; CheckForUpdate uses them to compute ReleasesBehind)
+// with If-None-Match: on a 304 (notModified) releases is nil and the caller
+// keeps its cached listing; newETag is the answer's ETag either way.
+func fetchRecentReleasesConditional(limit int, etag string) (releases []Release, newETag string, notModified bool, err error) {
 	if limit <= 0 {
 		limit = recentReleasesLimit
 	}
 	url := fmt.Sprintf("%s/repos/%s/releases?per_page=%d", apiBaseURL, GitHubRepo, limit)
 
-	resp, authed, err := githubAPIGet(url)
+	resp, authed, err := githubAPIGetConditional(url, etag)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list releases: %w", err)
+		return nil, "", false, fmt.Errorf("failed to list releases: %w", err)
 	}
 	defer resp.Body.Close()
+	newETag = resp.Header.Get("ETag")
 
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, newETag, true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, rateLimitError(resp.StatusCode, authed)
+		return nil, newETag, false, statusError(resp.StatusCode, authed)
 	}
 
-	var releases []Release
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return nil, fmt.Errorf("failed to parse release list: %w", err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&releases); err != nil {
+		return nil, newETag, false, fmt.Errorf("failed to parse release list: %w", err)
 	}
-	return releases, nil
+	return releases, newETag, false, nil
+}
+
+// releaseTags is the tag names of releases, as UpdateCache.RecentTags keeps them.
+func releaseTags(releases []Release) []string {
+	tags := make([]string, 0, len(releases))
+	for _, r := range releases {
+		tags = append(tags, r.TagName)
+	}
+	return tags
+}
+
+// countTagsBehind is CountReleasesBehind over cached tag names.
+func countTagsBehind(currentVersion string, tags []string) int {
+	behind := 0
+	for _, t := range tags {
+		if ReleaseSupersedes(t, currentVersion) {
+			behind++
+		}
+	}
+	return behind
 }
 
 // CountReleasesBehind returns how many entries in `releases` are strictly
@@ -404,6 +595,9 @@ func fetchLatestReleaseConditional(etag string) (release *Release, newETag strin
 
 	resp, authed, err := githubAPIGetConditional(url, etag)
 	if err != nil {
+		if _, ok := AsRateLimit(err); ok {
+			return nil, "", false, err
+		}
 		return nil, "", false, fmt.Errorf("failed to fetch release: %w", err)
 	}
 	defer resp.Body.Close()
@@ -413,11 +607,11 @@ func fetchLatestReleaseConditional(etag string) (release *Release, newETag strin
 		return nil, newETag, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, newETag, false, rateLimitError(resp.StatusCode, authed)
+		return nil, newETag, false, statusError(resp.StatusCode, authed)
 	}
 
 	var r Release
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&r); err != nil {
 		return nil, newETag, false, fmt.Errorf("failed to parse release: %w", err)
 	}
 
@@ -445,7 +639,16 @@ func GetAssetURLForPlatform(release *Release, goos, goarch string) string {
 }
 
 // FetchLatestRelease fetches the latest release from GitHub (exported for remote update).
+// When non-API web discovery is available, resolves via releases/latest redirect
+// and checksums.txt first so anonymous REST API rate limits do not block updates.
 func FetchLatestRelease() (*Release, error) {
+	if webDiscoveryEnabled() {
+		if tag, err := fetchLatestTagViaRedirect(); err == nil {
+			if rel, err := fetchReleaseFromWebChecksums(tag); err == nil && HasPlatformAsset(rel, runtime.GOOS, runtime.GOARCH) {
+				return rel, nil
+			}
+		}
+	}
 	return fetchLatestRelease()
 }
 
@@ -461,16 +664,31 @@ func NormalizeReleaseTag(version string) string {
 
 // FetchReleaseByTag fetches a specific release from GitHub by its tag.
 // The tag may be supplied with or without the leading "v".
+// When non-API web discovery is available, resolves via checksums.txt first
+// so installs still succeed when the GitHub REST API is rate-limited (403).
 func FetchReleaseByTag(tag string) (*Release, error) {
 	normalized := NormalizeReleaseTag(tag)
 	if normalized == "" {
 		return nil, fmt.Errorf("empty release tag")
 	}
+	if !isValidReleaseTag(normalized) {
+		return nil, fmt.Errorf("invalid release tag %q", tag)
+	}
 
-	url := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBaseURL, GitHubRepo, normalized)
+	if webDiscoveryEnabled() {
+		if rel, err := fetchReleaseFromWebChecksums(normalized); err == nil {
+			return rel, nil
+		}
+	}
 
-	resp, authed, err := githubAPIGet(url)
+	reqURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", apiBaseURL, GitHubRepo, url.PathEscape(normalized))
+
+	resp, authed, err := githubAPIGet(reqURL)
 	if err != nil {
+		if rl, ok := AsRateLimit(err); ok {
+			rl.What = "release " + normalized
+			return nil, rl
+		}
 		return nil, fmt.Errorf("failed to fetch release %s: %w", normalized, err)
 	}
 	defer resp.Body.Close()
@@ -479,17 +697,17 @@ func FetchReleaseByTag(tag string) (*Release, error) {
 		return nil, fmt.Errorf("release %s not found on GitHub", normalized)
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusForbidden && !authed {
-			return nil, fmt.Errorf("GitHub API rate limit exceeded fetching release %s (anonymous limit is 60/hour). Set GITHUB_TOKEN or install/login with the gh CLI to authenticate", normalized)
-		}
-		return nil, fmt.Errorf("GitHub API returned status %d for release %s", resp.StatusCode, normalized)
+		return nil, fmt.Errorf("fetching release %s: %w", normalized, statusError(resp.StatusCode, authed))
 	}
 
 	var release Release
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&release); err != nil {
 		return nil, fmt.Errorf("failed to parse release %s: %w", normalized, err)
 	}
 
+	if NormalizeReleaseTag(release.TagName) != normalized {
+		return nil, errors.New("unexpected release tag")
+	}
 	return &release, nil
 }
 
@@ -652,9 +870,80 @@ func applyCacheToInfo(info *UpdateInfo, cache *UpdateCache, currentVersion strin
 	info.Available = ReleaseSupersedes(cache.LatestVersion, currentVersion)
 }
 
+// A reset never suppresses web discovery. Once it expires, the first
+// check must also refresh any missing API details, even for a recent tag.
+func cacheIsFresh(cache *UpdateCache, now time.Time) bool {
+	return cache.RecheckAt.IsZero() && now.Sub(cache.CheckedAt) < cacheFreshFor(checkInterval)
+}
+
+// maxRecheckHold caps how far ahead RecheckAt is set.
+const maxRecheckHold = time.Hour
+
+// recheckAtFor is the RecheckAt a rate-limit refusal sets: GitHub's reset
+// plus slack, a minute ahead when GitHub gave none, and never more than
+// maxRecheckHold ahead (the primary limit resets within the hour; a later
+// time comes from a clock behind GitHub's or a bogus header).
+func recheckAtFor(rl *RateLimitError) time.Time {
+	if rl.held {
+		return rl.ResetAt
+	}
+	now := timeNow()
+	at := rl.ResetAt
+	if at.IsZero() || !at.After(now) {
+		at = now.Add(time.Minute)
+	}
+	at = at.Add(rateLimitResetSlack)
+	if limit := now.Add(maxRecheckHold); at.After(limit) {
+		at = limit
+	}
+	return at
+}
+
+// listRecheckAt is the RecheckAt for a cache saved after the /releases
+// listing failed: the listing's rate-limit reset, so the next check after
+// it polls again to recount ReleasesBehind and redo the publish-window
+// fallback, or zero when the listing did not fail for the rate limit.
+func listRecheckAt(listErr error) time.Time {
+	if rl, ok := AsRateLimit(listErr); ok {
+		return recheckAtFor(rl)
+	}
+	return time.Time{}
+}
+
+// rateLimitPending reports whether cache carries a rate-limit reset that
+// has not come yet.
+func rateLimitPending(cache *UpdateCache, now time.Time) bool {
+	return !cache.RecheckAt.IsZero() && now.Before(cache.RecheckAt)
+}
+
+// Merge every REST refusal into the latest cache under the write lock.
+// Even a web answer saved during this request must retain the API hold.
+func recordRateLimitReset(at time.Time) {
+	unlock := lockCacheWrites()
+	defer unlock()
+	cache, err := loadCache()
+	if err != nil {
+		cache = &UpdateCache{}
+	}
+	if at.After(cache.RecheckAt) {
+		cache.RecheckAt = at
+		_ = saveCacheLocked(cache)
+	}
+}
+
 // cacheWrittenBy reports whether cache was last written by currentVersion.
 func cacheWrittenBy(cache *UpdateCache, currentVersion string) bool {
 	return strings.TrimPrefix(cache.CurrentVersion, "v") == strings.TrimPrefix(currentVersion, "v")
+}
+
+// A tag is enough to report the version, but cannot authorize an install.
+func webTagOnly(current, tag string) *UpdateInfo {
+	latest := strings.TrimPrefix(tag, "v")
+	info := &UpdateInfo{CurrentVersion: current, LatestVersion: latest, ReleaseURL: webReleaseURL(tag)}
+	if ReleaseSupersedes(latest, current) {
+		info.PublishingVersion = latest
+	}
+	return info
 }
 
 // CheckForUpdate checks if a new version is available
@@ -672,23 +961,49 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 
 	cache, cacheErr := loadCache()
 	haveCache := cacheErr == nil
-
-	// Try to use cache first (unless force check). A cache written by another
-	// version (the user upgraded) is polled again so ReleasesBehind is recounted.
-	if !forceCheck && haveCache && time.Since(cache.CheckedAt) < cacheFreshFor(checkInterval) && cacheWrittenBy(cache, currentVersion) {
+	// REST reset time and web freshness are independent. Even a forced
+	// check may only use the web while the API is on hold.
+	if !forceCheck && haveCache && cacheIsFresh(cache, timeNow()) && cacheWrittenBy(cache, currentVersion) {
 		applyCacheToInfo(info, cache, currentVersion)
+		return info, nil
+	}
+	var webRes webDiscoveryResult
+	if webDiscoveryEnabled() {
+		webRes = checkForUpdateViaWeb(currentVersion, cache, haveCache)
+		if webRes.info != nil {
+			return webRes.info, nil
+		}
+	}
+	if haveCache && rateLimitPending(cache, timeNow()) {
+		if webRes.tag != "" {
+			return webTagOnly(currentVersion, webRes.tag), nil
+		}
+		applyCacheToInfo(info, cache, currentVersion)
+		if forceCheck && cache.LatestVersion == "" {
+			return info, &RateLimitError{Status: http.StatusForbidden, ResetAt: cache.RecheckAt, held: true}
+		}
 		return info, nil
 	}
 
 	// Poll GitHub, conditionally: an unchanged release (304) does not spend
 	// the rate limit, so the near-event-driven interval (default 90s) stays
 	// cheap between releases (#update-pull-nudge).
+	// A cached answer marked incomplete (RecheckAt: the last poll or its
+	// listing was refused) is fetched in full, not revalidated: a 304 would
+	// keep it without redoing the listing and the publish-window fallback.
 	etag := ""
-	if haveCache {
+	if haveCache && cache.RecheckAt.IsZero() {
 		etag = cache.ETag
 	}
 	release, newETag, notModified, err := fetchLatestReleaseConditional(etag)
 	if err != nil {
+		// If non-API redirect discovery already identified the latest tag
+		// (e.g. checksums.txt was missing or mid-publish) and the REST API
+		// fallback failed (403), degrade cleanly to the discovered version
+		// rather than failing version discovery outright (#3729).
+		if webRes.tag != "" {
+			return webTagOnly(currentVersion, webRes.tag), nil
+		}
 		return info, err
 	}
 	if notModified {
@@ -701,14 +1016,37 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 		}
 		applyCacheToInfo(info, cache, currentVersion)
 		refreshed := *cache
-		if !cacheWrittenBy(cache, currentVersion) {
-			// The release is unchanged but this binary is not the one that
-			// counted; recount (0 on failure, like the 200 path).
+		var recountErr error
+		// Recount when this binary is not the one that counted, or when the
+		// last answer was incomplete (RecheckAt set: a refused poll or a
+		// refused listing).
+		recount := !cacheWrittenBy(cache, currentVersion) || !cache.RecheckAt.IsZero()
+		if recount {
+			// The release is unchanged but the count is not this binary's
+			// or is missing; recount (0 on failure, like the 200 path).
 			info.ReleasesBehind = 0
-			if recent, recentErr := fetchRecentReleases(recentReleasesLimit); recentErr == nil {
+			listETag := ""
+			if len(cache.RecentTags) > 0 {
+				listETag = cache.ReleasesETag
+			}
+			recent, newListETag, listNotModified, recentErr := fetchRecentReleasesConditional(recentReleasesLimit, listETag)
+			recountErr = recentErr
+			switch {
+			case recentErr != nil:
+			case listNotModified:
+				info.ReleasesBehind = countTagsBehind(currentVersion, cache.RecentTags)
+			default:
 				info.ReleasesBehind = CountReleasesBehind(currentVersion, recent)
+				refreshed.RecentTags = releaseTags(recent)
+			}
+			if recentErr == nil && newListETag != "" {
+				refreshed.ReleasesETag = newListETag
 			}
 			refreshed.ReleasesBehind = info.ReleasesBehind
+		}
+		refreshed.RecheckAt = time.Time{}
+		if recount {
+			refreshed.RecheckAt = listRecheckAt(recountErr)
 		}
 		refreshed.CheckedAt = time.Now()
 		refreshed.CurrentVersion = currentVersion
@@ -724,7 +1062,7 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 	// Available so the standard banner renders. The same listing backs the
 	// publish-window fallback below.
 	releasesBehind := 0
-	recent, recentErr := fetchRecentReleases(recentReleasesLimit)
+	recent, listETag, _, recentErr := fetchRecentReleasesConditional(recentReleasesLimit, "")
 	if recentErr == nil {
 		releasesBehind = CountReleasesBehind(currentVersion, recent)
 	}
@@ -749,6 +1087,9 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 		}
 	}
 
+	if webRes.tag != "" && !HasPlatformAsset(release, runtime.GOOS, runtime.GOARCH) {
+		return webTagOnly(currentVersion, webRes.tag), nil
+	}
 	latestVersion := strings.TrimPrefix(release.TagName, "v")
 	downloadURL := getAssetURL(release)
 
@@ -777,6 +1118,11 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 		ReleasesBehind: releasesBehind,
 		ETag:           newETag,
 	}
+	if recentErr == nil {
+		cache.ReleasesETag = listETag
+		cache.RecentTags = releaseTags(recent)
+	}
+	cache.RecheckAt = listRecheckAt(recentErr)
 	_ = saveCache(cache) // Ignore cache save errors
 
 	return info, nil
@@ -785,10 +1131,27 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 // PerformVerifiedUpdate downloads, verifies, extracts, and installs a release
 // binary for the requested platform. It fails closed: checksum download,
 // missing-entry, or hash mismatch errors occur before the installed binary is
-// touched.
-func PerformVerifiedUpdate(release *Release, goos, goarch string) (err error) {
+// touched. When it replaces the binary it records the path and time on rec
+// (nil records nothing), so the caller can log the flip it made.
+func PerformVerifiedUpdate(release *Release, goos, goarch string, rec *FlipRecorder) error {
+	return performVerifiedUpdate(release, goos, goarch, rec, installSelfUpdateBinary)
+}
+
+// ErrAlreadyInstalled means another installer has already installed this
+// release or a newer one. No replacement or post-install work is needed.
+var ErrAlreadyInstalled = errors.New("release already installed")
+
+// PerformVerifiedUnattendedUpdate revalidates the target after download.
+// Manual requests through PerformVerifiedUpdate may explicitly downgrade.
+func PerformVerifiedUnattendedUpdate(release *Release, goos, goarch string, rec *FlipRecorder) error {
+	return performVerifiedUpdate(release, goos, goarch, rec, func(path string, data []byte, rec *FlipRecorder) error {
+		return installBinaryUnderLock(path, data, rec, release.TagName)
+	})
+}
+
+func performVerifiedUpdate(release *Release, goos, goarch string, rec *FlipRecorder, install func(string, []byte, *FlipRecorder) error) (err error) {
 	done := optiming.StartResult("update.install")
-	defer func() { done(err != nil) }()
+	defer func() { done(err != nil && !errors.Is(err, ErrAlreadyInstalled)) }()
 	execPath, upgradeCmd, managed, err := detectHomebrewManagedInstall()
 	if err != nil {
 		return fmt.Errorf("failed to detect install type: %w", err)
@@ -803,7 +1166,7 @@ func PerformVerifiedUpdate(release *Release, goos, goarch string) (err error) {
 		return fmt.Errorf("download/verify failed: %w", err)
 	}
 
-	return installSelfUpdateBinary(execPath, binaryData)
+	return install(execPath, binaryData, rec)
 }
 
 // InstallPathNotWritableError says the running user cannot replace the
@@ -831,9 +1194,11 @@ func currentUserName() string {
 	return fmt.Sprintf("uid %d", os.Getuid())
 }
 
-func installSelfUpdateBinary(execPath string, binaryData []byte) (err error) {
-	// Serialize installers: a second caller waits for the first, then
-	// installs on top of it (or reports "update already in progress").
+func installSelfUpdateBinary(execPath string, binaryData []byte, rec *FlipRecorder) error {
+	return installBinaryUnderLock(execPath, binaryData, rec, "")
+}
+
+func installBinaryUnderLock(execPath string, binaryData []byte, rec *FlipRecorder, unattendedTag string) (err error) {
 	unlock, err := acquireInstallLock(execPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
@@ -846,6 +1211,18 @@ func installSelfUpdateBinary(execPath string, binaryData []byte) (err error) {
 			err = errors.Join(err, fmt.Errorf("failed to close install lock: %w", cerr))
 		}
 	}()
+
+	// Different cache directories can point to the same executable.
+	// Keep the final probe and rename under the same directory lock.
+	if unattendedTag != "" {
+		installed, err := ProbeBinaryVersion(execPath)
+		if err != nil {
+			return fmt.Errorf("checking installed version under install lock: %w", err)
+		}
+		if !ReleaseSupersedes(unattendedTag, installed) {
+			return ErrAlreadyInstalled
+		}
+	}
 
 	// Stage the new binary under a name unique to this process, then rename
 	// it over the target. rename(2) replaces atomically, so the binary is
@@ -877,6 +1254,7 @@ func installSelfUpdateBinary(execPath string, binaryData []byte) (err error) {
 		}
 		return fmt.Errorf("failed to install new binary: %w", err)
 	}
+	rec.Record(execPath, time.Now())
 
 	// Invalidate update cache so the banner dismisses in any running TUI
 	InvalidateCache()
@@ -885,12 +1263,20 @@ func installSelfUpdateBinary(execPath string, binaryData []byte) (err error) {
 	return nil
 }
 
-// InvalidateCache removes the update cache file so the next check
+// InvalidateCache clears the cached version so the next check
 // fetches fresh data from GitHub. This should be called after a
-// successful update to prevent stale "update available" banners.
+// successful update to prevent stale "update available" banners, and when
+// a release nudge arrives so the daemon's next tick does not keep serving
+// a stale cached version.
 func InvalidateCache() {
+	unlock := lockCacheWrites()
+	defer unlock()
 	cacheDir, err := getCacheDir()
 	if err != nil {
+		return
+	}
+	if cache, err := loadCache(); err == nil && rateLimitPending(cache, timeNow()) {
+		_ = saveCacheLocked(&UpdateCache{RecheckAt: cache.RecheckAt})
 		return
 	}
 	cachePath := filepath.Join(cacheDir, CacheFileName)
@@ -1127,6 +1513,9 @@ func extractBinaryFromTarGzReader(r io.Reader) ([]byte, error) {
 
 		// Look for the agent-deck binary (may be at root or nested in a directory)
 		if header.Typeflag == tar.TypeReg && filepath.Base(header.Name) == "agent-deck" {
+			if header.Size > archiveTuning.MaxBytes {
+				return nil, &SizeLimitError{Limit: archiveTuning.MaxBytes, Declared: header.Size}
+			}
 			data, err := io.ReadAll(tr)
 			if err != nil {
 				return nil, err

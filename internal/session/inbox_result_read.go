@@ -175,11 +175,11 @@ func turnEndedByMillis(stamp time.Time) int64 {
 
 // noticeCarriesResult reports whether a record only announces one result
 // the reader can read with `session output`: a finished turn or a
-// completion sentinel with a turn identity. A question, an error, an
+// completion sentinel with a turn identity. A stop that needs an answer, an error, an
 // overflow digest (it stands for turns the reader never saw) or a record
 // pulled from a remote host is never withdrawn.
 func noticeCarriesResult(ev TransitionNotificationEvent) bool {
-	if ev.Question || ev.SourceRemote != "" || ev.OverflowTurns > 0 ||
+	if ev.needsAnswer() || ev.SourceRemote != "" || ev.OverflowTurns > 0 ||
 		strings.TrimSpace(ev.ChildSessionID) == "" || strings.TrimSpace(ev.TurnUUID) == "" {
 		return false
 	}

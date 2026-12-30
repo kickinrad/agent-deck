@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 type sessionsListResponse struct {
@@ -35,8 +37,7 @@ func (s *Server) handleSessionsCollection(w http.ResponseWriter, r *http.Request
 		// Reapply hook fast-path Status mapping so the web matches the CLI
 		// even when the TUI's inotify-driven snapshot has fallen out of date.
 		// See snapshot_hook_refresh.go for the rationale.
-		refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
-		applySnapshotAnnotations(snapshot, s.annotationLoader)
+		s.overlaySnapshot(snapshot)
 		resp := sessionsListResponse{
 			Sessions: make([]*MenuSession, 0),
 			Groups:   make([]*MenuGroup, 0),
@@ -69,6 +70,21 @@ func (s *Server) handleSessionsCollection(w http.ResponseWriter, r *http.Request
 		}
 		if req.ProjectPath == "" {
 			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "projectPath is required")
+			return
+		}
+		// Same tool check as PATCH, and no control or escape characters in
+		// the paths: they name things, so a hostile one is refused, not
+		// rewritten (before create_dir can make a directory of that name).
+		if !validToolName(req.Tool) {
+			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid tool name")
+			return
+		}
+		if !termtext.Safe(req.ProjectPath) {
+			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid projectPath")
+			return
+		}
+		if !termtext.Safe(req.GroupPath) {
+			writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid groupPath")
 			return
 		}
 		if strings.TrimSpace(req.GroupPath) == "" {
@@ -183,6 +199,25 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Chat send: POST /api/sessions/{id}/send queues a message through the
+	// send queue, GET /api/sessions/{id}/send-status reads its delivery.
+	if action == "send" {
+		s.handleSessionSend(w, r, sessionID)
+		return
+	}
+	if action == "send-status" {
+		s.handleSessionSendStatus(w, r, sessionID)
+		return
+	}
+
+	// Codex approval: GET /api/sessions/{id}/input-prompt reads the prompt,
+	// POST /api/sessions/{id}/input-prompt/choice answers it as
+	// `agent-deck session approve` does.
+	if action == "input-prompt" || action == "input-prompt/choice" {
+		s.handleSessionInputPrompt(w, r, sessionID, action == "input-prompt/choice")
+		return
+	}
+
 	// Worktree sub-route: POST /api/sessions/{id}/worktree/finish
 	// (issue #1126 — closes the "Finish worktree" MISSING row in
 	// tests/web/PARITY_MATRIX.md, mirrors TUI W/shift+w + CLI
@@ -288,6 +323,8 @@ func (s *Server) handleSessionByAction(w http.ResponseWriter, r *http.Request) {
 			}
 			s.notifyMenuChanged()
 			writeJSON(w, http.StatusOK, SessionActionResponse{SessionID: sessionID})
+		case "acknowledge":
+			s.handleSessionAcknowledge(w, sessionID)
 		case "move":
 			s.handleSessionMove(w, r, sessionID)
 		case "unarchive":
@@ -392,6 +429,13 @@ func (s *Server) handleSessionPatch(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	// tool is enum-like (claude, codex, a configured custom tool name): refuse
+	// anything outside a strict charset instead of storing and drawing it.
+	if t := req.Tool; t != nil && !validToolName(*t) {
+		writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid tool name")
+		return
+	}
+
 	changed, restartRequired, err := s.mutator.UpdateSession(sessionID, updates)
 	if err != nil {
 		// session.MutationError signals client-side bad input; "not found"
@@ -430,6 +474,10 @@ func (s *Server) handleSessionMove(w http.ResponseWriter, r *http.Request, sessi
 	var req MoveSessionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid request body")
+		return
+	}
+	if !termtext.Safe(req.GroupPath) {
+		writeAPIError(w, http.StatusBadRequest, ErrCodeBadRequest, "invalid groupPath")
 		return
 	}
 	movedTo, restartRequired, err := s.mutator.MoveSessionToGroup(sessionID, strings.TrimSpace(req.GroupPath))
@@ -522,8 +570,7 @@ func (s *Server) handleArchivedSessions(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to load archived sessions")
 		return
 	}
-	refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
-	applySnapshotAnnotations(snapshot, s.annotationLoader)
+	s.overlaySnapshot(snapshot)
 	resp := archivedSessionsResponse{
 		Sessions: make([]*MenuSession, 0),
 		Profile:  snapshot.Profile,
@@ -543,4 +590,20 @@ func (s *Server) loadArchivedMenuSnapshot() (*MenuSnapshot, error) {
 		return loader.LoadArchivedMenuSnapshot()
 	}
 	return nil, fmt.Errorf("archived session list is not available")
+}
+
+// toolNameRE is the charset of a tool identifier: letters, digits, dot, dash
+// and underscore, starting alphanumeric. Empty is allowed (clears the field).
+var toolNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// validToolName accepts "", every built-in (all inside toolNameRE), any name
+// in toolNameRE, and, by exact match, a custom tool the user's config defines
+// ([tools."my tool"] may be any TOML key: a space, non-ASCII, "c++"), as long
+// as it carries no control, escape, bidi or invisible character. Such a name
+// comes from the operator's own config, which the new-session dialog offers.
+func validToolName(s string) bool {
+	if s == "" || toolNameRE.MatchString(s) {
+		return true
+	}
+	return termtext.Safe(s) && session.GetToolDef(s) != nil
 }

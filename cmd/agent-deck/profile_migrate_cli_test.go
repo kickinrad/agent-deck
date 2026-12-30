@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 // CLI subprocess tests for issue #928: `session move --to-profile`,
@@ -16,21 +14,14 @@ import (
 // These complement the unit tests in internal/session/profile_migrate_test.go
 // by exercising the actual binary, argv parsing, and JSON output shape.
 
-// bootstrapProfile creates storage in the named profile. The cross-
-// profile migration deliberately refuses missing target profiles, so every
-// test that migrates into "<dst>" must call this first.
+// Cross-profile migration requires an existing destination. A read such
+// as list no longer creates a missing profile (#3579).
 func bootstrapProfile(t *testing.T, home, profile string) {
 	t.Helper()
-	db, err := statedb.Open(filepath.Join(home, ".local", "share", "agent-deck", "profiles", profile, "state.db"))
-	if err != nil {
-		t.Fatalf("bootstrap profile %q: %v", profile, err)
-	}
-	defer db.Close()
-	if err := db.Migrate(); err != nil {
-		t.Fatalf("migrate profile %q: %v", profile, err)
-	}
-	if err := db.BindProfile(profile); err != nil {
-		t.Fatalf("bind profile %q: %v", profile, err)
+	stdout, stderr, code := runAgentDeck(t, home, "profile", "create", profile, "--json")
+	if code != 0 {
+		t.Fatalf("bootstrap profile %q failed: code=%d\nstdout: %s\nstderr: %s",
+			profile, code, stdout, stderr)
 	}
 }
 

@@ -665,17 +665,6 @@ func (sc transcriptBackgroundScan) freshShell(now time.Time, hold time.Duration)
 	return transcriptBackgroundTask{}, false
 }
 
-// awaitingAgent returns the newest pending agent that is waiting on
-// background work of its own.
-func (sc transcriptBackgroundScan) awaitingAgent() (transcriptBackgroundTask, bool) {
-	for idx := len(sc.Pending) - 1; idx >= 0; idx-- {
-		if task := sc.Pending[idx]; task.Kind == tmux.BackgroundKindAgent && task.Awaiting {
-			return task, true
-		}
-	}
-	return transcriptBackgroundTask{}, false
-}
-
 // freshAwaitingAgent returns the newest awaiting agent whose interim
 // notification is inside hold, like freshShell for a shell's launch. With
 // hold 0 (the rule before A5) any awaiting agent counts.
@@ -852,6 +841,21 @@ func (i *Instance) shellHoldsTurn() (tmux.BackgroundWork, bool) {
 func (i *Instance) BackgroundWork() tmux.BackgroundWork {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
+	return i.backgroundWorkLocked()
+}
+
+// TryBackgroundWork is BackgroundWork for TUI draw paths: ok is false when mu
+// is busy (#1753, #3639).
+func (i *Instance) TryBackgroundWork() (tmux.BackgroundWork, bool) {
+	if !i.mu.TryRLock() {
+		return tmux.BackgroundWork{}, false
+	}
+	defer i.mu.RUnlock()
+	return i.backgroundWorkLocked(), true
+}
+
+// backgroundWorkLocked is BackgroundWork; the caller holds mu.
+func (i *Instance) backgroundWorkLocked() tmux.BackgroundWork {
 	if (i.bgWorkActive && i.Status == StatusRunning) || (i.bgWork.Watching() && (i.Status == StatusWaiting || i.Status == StatusIdle)) {
 		return i.bgWork
 	}

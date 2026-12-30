@@ -376,24 +376,21 @@ func TestLedgerConsumer_AFailedPassFallsBackToTheInbox(t *testing.T) {
 	}
 }
 
-// A remote question is urgent for the inbox but does not assert completion.
-// The Stop hook leaves it retrievable by inbox drain.
-func TestLedgerConsumer_RemoteQuestionStaysQueuedAtStop(t *testing.T) {
+// Verifier round 1 (#7): when the ledger has nothing urgent the Stop hook
+// does not block on it, so the inbox's Stop drain still blocks for a
+// remote urgent record (hook_handler runs DrainForStopHook next).
+func TestLedgerConsumer_RemoteUrgentStillBlocksAtStop(t *testing.T) {
 	f := newDeliverFixture(t)
 	remote := TransitionNotificationEvent{ChildSessionID: "r1:kid", ChildTitle: "kid", ToStatus: "waiting", Tier: TurnTierUrgent,
-		Text: "remote question?", Question: true, TargetKind: "parent", Profile: "default", SourceRemote: "r1"}
+		Text: "remote question?", Reason: StopAsking, TargetKind: "parent", Profile: "default", SourceRemote: "r1"}
 	if err := CommitToInbox(f.parent.ID, remote); err != nil {
 		t.Fatal(err)
 	}
 	dl, ok := LedgerStopDecision(f.parent.ID, false)
-	if !ok || dl.Blocked || dl.Decision.Decision != "" {
-		t.Fatalf("the ledger hook must not block for a remote question: %+v", dl)
+	if !ok || !dl.Blocked || dl.Decision.Decision != "block" || !strings.Contains(dl.Decision.Reason, "remote question?") {
+		t.Fatalf("the ledger hook returns the inbox block for the remote record: %+v", dl)
 	}
-	dl.Done(false)
-	events, err := DrainInboxForParent(f.parent.ID)
-	if err != nil || len(events) != 1 || events[0].Text != "remote question?" {
-		t.Fatalf("remote question must remain retrievable: events=%+v err=%v", events, err)
-	}
+	dl.Done(true)
 }
 
 // Verifier round 1 (#5): a record too long for the line is previewed in
@@ -670,7 +667,7 @@ func TestLedgerConsumer_TheInboxIsUntouchedAndTurnsAreShownOnce(t *testing.T) {
 	f := newDeliverFixture(t)
 	uuid := "aaaaaaaa-0000-4000-8000-000000000042"
 	f.commit(t, comms.Record{Kind: comms.KindTurn, Tier: comms.TierUrgent, Q: true, Text: "which way?", Key: comms.Key(comms.KindTurn, f.child.ID, uuid)})
-	twin := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent, Question: true,
+	twin := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent, Reason: StopAsking,
 		Text: "which way?", TurnUUID: uuid, LastOutputHash: (TurnFacts{UUID: uuid}).Signal(), Profile: "default"}
 	completion := TransitionNotificationEvent{ChildSessionID: f.child.ID, ChildTitle: "board-zero", ToStatus: "waiting", Tier: TurnTierUrgent,
 		Kind: transitionKindFinished, DoneStatus: "ok", DoneSummary: "run-task finished", Profile: "default"}
@@ -739,15 +736,8 @@ func TestLedgerConsumer_FinalPassFlipsSurviveShownTurn(t *testing.T) {
 					dl, _ = LedgerPromptContext(f.parent.ID, "next", "", f.parent.Tool == "pi")
 				} else {
 					dl, _ = LedgerStopDecision(f.parent.ID, false)
-					if flip == "stale" {
-						if dl.Blocked || dl.Text != "" {
-							t.Fatalf("plain edge blocked Stop: %+v", dl)
-						}
-						dl.Done(false)
-						dl, _ = LedgerPromptContext(f.parent.ID, "next", "", f.parent.Tool == "pi")
-					}
 				}
-				if !strings.Contains(dl.Text, ev.Text) || (path == "stop" && flip == "error" && !dl.Blocked) {
+				if !strings.Contains(dl.Text, ev.Text) || (path == "stop" && !dl.Blocked) {
 					t.Fatalf("new edge lost: %+v", dl)
 				}
 				dl.Done(true)

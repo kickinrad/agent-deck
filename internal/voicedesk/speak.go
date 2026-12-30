@@ -122,13 +122,14 @@ func spokenTitle(title, host string) string {
 	return t
 }
 
-// statusWords is how a status is said.
-func statusWords(status string) string {
-	switch status {
+// statusWords is how a session's state is said.
+func statusWords(s Session) string {
+	if s.NeedsOwner {
+		return "waiting for you"
+	}
+	switch s.Status {
 	case "running":
 		return "working"
-	case "waiting":
-		return "waiting for you"
 	case "idle":
 		return "idle"
 	case "error":
@@ -140,7 +141,7 @@ func statusWords(status string) string {
 	case "":
 		return "in an unknown state"
 	}
-	return status
+	return s.Status
 }
 
 // ago is "4 minutes", "1 hour", "" when unknown or under a minute.
@@ -185,9 +186,9 @@ func ensureStop(s string) string {
 }
 
 // isStatus is " is working", " has failed": the verb that fits the status.
-func isStatus(status string) string {
-	if status == "error" {
+func isStatus(s Session) string {
+	if s.Status == "error" {
 		return " has failed"
 	}
-	return " is " + statusWords(status)
+	return " is " + statusWords(s)
 }

@@ -70,7 +70,7 @@ Mattermost slash commands need an HTTP endpoint the server can call, so the bot 
 Replies stay in the thread of the message they answer.
 In a channel, the bot starts a thread under each message; in a DM it replies inline unless you wrote in a thread.
 While the conductor works, the bot shows as typing.
-`NEED:` alerts and other heartbeat notifications are posted to the same DM or channel.
+Alerts for `ASK` lines and other heartbeat notifications are posted to the same DM or channel.
 
 ## Configuration
 

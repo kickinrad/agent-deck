@@ -17,6 +17,7 @@ type childRow struct {
 	ID          string `json:"id"`
 	Title       string `json:"title"`
 	Status      string `json:"status"`
+	Archived    bool   `json:"archived"`
 	DoneStatus  string `json:"done_status,omitempty"`
 	DoneSummary string `json:"done_summary,omitempty"`
 	DoneAt      string `json:"done_at,omitempty"`
@@ -101,9 +102,12 @@ func buildChildRows(kids []*session.Instance, sampling childRowsSampling) []chil
 	for _, k := range kids {
 		_ = pass.UpdateStatusOnly(k)
 		if sampling == sampleChildPanes {
-			_ = k.Substate() // before Status: see buildListJSON
+			_ = k.Substate() // before Status: see buildListJSONRows
 		}
-		row := childRow{ID: k.ID, Title: k.Title, Status: StatusString(k.Status), BackgroundWork: k.BackgroundWorkJSON(), ReportsTo: launcherOf(k)}
+		row := childRow{
+			ID: k.ID, Title: k.Title, Status: StatusString(k.Status), Archived: k.IsArchived(),
+			BackgroundWork: k.BackgroundWorkJSON(), ReportsTo: launcherOf(k),
+		}
 		if e, ok := session.ReadLedgerEntry(k.ID); ok {
 			row.DoneStatus = e.Status
 			row.DoneSummary = e.Summary

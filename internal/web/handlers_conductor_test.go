@@ -48,21 +48,19 @@ func TestBuildConductorStatus(t *testing.T) {
 	if home.Status != "absent" || home.SessionID != "" || home.Heartbeat.IntervalMinutes != 15 || home.Heartbeat.DaemonStale {
 		t.Errorf("home = %+v, want absent with the global interval", home)
 	}
-	if len(got.NeedsMe) != 1 || got.NeedsMe[0].ID != "w1" || got.NeedsMe[0].Reason != "asks a question" || got.NeedsMe[0].Group != "web" {
-		t.Errorf("needsMe = %+v, want only w1 asking a question", got.NeedsMe)
-	}
 }
 
 func TestBuildConductorStatus_SkipsArchivedAndNilMenu(t *testing.T) {
 	empty := buildConductorStatus(nil, nil, 0, func(string) bool { return false })
-	if empty.Conductors == nil || empty.NeedsMe == nil {
-		t.Fatalf("nil menu must still give empty lists, got %+v", empty)
+	if empty.Conductors == nil {
+		t.Fatalf("nil menu must still give an empty list, got %+v", empty)
 	}
 	menu := &MenuSnapshot{Items: []MenuItem{{Type: "session", Session: &MenuSession{
-		ID: "a1", Title: "old", Status: session.StatusWaiting, ArchivedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		ID: "a1", Title: "conductor-ops", Status: session.StatusWaiting, ArchivedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 	}}}}
-	if got := buildConductorStatus(menu, nil, 0, func(string) bool { return false }); len(got.NeedsMe) != 0 {
-		t.Errorf("an archived session is not waiting on anyone: %+v", got.NeedsMe)
+	got := buildConductorStatus(menu, []session.ConductorMeta{{Name: "ops"}}, 0, func(string) bool { return false })
+	if got.Conductors[0].Status != "absent" {
+		t.Errorf("an archived session is not the conductor's session: %+v", got.Conductors)
 	}
 }
 

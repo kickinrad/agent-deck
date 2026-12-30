@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+	"github.com/asheshgoplani/agent-deck/internal/fswatch"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 )
 
@@ -277,8 +278,7 @@ func (s *Server) loadCommandCenterSnapshot(tracker ccStatusTracker) (*CommandCen
 	if err != nil {
 		return nil, err
 	}
-	refreshSnapshotHookStatuses(menu, s.hookStatusLoader)
-	applySnapshotAnnotations(menu, s.annotationLoader)
+	s.overlaySnapshot(menu)
 	return buildCommandCenterSnapshot(menu, s.cfg.Profile, conductorArtifactDir(), tracker), nil
 }
 
@@ -497,6 +497,8 @@ func conductorArtifactDir() string {
 	return dir
 }
 
+var conductorListing fswatch.Listing
+
 // loadConductorStatusFeeds reads each conductor's optional structured
 // status.json (the v1.x hardening contract) for a plain-language headline,
 // keyed by conductor short name. Free-text fallback (state.json) is omitted in
@@ -507,7 +509,7 @@ func loadConductorStatusFeeds(artifactDir string) map[string]string {
 	if artifactDir == "" {
 		return feeds
 	}
-	entries, err := os.ReadDir(artifactDir)
+	entries, err := conductorListing.ReadDir(artifactDir)
 	if err != nil {
 		return feeds
 	}

@@ -22,6 +22,7 @@ import (
 
 // sessionDeletedMsg signals that a session was deleted
 type sessionDeletedMsg struct {
+	notice    string
 	deletedID string
 	killErr   error         // Error from Kill() if any
 	prev      undoPrevState // state before the delete, for ctrl+z
@@ -29,6 +30,7 @@ type sessionDeletedMsg struct {
 
 // sessionClosedMsg signals that a session process was closed without deleting metadata.
 type sessionClosedMsg struct {
+	notice    string
 	sessionID string
 	killErr   error
 }
@@ -88,10 +90,10 @@ func (h *Home) deleteSession(inst *session.Instance) tea.Cmd {
 	return func() tea.Msg {
 		// Before the kill, which writes StatusStopped (TUI-7).
 		prev := captureUndoState(inst)
-		killErr := inst.Kill()
+		notice, killErr := inst.KillWithNotice(false)
 		inst.RecordTelemetryEnd(telemetry.EndDelete)
 		if killErr != nil {
-			return sessionDeletedMsg{deletedID: id, killErr: killErr, prev: prev}
+			return sessionDeletedMsg{deletedID: id, killErr: killErr, notice: notice, prev: prev}
 		}
 		if isWorktree && !sharedWorktree {
 			// h.instances only holds this profile. A session in another local
@@ -148,7 +150,7 @@ func (h *Home) deleteSession(inst *session.Instance) tea.Cmd {
 				}
 			}
 		}
-		return sessionDeletedMsg{deletedID: id, killErr: killErr, prev: prev}
+		return sessionDeletedMsg{deletedID: id, killErr: killErr, notice: notice, prev: prev}
 	}
 }
 
@@ -236,12 +238,12 @@ func (h *Home) closeSession(inst *session.Instance) tea.Cmd {
 		// sample of it would otherwise refuse the full save below, leaving the
 		// row in error for the idle-death watch (#2806).
 		loaded := session.BeforeStopKill(storage, id)
-		killErr := inst.Kill()
+		notice, killErr := inst.KillWithNotice(false)
 		if killErr == nil {
 			session.WriteStoppedAfterKill(storage, inst, loaded)
 		}
 		inst.RecordTelemetryEnd(telemetry.EndStop)
-		return sessionClosedMsg{sessionID: id, killErr: killErr}
+		return sessionClosedMsg{sessionID: id, killErr: killErr, notice: notice}
 	}
 }
 
@@ -306,18 +308,22 @@ func (h *Home) removeSession(inst *session.Instance) tea.Cmd {
 // Emits one sessionDeletedMsg per removed session; Update is idempotent
 // on repeated deletedIDs.
 func (h *Home) bulkRemoveErrored() tea.Cmd {
-	h.instancesMu.RLock()
-	ids := make([]string, 0, len(h.instances))
-	prevs := make([]undoPrevState, 0, len(h.instances))
-	for _, inst := range h.instances {
+	insts := h.snapshotInstances()
+	ids := make([]string, 0, len(insts))
+	prevs := make([]undoPrevState, 0, len(insts))
+	for _, inst := range insts {
+		if inst == nil {
+			continue
+		}
 		// pin-protects-from-stop: pinned errored sessions are left alone in
 		// bulk removal; an explicit Shift+D on the session still works.
-		if inst.Status == session.StatusError && inst.Pin == session.PinNone {
+		// #3639: the sweep writes Status under the session's lock, not
+		// instancesMu: the stored values, read under that lock (an action).
+		if f := h.actionFields(inst); f.Status == session.StatusError && f.Pin == session.PinNone {
 			ids = append(ids, inst.ID)
 			prevs = append(prevs, captureUndoState(inst))
 		}
 	}
-	h.instancesMu.RUnlock()
 
 	cmds := make([]tea.Cmd, 0, len(ids))
 	for i, id := range ids {
@@ -465,8 +471,12 @@ func switchSourceSnapshotFromInstances(inst *session.Instance, instances []*sess
 			if loadErr != nil {
 				managementUnknown = true
 			} else {
+				// The title under the session's lock (#3639): this runs on
+				// the update loop and in a tea.Cmd, while a web or CLI
+				// rename writes it from another goroutine.
+				title := inst.GetTitleThreadSafe()
 				for _, client := range clients {
-					if client.Conductor == inst.ID || client.Conductor == inst.Title || session.ConductorSessionTitle(client.Conductor) == inst.Title || inst.IsConductorNamed(client.Conductor, inst.Title) {
+					if client.Conductor == inst.ID || client.Conductor == title || session.ConductorSessionTitle(client.Conductor) == title || inst.IsConductorNamed(client.Conductor, title) {
 						watcherTarget = true
 						break
 					}
@@ -543,9 +553,13 @@ func (h *Home) switchSessionHarnessWithOptions(sessionID, harness, account strin
 	}
 	h.switchGenerations[sessionID]++
 	generation := h.switchGenerations[sessionID]
-	sourceTool, sourceAccount := captured.Tool, captured.Account
-	sourceProject, sourceTitle, sourceGroup := captured.ProjectPath, captured.Title, captured.GroupPath
-	sourceCommand, sourceStatus := captured.Command, captured.Status
+	// Tool, account, path, title, command and status as the stored values,
+	// one copy under the session's lock: the sweep writes Status, and a web
+	// PATCH the rest, under that lock (#3639).
+	capturedFields := h.actionFields(captured)
+	sourceTool, sourceAccount := capturedFields.Tool, capturedFields.Account
+	sourceProject, sourceTitle, sourceGroup := capturedFields.ProjectPath, capturedFields.Title, captured.GroupPath
+	sourceCommand, sourceStatus := capturedFields.Command, capturedFields.Status
 	sourceClaudeID, sourceCodexID, sourceCWD := captured.ClaudeSessionID, captured.CodexSessionID, captured.EffectiveWorkingDir()
 	modalIdentity := session.CaptureSwitchModalIdentity(captured)
 	h.instancesMu.Unlock()
@@ -620,8 +634,8 @@ func (h *Home) restartSession(inst *session.Instance) tea.Cmd {
 	mcpUILog.Debug(
 		"restart_session_called",
 		slog.String("id", inst.ID),
-		slog.String("title", inst.Title),
-		slog.String("tool", inst.Tool),
+		slog.String("title", h.sessionTitle(inst)),
+		slog.String("tool", h.sessionTool(inst)),
 	)
 	return func() tea.Msg {
 		mcpUILog.Debug("restart_session_executing", slog.String("id", id))
@@ -647,7 +661,7 @@ func (h *Home) restartSession(inst *session.Instance) tea.Cmd {
 		return sessionRestartedMsg{
 			sessionID:  id,
 			err:        err,
-			warning:    current.ConsumeCodexRestartWarning(),
+			warning:    strings.TrimSpace(current.ConsumeCodexRestartWarning() + "\n" + current.SpawnWarning()),
 			unarchived: unarchived,
 		}
 	}
@@ -668,8 +682,8 @@ func (h *Home) restartSessionFreshWith(
 	mcpUILog.Debug(
 		"restart_session_fresh_called",
 		slog.String("id", inst.ID),
-		slog.String("title", inst.Title),
-		slog.String("tool", inst.Tool),
+		slog.String("title", h.sessionTitle(inst)),
+		slog.String("tool", h.sessionTool(inst)),
 	)
 	return func() tea.Msg {
 		mcpUILog.Debug("restart_session_fresh_executing", slog.String("id", id))
@@ -695,7 +709,7 @@ func (h *Home) restartSessionFreshWith(
 		return sessionRestartedMsg{
 			sessionID:  id,
 			err:        err,
-			warning:    current.ConsumeCodexRestartWarning(),
+			warning:    strings.TrimSpace(current.ConsumeCodexRestartWarning() + "\n" + current.SpawnWarning()),
 			fresh:      true,
 			unarchived: unarchived,
 		}
@@ -741,8 +755,18 @@ type remoteSessionRestartedMsg struct {
 	remoteName string
 	sessionID  string
 	title      string
+	action     remoteRestartAction
 	err        error
 }
+
+type remoteRestartAction int
+
+const (
+	remoteRestartNormally remoteRestartAction = iota
+	remoteRestartAndOpen
+	remoteRestartAndAttachSSH
+	remoteRestartFresh
+)
 
 func remoteRestartAnimationID(remoteName, sessionID string) string {
 	return "remote:" + remoteName + ":" + sessionID
@@ -785,7 +809,7 @@ func (h *Home) setRemoteSessionTitle(remoteName, sessionID, title string) string
 		}
 	}
 	h.remoteSessionsMu.Unlock()
-	h.rebuildFlatItems()
+	h.rebuildFlatItemsKeepingSelection()
 	return old
 }
 
@@ -852,9 +876,14 @@ func (h *Home) deleteRemoteSession(remoteName, sessionID, title string) tea.Cmd 
 			}
 		}
 		runner := session.NewSSHRunner(remoteName, rc)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err = runner.DeleteSession(ctx, sessionID)
+		// No local deadline shorter than the runner's own budget. Run applies
+		// the remote's command timeout (30s by default,
+		// [remotes.<name>] command_timeout) and never ends a mutating verb
+		// remotely at its deadline, so a tighter deadline here only aborts
+		// the ssh client — after the remote may have killed the process and
+		// before it removed the row. That half-state is a delete that "failed"
+		// and then finished on its own.
+		err = runner.DeleteSession(context.Background(), sessionID)
 		return remoteSessionDeletedMsg{remoteName: remoteName, sessionID: sessionID, title: title, err: err}
 	}
 }
@@ -871,9 +900,7 @@ func (h *Home) removeRemoteSession(remoteName, sessionID, title string) tea.Cmd 
 		if err != nil {
 			return remoteSessionRemovedMsg{remoteName: remoteName, sessionID: sessionID, title: title, err: err}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err = runner.RemoveSession(ctx, sessionID)
+		err = runner.RemoveSession(context.Background(), sessionID)
 		return remoteSessionRemovedMsg{remoteName: remoteName, sessionID: sessionID, title: title, err: err}
 	}
 }
@@ -902,9 +929,10 @@ func (h *Home) closeRemoteSession(remoteName, sessionID, title string) tea.Cmd {
 			}
 		}
 		runner := session.NewSSHRunner(remoteName, rc)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err = runner.StopSession(ctx, sessionID)
+		// Same budget rule as delete: the kill and the row write are one
+		// remote operation, and a local deadline in the middle of it reports a
+		// failure for work that is still running there.
+		err = runner.StopSession(context.Background(), sessionID)
 		return remoteSessionClosedMsg{remoteName: remoteName, sessionID: sessionID, title: title, err: err}
 	}
 }
@@ -972,33 +1000,31 @@ func (h *Home) forkRemoteSession(remoteName, sessionID, title string) tea.Cmd {
 }
 
 // restartRemoteSession restarts a remote session.
-func (h *Home) restartRemoteSession(remoteName, sessionID, title string) tea.Cmd {
+func (h *Home) restartRemoteSession(remoteName, sessionID, title string, action remoteRestartAction) tea.Cmd {
+	restartID := remoteRestartAnimationID(remoteName, sessionID)
+	if _, restarting := h.remoteRestarting[restartID]; restarting {
+		h.setError(fmt.Errorf("remote session is restarting, please wait..."))
+		return nil
+	}
+	h.remoteRestarting[restartID] = struct{}{}
+	h.resumingSessions[restartID] = time.Now()
 	h.markRemoteAction(remoteName, "restart", sessionID)
 	h.setRemotePending(sessionID, "restarting…")
 	return func() tea.Msg {
-		config, err := session.LoadUserConfig()
-		if err != nil || config == nil || config.Remotes == nil {
-			return remoteSessionRestartedMsg{
-				remoteName: remoteName,
-				sessionID:  sessionID,
-				title:      title,
-				err:        fmt.Errorf("failed to load remote config"),
-			}
+		msg := remoteSessionRestartedMsg{remoteName: remoteName, sessionID: sessionID, title: title, action: action}
+		runner, err := remoteRunnerFor(remoteName)
+		if err != nil {
+			msg.err = err
+			return msg
 		}
-		rc, ok := config.Remotes[remoteName]
-		if !ok {
-			return remoteSessionRestartedMsg{
-				remoteName: remoteName,
-				sessionID:  sessionID,
-				title:      title,
-				err:        fmt.Errorf("remote '%s' not found", remoteName),
-			}
+		// Let the runner own the restart deadline, including the stopped path.
+		ctx := context.Background()
+		if action == remoteRestartNormally {
+			msg.err = runner.RestartSession(ctx, sessionID)
+		} else {
+			msg.err = runner.RestartStoppedSession(ctx, sessionID, action == remoteRestartFresh)
 		}
-		runner := session.NewSSHRunner(remoteName, rc)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		err = runner.RestartSession(ctx, sessionID)
-		return remoteSessionRestartedMsg{remoteName: remoteName, sessionID: sessionID, title: title, err: err}
+		return msg
 	}
 }
 
@@ -1008,7 +1034,7 @@ func (h *Home) runWorktreeSetup(inst *session.Instance) tea.Cmd {
 	id := inst.ID
 	repoRoot := inst.WorktreeRepoRoot
 	wtPath := inst.WorktreePath
-	title := inst.Title
+	title := h.sessionTitle(inst)
 	return func() tea.Msg {
 		scriptPath, _ := git.FindWorktreeSetupScript(repoRoot)
 		if scriptPath == "" {

@@ -51,7 +51,7 @@ func (d *Desk) runPhase2(ctx context.Context, req Request, r Result, p Parsed) (
 			}
 			d.switchTo(ctx, req, &r, s)
 			if s.Reason != "" {
-				r.Say = "Switching to " + spokenTitle(s.Title, s.Host) + ", " + whyWaiting(s.Reason) + "."
+				r.Say = "Switching to " + spokenTitle(s.Title, s.Host) + ", it " + ensureStop(s.Reason)
 			}
 			r.Show = Show{Kind: "sessions", Items: items([]Session{s}, d.now())}
 			return r, nil
@@ -66,24 +66,6 @@ func (d *Desk) runPhase2(ctx context.Context, req Request, r Result, p Parsed) (
 		return d.runTodo(ctx, req, r, p)
 	}
 	return r, errors.New("not a phase 2 intent: " + p.Intent)
-}
-
-// whyWaiting makes a needs-me reason a clause about the session: "it is
-// waiting for you", "it asks a question", "its model is unavailable".
-func whyWaiting(reason string) string {
-	switch {
-	case reason == "waiting for you":
-		return "it is waiting for you"
-	case reason == "finished, waiting for your next message":
-		return "it finished and is waiting for your next message"
-	case reason == "model unavailable":
-		return "its model is unavailable"
-	case reason == "process exited":
-		return "its process exited"
-	case strings.HasPrefix(reason, "account blocked"):
-		return "its account is blocked" + strings.TrimPrefix(reason, "account blocked")
-	}
-	return "it " + reason
 }
 
 func (d *Desk) search(ctx context.Context, req Request, r Result, p Parsed) (Result, error) {
@@ -410,7 +392,7 @@ func (d *Desk) withTargetPhase2(ctx context.Context, req Request, r Result, p Pa
 		}
 		parts := make([]string, 0, len(kids))
 		for _, k := range kids {
-			parts = append(parts, spokenTitle(k.Title, "")+" "+statusWords(k.Status))
+			parts = append(parts, spokenTitle(k.Title, "")+" "+statusWords(k))
 		}
 		r.Show = Show{Kind: "sessions", Items: items(kids, d.now())}
 		r.Say = capitalize(lowerCount(len(kids))) + plural2(len(kids), " worker", " workers") + ": " + strings.Join(firstN(parts, maxSpokenItems), ", ")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -117,7 +118,7 @@ func TestCommsIngest_ClaudeTurnMatchesTheInboxClassification(t *testing.T) {
 		t.Fatalf("records: %+v", recs)
 	}
 	r := recs[0]
-	if r.Kind != comms.KindTurn || r.From != f.child.ID || r.Tool != "claude" || r.Tier != comms.TierInfo ||
+	if r.Kind != comms.KindTurn || r.From != f.child.ID || r.Tool != "claude" || r.Tier != comms.TierUrgent ||
 		r.Trigger != TurnTriggerHuman || r.Text != "Starting 13 lanes." || r.Profile != "default" || r.Seq != 1 {
 		t.Fatalf("claude record: %+v", r)
 	}
@@ -146,7 +147,7 @@ func TestCommsIngest_ClaudeTurnMatchesTheInboxClassification(t *testing.T) {
 	spoolTurn(t, CommsSpoolEntry{Harness: "claude", Event: "Stop", Instance: f.child.ID, Text: "Lane C merged; verifier running.", TranscriptPath: f.transcript})
 	f.d.ingestCommsSpool("default", f.byID)
 	got := f.ledgerRecords(t)
-	if len(got) != 2 || got[1].Tier != comms.TierInfo || got[1].Trigger != TurnTriggerTask || got[1].Seq != 2 {
+	if len(got) != 2 || got[1].Tier != comms.TierUrgent || got[1].Trigger != TurnTriggerTask || got[1].Seq != 2 {
 		t.Fatalf("background turn: %+v", got)
 	}
 }
@@ -162,7 +163,7 @@ func TestCommsIngest_CodexTurnTakesTriggerFromThePromptEdge(t *testing.T) {
 		t.Fatalf("records: %+v", recs)
 	}
 	r := recs[0]
-	if r.Tool != "codex" || r.Trigger != TurnTriggerSend || r.ReplyTo != f.parent.ID || r.Tier != comms.TierInfo || r.Text != "Done: tests green." {
+	if r.Tool != "codex" || r.Trigger != TurnTriggerSend || r.ReplyTo != f.parent.ID || r.Tier != comms.TierUrgent || r.Text != "Done: tests green." {
 		t.Fatalf("codex send reply: %+v", r)
 	}
 	if r.Key != comms.Key(comms.KindTurn, f.codex.ID, "codex", "thread-1:turn-1") {
@@ -174,7 +175,7 @@ func TestCommsIngest_CodexTurnTakesTriggerFromThePromptEdge(t *testing.T) {
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "thread-1", TurnID: "turn-2", Text: "Nothing new."})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs = f.ledgerRecords(t)
-	if len(recs) != 2 || recs[1].Trigger != TurnTriggerInbox || recs[1].Tier != comms.TierInfo {
+	if len(recs) != 2 || recs[1].Trigger != TurnTriggerInbox || recs[1].Tier != comms.TierUrgent {
 		t.Fatalf("heartbeat-triggered turn: %+v", recs)
 	}
 
@@ -182,7 +183,7 @@ func TestCommsIngest_CodexTurnTakesTriggerFromThePromptEdge(t *testing.T) {
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "thread-1", TurnID: "turn-3", Text: "Something happened."})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs = f.ledgerRecords(t)
-	if len(recs) != 3 || recs[2].Trigger != TurnTriggerUnknown || recs[2].Tier != comms.TierInfo {
+	if len(recs) != 3 || recs[2].Trigger != TurnTriggerUnknown || recs[2].Tier != comms.TierUrgent {
 		t.Fatalf("unknown-trigger turn: %+v", recs[len(recs)-1])
 	}
 
@@ -206,7 +207,7 @@ func TestCommsIngest_CodexTurnTakesTriggerFromThePromptEdge(t *testing.T) {
 		t.Fatalf("sentinel turn: %+v", last)
 	}
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "x", Edge: CommsEdgePromptStart, Instance: f.codex.ID, Prompt: "<task-notification>bg</task-notification>"})
-	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "thread-1", TurnID: "turn-6", Text: "Should I retry?"})
+	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "thread-1", TurnID: "turn-6", Text: "ASK question: Should I retry?"})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs = f.ledgerRecords(t)
 	last = recs[len(recs)-1]
@@ -333,9 +334,8 @@ func TestCommsIngest_SameTextDifferentTurnsAreTwoRecords(t *testing.T) {
 	if len(recs) != 2 || recs[0].Key == recs[1].Key {
 		t.Fatalf("same-text turns: %+v", recs)
 	}
-	// A new human turn with the same answer is news, not noise (a plain
-	// reply is info since #2478).
-	if recs[1].Tier != comms.TierInfo {
+	// A new human turn with the same answer is news, not noise.
+	if recs[1].Tier != comms.TierUrgent {
 		t.Fatalf("second human-triggered turn: %+v", recs[1])
 	}
 }
@@ -391,27 +391,26 @@ func TestCommsIngest_FailedCommitIsRetriedWithItsTrigger(t *testing.T) {
 func TestCommsIngest_UsesTheParentConductorsInboxConfig(t *testing.T) {
 	f := newCommsFixture(t)
 	f.parent.Title = "conductor-quiet"
-	off := false
 	inboxConfigOverride = nil
 	ClearUserConfigCache()
 	cfgDir := filepath.Join(os.Getenv("HOME"), ".config", "agent-deck")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("[conductors.quiet]\n[conductors.quiet.inbox]\nquestion_wakes = false\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("[conductors.quiet]\n[conductors.quiet.inbox]\nmax_text_bytes = 10\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ClearUserConfigCache()
 	t.Cleanup(ClearUserConfigCache)
-	if got := ResolveInboxConfig(f.parent.Title); got.GetQuestionWakes() != off {
-		t.Fatalf("config seam: question_wakes=%v", got.GetQuestionWakes())
+	if got := ResolveInboxConfig(f.parent.Title); got.GetMaxTextBytes() != 10 {
+		t.Fatalf("config seam: max_text_bytes=%v", got.GetMaxTextBytes())
 	}
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "x", Edge: CommsEdgePromptStart, Instance: f.codex.ID, Prompt: "[HEARTBEAT] news?"})
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, TurnID: "t1", Text: "Should I continue?"})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs := f.ledgerRecords(t)
-	if len(recs) != 1 || recs[0].Q || recs[0].Tier != comms.TierInfo {
-		t.Fatalf("question with question_wakes=false for the parent conductor: %+v", recs)
+	if len(recs) != 1 || len(recs[0].Text) > 10 {
+		t.Fatalf("the parent conductor's max_text_bytes: %+v", recs)
 	}
 }
 
@@ -523,7 +522,7 @@ func TestCommsIngest_InboxParityWithTheLedgerOn(t *testing.T) {
 		}
 		var ledger []comms.Record
 		if on {
-			ledger = f.ledgerRecords(t)
+			ledger = slices.DeleteFunc(f.ledgerRecords(t), func(r comms.Record) bool { return r.Kind != comms.KindTurn })
 		}
 		return f.inboxRecords(t), *f.sends, ledger
 	}
@@ -700,7 +699,7 @@ func TestCommsIngest_LongCodexReplyKeepsSentinelQuestionAndFullHash(t *testing.T
 		t.Fatal("fixture must exceed the record cap")
 	}
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "th", TurnID: "t1", Text: long, Prompt: "[HEARTBEAT] news?"})
-	question := strings.Repeat("detail\n", 400) + "Should I continue with plan B?"
+	question := strings.Repeat("detail\n", 400) + "ASK question: Should I continue with plan B?"
 	spoolTurn(t, CommsSpoolEntry{Harness: "codex", Event: "agent-turn-complete", Instance: f.codex.ID, SessionID: "th", TurnID: "t2", Text: question, Prompt: "[HEARTBEAT] news?"})
 	f.d.ingestCommsSpool("default", f.byID)
 	recs := f.ledgerRecords(t)

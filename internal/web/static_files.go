@@ -1,13 +1,13 @@
 package web
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +51,7 @@ func (s *Server) staticFileServer() http.Handler {
 			http.Error(w, "static assets unavailable", http.StatusInternalServerError)
 		})
 	}
-	return http.FileServer(http.FS(sub))
+	return staticPageCSP(http.FileServer(http.FS(sub)))
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +78,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// unchanged. In prod mode, each placeholder resolves to the hashed
 	// output path emitted by bundle.go.
 	substituted := getWebAssets().SubstitutePlaceholders(string(index))
+	// In dev/embedded-source mode (unbundled /static/app/main.js), route
+	// through a build-versioned boot.js URL so browsers trapped on an older
+	// cache-first Service Worker miss the stale cache and upgrade cleanly
+	// before opening long-lived SSE streams.
+	if strings.Contains(substituted, `src="/static/app/main.js"`) {
+		if treeHash, err := s.staticTreeHash(); err == nil && treeHash != "" {
+			tag := staticTreeTag(treeHash)
+			substituted = strings.Replace(substituted, `src="/static/app/main.js"`, `src="/static/app/boot.js?v=`+tag+`"`, 1)
+		}
+	}
 	substituted = strings.Replace(substituted, "{{PHONE_VIEW}}", strconv.FormatBool(s.cfg.PhoneView), 1)
 
 	// Defense-in-depth: prevent the auth token from leaking via the Referer
@@ -85,6 +95,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// token-stripping (history.replaceState) is the primary mitigation;
 	// this header ensures no Referer is sent even if the script runs late.
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", indexPageCSP())
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -123,11 +134,22 @@ func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := serviceWorkerSource()
+	fsys := s.staticTree()
+	body, err := fs.ReadFile(fsys, "static/sw.js")
 	if err != nil {
 		http.Error(w, "service worker unavailable", http.StatusInternalServerError)
 		return
 	}
+	// The worker's cache name follows the build and every embedded asset, so
+	// any change makes the browser install a new worker, which drops the old
+	// shell cache instead of serving old app code from it.
+	treeHash, err := s.staticTreeHash()
+	if err != nil {
+		http.Error(w, "service worker unavailable", http.StatusInternalServerError)
+		return
+	}
+	body = bytes.Replace(body, []byte(swCachePrefix+swBuildIDPlaceholder), []byte(serviceWorkerCacheVersion(buildVersion(), treeHash)), 1)
+
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Service-Worker-Allowed", "/")
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -135,47 +157,88 @@ func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-var (
-	serviceWorkerOnce sync.Once
-	serviceWorkerBody []byte
-	serviceWorkerErr  error
+const (
+	// swCachePrefix starts every shell cache name; sw.js holds
+	// "agentdeck-shell-{{SW_BUILD_ID}}" and handleServiceWorker fills it in.
+	swCachePrefix        = "agentdeck-shell-"
+	swBuildIDPlaceholder = "{{SW_BUILD_ID}}"
+	staticTreeTagLen     = 16
 )
 
-// serviceWorkerSource serves sw.js with its shell cache name keyed to the
-// embedded static tree. The worker serves shell assets cache-first, so a build
-// whose assets differ without a CACHE_VERSION bump (any patched build) would
-// otherwise keep running the previously cached bundle.
-func serviceWorkerSource() ([]byte, error) {
-	serviceWorkerOnce.Do(func() {
-		body, err := embeddedStaticFiles.ReadFile("static/sw.js")
-		if err != nil {
-			serviceWorkerErr = fmt.Errorf("read embedded file %q: %w", "static/sw.js", err)
-			return
-		}
-		sum := sha256.New()
-		err = fs.WalkDir(embeddedStaticFiles, "static", func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return err
-			}
-			data, err := embeddedStaticFiles.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(sum, "%s\x00%d\x00", path, len(data))
-			sum.Write(data)
-			return nil
-		})
-		if err != nil {
-			serviceWorkerErr = err
-			return
-		}
-		digest := hex.EncodeToString(sum.Sum(nil))[:12]
-		serviceWorkerBody = cacheVersionPattern.ReplaceAll(body, []byte("${1}-"+digest+`"`))
-	})
-	return serviceWorkerBody, serviceWorkerErr
+// staticTreeTag returns the shared short hash suffix embedded in both the
+// Service Worker cache name and the dev-mode boot.js query parameter so
+// boot.js and sw.js always agree on the current build tag.
+func staticTreeTag(treeHash string) string {
+	if len(treeHash) > staticTreeTagLen {
+		return treeHash[:staticTreeTagLen]
+	}
+	return treeHash
 }
 
-var cacheVersionPattern = regexp.MustCompile(`(const CACHE_VERSION = "[^"]+)"`)
+// staticTreeState is the static tree the service worker is versioned from.
+// It is the embedded tree in production; tests swap in another tree.
+type staticTreeState struct {
+	staticFS       fs.FS
+	staticHashOnce sync.Once
+	staticHashVal  string
+	staticHashErr  error
+}
+
+// staticTree returns the tree holding static/sw.js and the assets it caches.
+func (s *Server) staticTree() fs.FS {
+	if s.staticFS != nil {
+		return s.staticFS
+	}
+	return embeddedStaticFiles
+}
+
+// staticTreeHash hashes the server's static tree once.
+func (s *Server) staticTreeHash() (string, error) {
+	s.staticHashOnce.Do(func() {
+		s.staticHashVal, s.staticHashErr = staticTreeHash(s.staticTree(), "static")
+	})
+	return s.staticHashVal, s.staticHashErr
+}
+
+// staticTreeHash is a hex SHA-256 over every file under root: each path and
+// its content, length-prefixed, in lexical order (fs.WalkDir order), so an
+// edit, an added file or a rename all change it.
+func staticTreeHash(fsys fs.FS, root string) (string, error) {
+	h := sha256.New()
+	err := fs.WalkDir(fsys, root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return fmt.Errorf("read static file %q: %w", path, err)
+		}
+		_, _ = fmt.Fprintf(h, "%d:%s\n%d:", len(path), path, len(data))
+		_, _ = h.Write(data)
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("hash static tree %q: %w", root, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// serviceWorkerCacheVersion is the shell cache name for a build version and
+// static tree hash. Only [A-Za-z0-9.+_-] survive from the version, so the
+// value is always safe inside the worker's JS string literal.
+func serviceWorkerCacheVersion(version, treeHash string) string {
+	clean := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '+', r == '_', r == '-':
+			return r
+		}
+		return '_'
+	}, version)
+	return swCachePrefix + clean + "-" + staticTreeTag(treeHash)
+}
 
 func serveEmbeddedFile(w http.ResponseWriter, path, contentType string, headers map[string]string) error {
 	body, err := embeddedStaticFiles.ReadFile(path)

@@ -22,6 +22,8 @@ func TestOrders_OrderTurnCannotChangeOrdersAndPromptIsDenied(t *testing.T) {
 	home := t.TempDir()
 	runConductorSetupCLI(t, home, "ops")
 	env := []string{"AGENTDECK_INSTANCE_ID=0a1b2c3d-1700000000", "AGENTDECK_TITLE=conductor-ops"}
+	// The hooks below are the conductor's own Claude (issue #3617 rule).
+	env = append(env, launchedClaudeHookEnv(t, home, "0a1b2c3d-1700000000")...)
 	run := func(stdin string, args ...string) (string, string, int) {
 		t.Helper()
 		return runAgentDeckEnv(t, home, stdin, env, args...)
@@ -55,7 +57,7 @@ func TestOrders_OrderTurnCannotChangeOrdersAndPromptIsDenied(t *testing.T) {
 		t.Fatalf("permission prompt in an order turn must be denied, hook printed %q", denied)
 	}
 	outbox, errOut, code := run("", "conductor", "outbox", "--conductor", "ops")
-	if code != 0 || !strings.Contains(outbox, "NEED:") || !strings.Contains(outbox, "gh pr merge 12") {
+	if code != 0 || !strings.Contains(outbox, "ASK approval:") || !strings.Contains(outbox, "gh pr merge 12") {
 		t.Fatalf("owner must get a NEED for the denied prompt: exit %d out %q err %q", code, outbox, errOut)
 	}
 
@@ -147,9 +149,16 @@ func TestParseOrderSendJSON_MutedIsNotDelivered(t *testing.T) {
 		`{"success":true,"skipped":true}`: false,
 		`{"success":true}`:                true,
 		``:                                true,
+		// Typed, not confirmed: a retry could double it.
+		`{"success":true,"delivery":"delivered","submitted":false,"confirmation":"unknown"}`:     true,
+		`{"success":true,"delivery":"queued_socket","submitted":false,"confirmation":"unknown"}`: true,
 	} {
-		if got := parseOrderSendJSON([]byte(in)).Delivered; got != want {
-			t.Errorf("%q: delivered=%v want %v", in, got, want)
+		got := parseOrderSendJSON([]byte(in))
+		if got.Delivered != want {
+			t.Errorf("%q: delivered=%v want %v", in, got.Delivered, want)
+		}
+		if got.Unclear != (in == "") {
+			t.Errorf("%q: unclear=%v", in, got.Unclear)
 		}
 	}
 }
@@ -195,6 +204,8 @@ func TestHookHandler_HeartbeatTurnPermissionPromptIsDenied(t *testing.T) {
 	home := t.TempDir()
 	runConductorSetupCLI(t, home, "ops")
 	env := []string{"AGENTDECK_INSTANCE_ID=0a1b2c3d-1700000001", "AGENTDECK_TITLE=conductor-ops"}
+	// The hooks below are the conductor's own Claude (issue #3617 rule).
+	env = append(env, launchedClaudeHookEnv(t, home, "0a1b2c3d-1700000001")...)
 	hook := func(payload string) string {
 		t.Helper()
 		out, errOut, code := runAgentDeckEnv(t, home, payload, env, "hook-handler")
@@ -205,12 +216,12 @@ func TestHookHandler_HeartbeatTurnPermissionPromptIsDenied(t *testing.T) {
 	}
 	hook(`{"hook_event_name":"UserPromptSubmit","session_id":"s2","prompt":"[HEARTBEAT] [ops] Status: 1 waiting, 0 running."}`)
 	out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push origin main"}}`)
-	if !strings.Contains(out, `"behavior":"deny"`) || !strings.Contains(out, "NEED:") {
+	if !strings.Contains(out, `"behavior":"deny"`) || !strings.Contains(out, "ASK approval:") {
 		t.Fatalf("permission prompt in a heartbeat turn must be denied with a NEED hint, hook printed %q", out)
 	}
 	outbox, errOut, code := runAgentDeckEnv(t, home, "", env, "conductor", "outbox", "--conductor", "ops")
-	if code != 0 || !strings.Contains(outbox, "NEED:") || !strings.Contains(outbox, "git push origin main") {
-		t.Fatalf("owner must get a NEED: exit %d out %q err %q", code, outbox, errOut)
+	if code != 0 || !strings.Contains(outbox, "ASK approval:") || !strings.Contains(outbox, "git push origin main") {
+		t.Fatalf("owner must get an ASK: exit %d out %q err %q", code, outbox, errOut)
 	}
 	hook(`{"hook_event_name":"UserPromptSubmit","session_id":"s2","prompt":"owner: please push it"}`)
 	if out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push origin main"}}`); strings.Contains(out, `"deny"`) {
@@ -226,6 +237,8 @@ func TestHookHandler_NestedPiSessionStartKeepsTheTurnUnattended(t *testing.T) {
 	home := t.TempDir()
 	runConductorSetupCLI(t, home, "ops")
 	env := []string{"AGENTDECK_INSTANCE_ID=0a1b2c3d-1700000002", "AGENTDECK_TITLE=conductor-ops"}
+	// The hooks below are the conductor's own Claude (issue #3617 rule).
+	env = append(env, launchedClaudeHookEnv(t, home, "0a1b2c3d-1700000002")...)
 	hook := func(payload string) string {
 		t.Helper()
 		out, errOut, code := runAgentDeckEnv(t, home, payload, env, "hook-handler")
@@ -240,10 +253,14 @@ func TestHookHandler_NestedPiSessionStartKeepsTheTurnUnattended(t *testing.T) {
 	if !strings.Contains(out, `"behavior":"deny"`) {
 		t.Fatalf("a nested pi's session_start cleared the heartbeat turn's origin; the permission prompt was not denied: %q", out)
 	}
-	// A Claude SessionStart still starts with no unattended turn.
+	// A Claude SessionStart of the SAME session is that session's async
+	// start, run late (issue #3617 review, codex 4): it must not clear the
+	// origin of the turn it raced, so the turn stays unattended. A new
+	// session's SessionStart from the instance's own Claude still clears an
+	// older origin (TestIssue3617_NewSessionStartClearsStaleOrigin).
 	hook(`{"hook_event_name":"SessionStart","session_id":"s3","source":"startup"}`)
-	if out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s3","tool_name":"Bash","tool_input":{"command":"ls"}}`); strings.Contains(out, `"deny"`) {
-		t.Fatalf("after a Claude SessionStart the prompt must not be denied: %q", out)
+	if out := hook(`{"hook_event_name":"PermissionRequest","session_id":"s3","tool_name":"Bash","tool_input":{"command":"ls"}}`); !strings.Contains(out, `"deny"`) {
+		t.Fatalf("a late SessionStart of the same session cleared the heartbeat turn's origin: %q", out)
 	}
 }
 
@@ -254,6 +271,8 @@ func TestOrders_PastedOrderWakeIsStillAnOrderTurn(t *testing.T) {
 	home := t.TempDir()
 	runConductorSetupCLI(t, home, "ops")
 	env := []string{"AGENTDECK_INSTANCE_ID=0a1b2c3d-1700000001", "AGENTDECK_TITLE=conductor-ops"}
+	// The hooks below are the conductor's own Claude (issue #3617 rule).
+	env = append(env, launchedClaudeHookEnv(t, home, "0a1b2c3d-1700000001")...)
 	run := func(stdin string, args ...string) (string, string, int) {
 		t.Helper()
 		return runAgentDeckEnv(t, home, stdin, env, args...)

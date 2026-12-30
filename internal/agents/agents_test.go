@@ -1368,3 +1368,20 @@ func TestReportsToFindingsNeedTheWholeSet(t *testing.T) {
 		}
 	}
 }
+
+// "needs you" is the stored stop, not a waiting status.
+func TestRunStateNeedsYouOnlyForTheOwner(t *testing.T) {
+	for _, c := range []struct {
+		state SessionState
+		want  RunState
+	}{
+		{SessionState{Status: "waiting"}, RunIdle},
+		{SessionState{Status: "waiting", NeedsOwner: true}, RunNeedsYou},
+		{SessionState{Status: "running", NeedsOwner: true}, RunNeedsYou},
+		{SessionState{Status: "running"}, RunWorking},
+	} {
+		if got := mapSessionState(c.state); got != c.want {
+			t.Errorf("%+v = %q, want %q", c.state, got, c.want)
+		}
+	}
+}

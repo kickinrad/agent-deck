@@ -58,6 +58,7 @@ func (s *Session) SendKeysToPrimaryWindow(keys string) error {
 // SendKeys delegates here against the active window.
 func (s *Session) sendKeysToTarget(target, keys string) error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	// The -l flag makes tmux treat the string as literal text, not key names
 	// This prevents issues like "Enter" being interpreted as the Enter key
 	// and provides a layer of safety against tmux special sequences
@@ -123,17 +124,20 @@ func (s *Session) sendEnterRaw() error {
 
 // sendEnterRawToTarget is sendEnterRaw against an explicit tmux target.
 func (s *Session) sendEnterRawToTarget(target string) error {
+	return s.pressKeyOnTarget(target, "Enter")
+}
+
+func (s *Session) pressKeyOnTarget(target, key string) error {
 	s.invalidateCache()
-	cmd := keySenderExec(s.SocketName, "send-keys", "-t", target, "Enter")
+	defer s.invalidateAfterSend()
+	cmd := keySenderExec(s.SocketName, "send-keys", "-t", target, key)
 	return runSendKeysBounded(cmd)
 }
 
 // SendEnter sends an Enter key to the tmux session. When VimMode is set it
 // first guarantees the composer is in insert mode (issue #1264) so the Enter
 // submits the message instead of being consumed as a vim normal-mode motion.
-// This covers the bare-Enter nudges the send-verify retry loop fires against a
-// detected unsent prompt (cmd/agent-deck/session_cmd.go), which would
-// otherwise all no-op in normal mode.
+// Such an Enter would otherwise do nothing in normal mode.
 func (s *Session) SendEnter() error {
 	s.ensureInsertMode()
 	return s.sendEnterRaw()
@@ -164,7 +168,39 @@ func (s *Session) SendEnterToPrimaryWindow() error {
 // when the user's tmux can't be reached or the session no longer exists;
 // callers should fall back to per-call SendKeys / SendEnter / SendNamedKey.
 func (s *Session) OpenKeySender() (KeySender, error) {
-	return OpenKeySender(s.SocketName, s.Name)
+	return s.OpenKeySenderTo(s.Name)
+}
+
+// OpenKeySenderTo is OpenKeySender against a target in this session; its sends request the next status capture.
+func (s *Session) OpenKeySenderTo(target string) (KeySender, error) {
+	ks, err := OpenKeySender(s.SocketName, target)
+	if err != nil {
+		return nil, err
+	}
+	return &sessionKeySender{KeySender: ks, s: s}, nil
+}
+
+type sessionKeySender struct {
+	KeySender
+	s *Session
+}
+
+func (k *sessionKeySender) SendKeys(text string) error {
+	k.s.invalidateCache()
+	defer k.s.invalidateAfterSend()
+	return k.KeySender.SendKeys(text)
+}
+
+func (k *sessionKeySender) SendNamedKey(key string) error {
+	k.s.invalidateCache()
+	defer k.s.invalidateAfterSend()
+	return k.KeySender.SendNamedKey(key)
+}
+
+func (k *sessionKeySender) SendEnter() error {
+	k.s.invalidateCache()
+	defer k.s.invalidateAfterSend()
+	return k.KeySender.SendEnter()
 }
 
 // SendNamedKey sends a single tmux named key (e.g. "BSpace", "Up", "Down",
@@ -174,6 +210,7 @@ func (s *Session) OpenKeySender() (KeySender, error) {
 // Backspace, arrow keys, Tab, and Ctrl-{C,D} from the TUI to the focused pane.
 func (s *Session) SendNamedKey(key string) error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	cmd := keySenderExec(s.SocketName, "send-keys", "-t", s.Name, key)
 	return runSendKeysBounded(cmd)
 }
@@ -181,6 +218,7 @@ func (s *Session) SendNamedKey(key string) error {
 // SendNamedKeyToPrimaryWindow sends a tmux key name to the managed agent window.
 func (s *Session) SendNamedKeyToPrimaryWindow(key string) error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	cmd := keySenderExec(s.SocketName, "send-keys", "-t", s.primaryWindowTarget(), key)
 	return runSendKeysBounded(cmd)
 }
@@ -195,15 +233,33 @@ func (s *Session) SendNamedKeyToPrimaryWindow(key string) error {
 // bracketed paste, contrary to what this comment previously claimed — only
 // `paste-buffer -p` frames, and only when the pane app has enabled it.)
 func (s *Session) SendKeysAndEnter(keys string) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, nil, nil, nil)
+	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, nil, nil, nil, "Enter")
+}
+
+// PressChoiceAndEnter presses the keys of an answer to a prompt, then Enter:
+// quick approve's "1". Unlike a message body it is never framed as a paste.
+// windowIndex >= 0 aims at that tmux window, which in a multi-window session is
+// often not the active one (#1369); < 0 is the active window.
+func (s *Session) PressChoiceAndEnter(windowIndex int, keys string) error {
+	target := s.Name
+	if windowIndex >= 0 {
+		target = s.windowTarget(windowIndex)
+	}
+	defer s.invalidateAfterSend()
+	if err := s.ensureInsertModeOnTargetChecked(target, nil); err != nil {
+		return err
+	}
+	if err := s.sendKeysToTarget(target, keys); err != nil {
+		return err
+	}
+	time.Sleep(s.effectivePreEnterDelay())
+	return s.sendEnterRawToTarget(target)
 }
 
 // SendKeysAndEnterToWindow is SendKeysAndEnter aimed at a specific tmux window
-// index rather than the session's active window. Quick-approve (#1369) uses it
-// to deliver "1"+Enter to the exact window showing a Claude prompt, which is
-// often not the active one in a multi-window session.
+// index rather than the session's active window.
 func (s *Session) SendKeysAndEnterToWindow(windowIndex int, keys string) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.windowTarget(windowIndex), keys, nil, nil, nil)
+	return s.sendKeysAndEnterCheckedToTarget(s.windowTarget(windowIndex), keys, nil, nil, nil, "Enter")
 }
 
 // PostPasteCheck inspects the pane immediately after the body has been staged
@@ -228,20 +284,21 @@ type PostPasteCheck func(pane string, captureErr error) (ok bool, err error)
 // check == nil (capture is then never called) reproduces SendKeysAndEnter's
 // unconditional behavior exactly, so every existing caller is unaffected.
 func (s *Session) SendKeysAndEnterChecked(keys string, capture func() (string, error), check PostPasteCheck) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, capture, check, nil)
+	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, capture, check, nil, "Enter")
 }
 
 // SendKeysAndEnterCheckedGuarded keeps the ordinary paste check and calls
 // before immediately before every tmux keystroke batch, including fallback
 // chunks and the final Enter.
 func (s *Session) SendKeysAndEnterCheckedGuarded(keys string, capture func() (string, error), check PostPasteCheck, before func() error) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, capture, check, before)
+	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, capture, check, before, "Enter")
 }
 
 // sendKeysAndEnterCheckedToTarget is the shared implementation behind
 // SendKeysAndEnter, SendKeysAndEnterToWindow and SendKeysAndEnterChecked.
-func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture func() (string, error), check PostPasteCheck, before func() error) error {
+func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture func() (string, error), check PostPasteCheck, before func() error, submitKey string) error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	// Pin the pane before anything else touches it. A session-name target is
 	// re-resolved by tmux on EVERY command, so the probe, the body and the
 	// Enter are three independent lookups: if the active window or pane
@@ -287,13 +344,19 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 			return fmt.Errorf("prompt delivery check withheld the submit")
 		}
 	}
-	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
+	// The bare key (not SendEnter): we already guaranteed insert mode above and
 	// the paste keeps us in insert; re-escaping here would drop back to normal
 	// mode and swallow the submit.
 	if err := beforeKeyBatch(before); err != nil {
 		return err
 	}
-	return s.sendEnterRawToTarget(target)
+	return s.pressKeyOnTarget(target, submitKey)
+}
+
+// TypedAsKeys reports that content goes out as typed keys, not as a framed paste,
+// in a tool that does not ask for pastes (SetPasteOnly).
+func TypedAsKeys(content string) bool {
+	return len(content) <= canonicalSafeBytes && !strings.Contains(content, "\n")
 }
 
 // SendKeysChunked delivers content to the tmux session's active window.
@@ -311,6 +374,33 @@ func (s *Session) SendKeysChunkedChecked(content string, before func() error) er
 	return s.sendKeysChunkedToTargetChecked(s.Name, content, before)
 }
 
+// SendDraftChecked pastes content into the active window as an unsent draft.
+// Unlike SendKeysChunkedChecked, it always uses tmux's framed paste transport
+// (load-buffer + paste-buffer -p -r -d) and never degrades to unframed
+// send-keys -l or sends Enter, so untrusted text cannot submit itself.
+func (s *Session) SendDraftChecked(content string, before func() error) error {
+	return s.sendDraftToTargetChecked(s.Name, content, before)
+}
+
+func (s *Session) sendDraftToTargetChecked(target, content string, before func() error) error {
+	content = MessageText(content)
+	if strings.TrimSpace(content) == "" {
+		return errors.New("draft text is empty after stripping control sequences")
+	}
+	if len(content) > canonicalSafeBytes {
+		if ld, err := s.paneLineDiscipline(target); err == nil && ld.Canonical && ld.MaxLine > 0 {
+			if longest := longestLineBytes(content); longest > ld.MaxLine-1 {
+				return &CanonicalOverflowError{
+					LineBytes:  longest,
+					LimitBytes: ld.MaxLine,
+					TTY:        ld.TTY,
+				}
+			}
+		}
+	}
+	return s.pasteToTargetChecked(target, content, before)
+}
+
 // sendKeysChunkedToTarget is SendKeysChunked against an explicit tmux target.
 //
 // CR handling: CRLF and bare-CR line breaks are normalized to LF before the
@@ -323,7 +413,7 @@ func (s *Session) SendKeysChunkedChecked(content string, before func() error) er
 //     fit any line discipline, so nothing is inspected and nothing costs
 //     extra. This is the overwhelming majority of sends and is byte-for-byte
 //     unchanged — EXCEPT on a session whose composer needs framing
-//     (Session.SetFramePastes, today only Codex): that body takes the paste
+//     (Session.SetPasteOnly): that body takes the paste
 //     transport below, because an unframed burst is still being ingested when
 //     the submitting Enter arrives and such a composer inserts that Enter as
 //     a newline instead of submitting.
@@ -370,12 +460,8 @@ func (s *Session) sendKeysChunkedToTargetChecked(target, content string, before 
 	// Windows-authored --message-file) and a bare-CR body both become LF
 	// line breaks, which routes them through the framed paste below and
 	// keeps the delivered frame CR-free.
-	if strings.Contains(content, "\r") {
-		content = strings.ReplaceAll(content, "\r\n", "\n")
-		content = strings.ReplaceAll(content, "\r", "\n")
-	}
-	content = stripMessageControls(content)
-	if len(content) <= canonicalSafeBytes && !strings.Contains(content, "\n") && !s.framesPastesForSend() {
+	content = MessageText(content)
+	if TypedAsKeys(content) && !s.pastesOnly(content) {
 		if err := beforeKeyBatch(before); err != nil {
 			return err
 		}
@@ -410,6 +496,9 @@ func (s *Session) sendKeysChunkedToTargetChecked(target, content string, before 
 	// re-sending the whole message through send-keys would duplicate or
 	// concatenate it in the composer. An ambiguous transport failure is
 	// reported, never retried.
+	if errors.Is(err, errPasteNotStaged) && s.pastesOnly(content) {
+		return fmt.Errorf("%w: %w", ErrPasteUnavailable, err)
+	}
 	if errors.Is(err, errPasteNotStaged) {
 		// Degrading is deliberate — a tmux build whose paste path is down has
 		// no framing transport at all, and refusing would fail sends that a
@@ -427,6 +516,17 @@ func (s *Session) sendKeysChunkedToTargetChecked(target, content string, before 
 		return s.sendKeysChunkedFallbackChecked(target, content, before)
 	}
 	return err
+}
+
+// MessageText is the body a send types into a pane: CR and CRLF become LF,
+// then stripMessageControls runs. Callers that refuse an empty message check
+// this, not the raw text, since an escape-only body types nothing.
+func MessageText(content string) string {
+	if strings.Contains(content, "\r") {
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+		content = strings.ReplaceAll(content, "\r", "\n")
+	}
+	return stripMessageControls(content)
 }
 
 // stripMessageControls drops escape sequences whole (termtext.SkipEscape),
@@ -493,6 +593,10 @@ func (s *Session) resolvePaneID(target string) (string, error) {
 // through another transport is safe.
 var errPasteNotStaged = errors.New("payload was never staged into the pane")
 
+// ErrPasteUnavailable is a send to a paste-only composer (SetPasteOnly) that
+// tmux could not stage. Nothing was typed and no key was pressed.
+var ErrPasteUnavailable = errors.New("nothing was typed: tmux could not stage the message as a paste, which this agent needs")
+
 // pasteBufferSeq makes every staged buffer name unique within this process.
 var pasteBufferSeq atomic.Uint64
 
@@ -532,6 +636,7 @@ func pasteBufferName() string {
 // before runs ahead of the paste (see beforeKeyBatch); nil skips the check.
 func (s *Session) pasteToTargetChecked(target, content string, before func() error) error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 
 	buf := pasteBufferName()
 	load := keySenderExec(s.SocketName, "load-buffer", "-b", buf, "-")
@@ -637,6 +742,7 @@ func splitIntoChunks(content string, maxSize int) []string {
 // SendCtrlC sends Ctrl+C (interrupt signal) to the tmux session
 func (s *Session) SendCtrlC() error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	cmd := s.tmuxCmd("send-keys", "-t", s.Name, "C-c")
 	return runSendKeysBounded(cmd)
 }
@@ -644,6 +750,7 @@ func (s *Session) SendCtrlC() error {
 // SendCtrlU sends Ctrl+U (clear line) to the tmux session
 func (s *Session) SendCtrlU() error {
 	s.invalidateCache()
+	defer s.invalidateAfterSend()
 	cmd := s.tmuxCmd("send-keys", "-t", s.Name, "C-u")
 	return runSendKeysBounded(cmd)
 }
@@ -819,7 +926,10 @@ func (s *Session) IsClaudeRunning() bool {
 	return false
 }
 
-// SendCommand sends a command to the tmux session and presses Enter
+// SendCommand sends a command to the tmux session and presses Enter. It is
+// a raw pane write with no gate: production code must not call it (the
+// input gate's guard test, internal/send/gate_lint_test.go, fails on any
+// use outside the tests).
 func (s *Session) SendCommand(command string) error {
 	return s.SendKeysAndEnter(command)
 }
@@ -855,6 +965,9 @@ func (s *Session) InsertTextToPrimaryWindowChecked(text string, before func() er
 	target := s.primaryWindowTarget()
 	if err := s.ensureInsertModeOnTargetChecked(target, before); err != nil {
 		return err
+	}
+	if s.pastesOnly(text) {
+		return s.sendKeysChunkedToTargetChecked(target, text, before)
 	}
 	if err := beforeKeyBatch(before); err != nil {
 		return err

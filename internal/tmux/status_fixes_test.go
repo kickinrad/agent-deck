@@ -554,33 +554,6 @@ func TestClaudeCode2125_NormalizeContent(t *testing.T) {
 	}
 }
 
-func TestClaudeCode2125_SpinnerActiveRegex(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		{"✳ gusting…", true},
-		{"· sublimating…", true},
-		{"✻ cooking…", true},
-		{"✢ channelling…", true},
-		{"✶ Fixing Scanner Buffer Overflow…", true},  // multi-word task name
-		{"✻ Adding mcp-proxy subcommand…", true},     // multi-word with excluded spinner
-		{"· Installing package dependencies…", true}, // multi-word with · at line start
-		{"✳ Running tests and building…", true},      // multi-word
-		{"✻ worked for 54s", false},                  // done state, no ellipsis
-		{"✻ churned for 47s", false},                 // done state, no ellipsis
-		{"some random text…", false},                 // no spinner symbol
-		{"✻ ", false},                                // no content after spinner
-	}
-
-	for _, tt := range tests {
-		got := claudeSpinnerActivePattern.MatchString(tt.input)
-		if got != tt.want {
-			t.Errorf("claudeSpinnerActivePattern.MatchString(%q) = %v, want %v", tt.input, got, tt.want)
-		}
-	}
-}
-
 // =============================================================================
 // VALIDATION 7.0: Opencode Status Detection (#129)
 // =============================================================================
@@ -898,6 +871,76 @@ func BenchmarkNormalizeContent(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		_ = sess.normalizeContent(realisticClaudeContent)
+	}
+}
+
+func TestClaudeASCIISpinner(t *testing.T) {
+	patterns, err := CompilePatterns(DefaultRawPatterns("claude"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		line string
+		busy bool
+	}{
+		{"✢ Scurrying… (5m 54s · ↓ 10.1k tokens)", true},
+		{"* Scurrying… (5m 54s · ↓ 10.1k tokens)", true},
+		{"* Thinking… (2s)", true},
+		{"* Thinking… (2s)   ", true},
+		{"* Thinking… (2s)\n✻ Worked for 54s", false},
+		{"* Thinking… (2s)\n" + pickerEvidenceMenu, false},
+		{"* Read more…", false},
+		{"* Read more… (optional)", false},
+		{"* Worked for 54s", false},
+	} {
+		s := &Session{Command: "claude", resolvedPatterns: patterns}
+		pane := tc.line + "\n──────────────────\n❯\n──────────────────"
+		busy, live := s.hasBusyIndicator(pane), hasClaudeLiveSpinner(pane)
+		if busy != tc.busy || live != tc.busy {
+			t.Errorf("%q: busy=%v live=%v, want both %v", tc.line, busy, live, tc.busy)
+		}
+	}
+}
+
+func TestClaudeWrappedDraftWithASCIISpinnerText(t *testing.T) {
+	const pane = "──────────────────\n❯ Please review\n  * Planning… (5s)\n──────────────────"
+	if !NewPromptDetector("claude").HasPrompt(pane) {
+		t.Error("wrapped draft lost its prompt")
+	}
+	if got := ClassifyPaneFrame("claude", pane); got != FrameWaiting {
+		t.Errorf("wrapped draft: got %v, want waiting", got)
+	}
+}
+
+func TestClaudeStaleASCIITokens(t *testing.T) {
+	for _, label := range []string{"Scurrying", "Thinking", "Connecting"} {
+		pane := "* " + label + "… (5m 54s · ↓ 10.1k tokens)\n✻ Worked for 54s\n────\n❯\n────"
+		if got := ClassifyPaneFrame("claude", pane); got != FrameWaiting {
+			t.Errorf("%s: frame=%v, want waiting", label, got)
+		}
+		if NewPromptDetector("claude").hasClaudeBusyIndicator(pane) {
+			t.Errorf("%s: stale token count still signals busy", label)
+		}
+	}
+}
+
+func TestClaudeStarPaneAllocations(t *testing.T) {
+	s := &Session{Command: "claude"}
+	measure := func(prefix string) float64 {
+		pane := prefix + " Read more…\n" + realisticClaudeDoneContent
+		return testing.AllocsPerRun(100, func() { s.hasBusyIndicator(pane) })
+	}
+	plain, star := measure("-"), measure("*")
+	if star > plain+2 {
+		t.Errorf("Markdown bullet: %.0f allocs vs %.0f for plain text", star, plain)
+	}
+}
+
+func BenchmarkClaudeStarPane(b *testing.B) {
+	s := &Session{Command: "claude"}
+	pane := "* Read more…\n" + realisticClaudeDoneContent
+	for b.Loop() {
+		s.hasBusyIndicator(pane)
 	}
 }
 

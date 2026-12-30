@@ -53,7 +53,7 @@ name are dropped; Roman and Devanagari spellings are folded before comparing (`i
 
 | Intent | English | Roman Hindi | Does |
 |---|---|---|---|
-| `needs_me` | "who is waiting for me", "who needs me", "what needs me" | "kaun mera intezaar kar raha hai", "kisko meri zaroorat hai" | waiting sessions of this profile and the remotes |
+| `needs_me` | "who is waiting for me", "who needs me", "what needs me" | "kaun mera intezaar kar raha hai", "kisko meri zaroorat hai" | sessions of this profile and the remotes that ask you something or are blocked |
 | `status` | "status of X", "how is X doing", "what is X doing" | "X ka status kya hai", "X kya kar raha hai" | "X is working, 4 minutes in. Last: …" |
 | `read` | "read X", "read the last reply of X", "what did X say" | "X ka jawab padho", "X ne kya bola" | the short part of X's last reply (`<speak>` part, else 2 sentences / 240 characters, no markdown or code) |
 | `tell` | "tell X to …", "ask X to …", "tell X that …", "ask X whether …" | "X ko bolo ki …", "X ko bolo …", "X se kaho ki …" | sends the message, after a yes (below) |
@@ -102,7 +102,7 @@ yours called …"; it is never typed into the session as plain text.
 | plural | "stop all workers" | "sab workers band karo" | names every session it will act on, at most five per yes; never conductors, never the session the mic is on ("stop all conductors" is refused, no question), and a yes checks both again; a bulk restart leaves out the sessions restarted in the last minute, so saying it again reaches the rest; "No workers are running." when none is |
 | `search` | "where did we talk about X", "search what was said about X" | "X ki baat kahan hui thi" | `recall search` (read-only; needs `[recall] enabled`); only hits from his own sessions of this profile (and the remotes) are spoken or shown |
 | `workers` | "what are X's workers doing" | "X ke workers kya kar rahe hain" | `session children` (this machine); only his own sessions are listed |
-| `next` | "take me to the next one", "next waiting", "next one", "next session", "go to next waiting" | "agla wala kholo", "agla waiting" | switch to the longest-waiting session he is not on, of this profile (or a remote), never a conductor: "Switching to X, it is waiting for you." |
+| `next` | "take me to the next one", "next waiting", "next one", "next session", "go to next waiting" | "agla wala kholo", "agla waiting" | switch to the session that has waited longest for him (it asks something or is blocked) and that he is not on, of this profile (or a remote), never a conductor: "Switching to X, it asks: Which room?" |
 | `refuse` | "delete X", "remove the X session", "delete all workers", "delete everything", "stop X and delete it", "I want to delete X", "purge X", "throw away X" | "X hata do", "X ko mita do", "sab workers hata do", "sab hata do", "X band karo aur hata do", "mujhe X delete karna hai" | nothing: "I never delete a session by voice; do it on screen." |
 | `todo_add` | "add a to-do: X", "put X on my list", "remind me to X" | "to-do mein daalo: X", "X list mein daal do" | `todo add`; "add this to my list" and "add a todo comment" are talk |
 | `todo_list` | "what is on my list", "read my to-dos" | "meri list sunao", "mere to-do batao" | `todo list`; "what is left to do" is talk |

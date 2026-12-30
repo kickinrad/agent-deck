@@ -2,7 +2,6 @@ package session
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -177,6 +176,9 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 	// Issue #2469: the carried child text has a hard ceiling too, whatever
 	// the producer's configured cap was.
 	event.Text = CapTurnText(event.Text, MaxTurnTextBytes)
+	if event.Reason == StopNone && event.IsUrgent() {
+		event.Reason = reasonOfRecord(event)
+	}
 	if event.TurnFingerprint == "" {
 		event.TurnFingerprint = TurnFingerprint(event)
 	}
@@ -202,7 +204,6 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 		return event, inboxCommitAdded, err
 	}
 	outcome = inboxCommitAdded
-	urgentTurn := event.IsUrgent()
 	switch {
 	case digest != nil && event.OverflowTurns == 0 && digestHoldsTurn(*digest, event.TurnFingerprint):
 		// A replay of a turn already folded into the digest: it is counted
@@ -220,94 +221,14 @@ func commitToInbox(parentSessionID string, event TransitionNotificationEvent) (s
 
 	// Drop only a retry of this exact turn before appending the fresh copy.
 	// rewriteInboxLocked is atomic and invalidates the
-	// fingerprint cache for the path. A wake already submitted for the turn
-	// carries over to the fresh copy, so the turn never wakes its parent twice;
-	// an urgent turn folded into the overflow digest is new and may wake once.
-	var submitted string
+	// fingerprint cache for the path.
 	if _, err := rewriteInboxLocked(path, func(ev TransitionNotificationEvent) bool {
-		same := sameInboxTurn(ev, event)
-		if same && ev.WakeSubmission != "" {
-			submitted = ev.WakeSubmission
-		}
-		return same
+		return sameInboxTurn(ev, event)
 	}); err != nil {
 		return event, outcome, err
 	}
-	if outcome == inboxCommitDigested && urgentTurn {
-		event.WakeSubmission = ""
-	} else if event.WakeSubmission == "" {
-		event.WakeSubmission = submitted
-	}
 
 	return event, outcome, appendInboxLineLocked(path, event)
-}
-
-// wakeSubmissionUncertain marks a pending record whose wake was submitted.
-// "Uncertain" because a no-wait send cannot prove the pane accepted it.
-const wakeSubmissionUncertain = "uncertain"
-
-// reserveInboxWake durably marks every pending record of parentID that wakes
-// it (wakes reports which) and holds no wake submission or consumed turn yet,
-// and reports whether it marked any. The caller sends one wake only when this
-// returns true; the marks are written first so a restart never resubmits.
-func reserveInboxWake(parentID string, wakes func(TransitionNotificationEvent) bool) (bool, error) {
-	if strings.TrimSpace(parentID) == "" || !InboxHasPending(parentID) {
-		return false, nil
-	}
-	fileLock, err := acquireInboxLock(parentID)
-	if err != nil {
-		return false, err
-	}
-	defer fileLock.Release()
-	consumedTurnsMu.Lock()
-	defer consumedTurnsMu.Unlock()
-	consumed := loadConsumedTurnsLocked(parentID)
-	inboxWriteMu.Lock()
-	defer inboxWriteMu.Unlock()
-
-	path := InboxPathFor(parentID)
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	var out bytes.Buffer
-	reserved := false
-	if err := forEachInboxLine(f, func(raw []byte) error {
-		var wire inboxWireEvent
-		if json.Unmarshal(raw, &wire) == nil {
-			ev := &wire.TransitionNotificationEvent
-			fp := ev.TurnFingerprint
-			if fp == "" {
-				fp = TurnFingerprint(*ev)
-			}
-			if _, done := consumed[fp]; !done && ev.WakeSubmission == "" && wakes(*ev) {
-				ev.WakeSubmission = wakeSubmissionUncertain
-				line, err := json.Marshal(wire)
-				if err != nil {
-					return err
-				}
-				raw, reserved = line, true
-			}
-		}
-		out.Write(raw)
-		out.WriteByte('\n')
-		return nil
-	}); err != nil {
-		return false, err
-	}
-	_ = f.Close()
-	if !reserved {
-		return false, nil
-	}
-	if err := writeFileDurable(path, out.Bytes(), 0o644); err != nil {
-		return false, err
-	}
-	delete(inboxFingerprintCache, path)
-	return true, nil
 }
 
 // sameInboxTurn reports whether the pending record ev is the turn event
@@ -360,7 +281,11 @@ func foldIntoOverflowDigest(event TransitionNotificationEvent, prev *TransitionN
 	if prev.IsUrgent() && !event.IsUrgent() {
 		event.Tier = prev.Tier
 	}
-	event.Question = event.Question || prev.Question
+	for _, ask := range prev.Asks {
+		if !slices.ContainsFunc(event.Asks, func(a Ask) bool { return a.Text == ask.Text }) {
+			event.Asks = append(event.Asks, ask)
+		}
+	}
 	return event
 }
 
@@ -691,8 +616,15 @@ func countNonblankInboxRecords(path string) (int, error) {
 // sender is the session a tagged send's reply must also reach (see
 // replySenderFor), resolved independently of the parent.
 func (n *TransitionNotifier) resolveParentIDForInbox(event TransitionNotificationEvent) (parent, sender *Instance, transient bool, reason string) {
-	storage, err := NewStorageWithProfile(event.Profile)
+	// Read-only live lookup (#3414): opening a read-write Storage on every
+	// notification resolution ran PRAGMA journal_mode=WAL, Migrate(), and
+	// PRAGMA wal_checkpoint(TRUNCATE) on Close(), churning state.db-shm/WAL
+	// on every daemon poll pass.
+	storage, err := NewLiveReadOnlyStorageWithProfile(event.Profile)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, false, deadLetterReasonChildMissing
+		}
 		return nil, nil, true, ""
 	}
 	defer storage.Close()
@@ -867,32 +799,24 @@ func (n *TransitionNotifier) wakeCommittedInbox(parent *Instance, event Transiti
 	// wake_on (default: urgent) wake the parent. An info record stays durably
 	// queued and rides the parent's next turn or the info digest; it is never
 	// lost, it just does not buy a turn of its own.
-	cfg := ResolveInboxConfigForInstance(parent)
-	if !cfg.WakesFor(event.Tier) {
+	if !ResolveInboxConfigForInstance(parent).WakesFor(event.Tier) {
 		_ = BumpInboxStats(parentID, func(s *InboxStats) { s.WakeupsSuppressed++ })
 		commsLog.Debug("wake_nudge_skipped_tier",
 			slog.String("parent", parentID), slog.String("tier", event.Tier), slog.String("turn", event.TurnFingerprint))
 		return
 	}
-	if event.WakeSubmission != "" {
-		return // this turn's wake was already submitted
-	}
 	// Issue #1225 Tier-2: now that the record durably landed, wake an IDLE parent
 	// to drain it immediately instead of on its next ~14-min heartbeat. This is
 	// the event-driven trigger — fired the moment the completion is committed,
 	// not on a poll. Best-effort and non-fatal: a dropped nudge is harmless
-	// because this same record is still drained on the parent's next turn, and
-	// the daemon retries a busy parent once it is idle
-	// (reconcilePendingInboxWakes).
+	// because this same record is still drained on the parent's next turn.
 	//
 	// Issue #3131: count the wake only when a wake send was dispatched. A
 	// record the gate withholds (not a wake target, busy, debounced, the
 	// dispatch failed) is counted as gated. A dispatched send runs detached
 	// and can still refuse in the parent's pane (typed text in the input box,
 	// an open menu); that refusal is logged, not counted here.
-	if n.fireReservedWakeNudge(parent, event, func(ev TransitionNotificationEvent) bool {
-		return ev.Profile == event.Profile && cfg.WakesFor(ev.Tier)
-	}) {
+	if n.fireWakeNudge(parent, event) {
 		_ = BumpInboxStats(parentID, func(s *InboxStats) { s.WakeupsUrgent++ })
 		return
 	}
@@ -1037,40 +961,4 @@ func (n *TransitionNotifier) clearCommitBackpressure(childSessionID string) {
 	n.overflowMu.Lock()
 	delete(n.overflowWarned, child)
 	n.overflowMu.Unlock()
-}
-
-// ReadDeadLetter returns the dead-lettered records for a child (empty if none).
-//
-// Audit B3: corrupt lines are SKIPPED (matching ReadAndTruncateInbox), not
-// fatal. Dead-letter is the operator's last-resort forensic trail; one
-// garbled/truncated line must not hide every valid record after it. The scanner
-// uses the raised line cap so a fat (capped) summary still reads back.
-func ReadDeadLetter(childSessionID string) ([]TransitionNotificationEvent, error) {
-	f, err := os.Open(DeadLetterPathFor(childSessionID))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
-	var out []TransitionNotificationEvent
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxInboxLineBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		ev, derr := decodeInboxLine([]byte(line))
-		if derr != nil {
-			continue // skip corrupt lines rather than blinding the operator to the rest
-		}
-		out = append(out, ev)
-	}
-	if err := scanner.Err(); err != nil {
-		return out, err
-	}
-	return out, nil
 }

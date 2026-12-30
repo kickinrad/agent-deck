@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/asheshgoplani/agent-deck/internal/recall"
+	"github.com/asheshgoplani/agent-deck/internal/sqliteuri"
 	_ "modernc.org/sqlite"
 )
 
@@ -33,7 +34,7 @@ type Store struct {
 	R *sql.DB
 }
 
-const writerPragmas = "?_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
+const writerPragmas = "?mode=rw&_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)" +
 	"&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(67108864)&_pragma=cache_size(-8000)&_pragma=mmap_size(0)"
 
 const readerPragmas = "?mode=ro&_pragma=busy_timeout(15000)&_pragma=query_only(1)&_pragma=cache_size(-8000)&_pragma=mmap_size(0)"
@@ -98,7 +99,10 @@ func createNew(path string) (*Store, error) {
 }
 
 func open(path string) (*Store, error) {
-	w, err := sql.Open("sqlite", "file:"+path+writerPragmas)
+	if err := prepareDatabase(path); err != nil {
+		return nil, fmt.Errorf("recall: prepare private database: %w", err)
+	}
+	w, err := sql.Open("sqlite", sqliteuri.File(path)+writerPragmas)
 	if err != nil {
 		return nil, fmt.Errorf("recall: open writer: %w", err)
 	}
@@ -107,7 +111,7 @@ func open(path string) (*Store, error) {
 		_ = w.Close()
 		return nil, fmt.Errorf("recall: open writer: %w", err)
 	}
-	r, err := sql.Open("sqlite", "file:"+path+readerPragmas)
+	r, err := sql.Open("sqlite", sqliteuri.File(path)+readerPragmas)
 	if err != nil {
 		_ = w.Close()
 		return nil, fmt.Errorf("recall: open reader: %w", err)
@@ -221,10 +225,7 @@ var ErrLocked = errors.New("recall: another sweep is running")
 // Lock takes the machine-global sweep lock (a flock beside recall.db) without
 // waiting. All profiles contend on this one file.
 func Lock(lockPath string) (release func(), err error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := recall.OpenSidecar(lockPath, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}

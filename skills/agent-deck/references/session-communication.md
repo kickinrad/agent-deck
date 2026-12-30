@@ -13,13 +13,14 @@ silently uses the default profile and the target is "not found".
 
 | Channel | Direction | Command | Guarantee |
 |---|---|---|---|
-| **send** | any → any live session | `session send <id> "msg"` | Best-effort keystrokes into the pane (or, opt-in, Claude's own messaging socket). `--json` carries a stable 3-way `confirmation` field (`confirmed`/`unknown`/`failed`) — read that, not the finer-grained `delivery` diagnostic. Since 1.16.17 a plain `--json` send (no `--wait`/`--stream`/`--no-wait`/`--draft`/`--defer-if-busy`) returns at once with `send_id`, `verdict:"queued"`, `delivery:"queued"` and `confirmation:"unknown"`; a background worker types it (into a busy Claude immediately, other harnesses when idle) and `session send-status <send_id> --json` reports the verdict `delivered`/`queued`/`unknown` as evidence arrives, plus the record `state` (`queued`/`typing`/`typed`/`uncertain`/`submitted`/`landed`/`failed`/`cancelled`): only `landed` (with `landed_row_id`) proves the text is in the transcript, and `settled: true` marks an outcome that could not be proven. A queued send (plain `--json`, or `--queue`) is a durable record on disk: it is never dropped silently, and a failure reaches a sender session's inbox. The other modes (`--wait`/`--no-wait`/`--draft`/`--defer-if-busy`) are NOT durable: if the send fails or the sender dies, the message is gone. Claude-to-Claude messages carry `[agent-deck from:<your id>]`; an urgent reply reaches an idle Claude sender through its inbox. Pi-to-Pi and Pi-to-Claude messages carry the same source ID; the receiver reads the sender's `tool` from `agent-deck session show <sender-id> --json` and replies explicitly with `agent-deck session send <sender-id> "answer"`, because source attribution does not promise automatic Pi reply delivery. `--no-tag` / `[send] tag_sends = false` opts out; slash commands, Pi `!`/`!!` commands, drafts and heartbeats stay unchanged. |
+| **send** | any → any live session | `session send <id> "msg"` | Best-effort keystrokes into the pane (or, opt-in, Claude's own messaging socket). `--json` carries a stable 3-way `confirmation` field (`confirmed`/`unknown`/`failed`) — read that, not the finer-grained `delivery` diagnostic. Since 1.16.17 a plain `--json` send (no `--wait`/`--stream`/`--no-wait`/`--draft`/`--defer-if-busy`) returns at once with `send_id`, `verdict:"queued"`, `delivery:"queued"` and `confirmation:"unknown"`; a background worker types it (into a busy Claude immediately, other harnesses when idle) and `session send-status <send_id> --json` reports the verdict `delivered`/`queued`/`unknown` as evidence arrives, plus the record `state` (`queued`/`typing`/`typed`/`uncertain`/`submitted`/`landed`/`failed`/`cancelled`): only `landed` (with `landed_row_id`) proves the text is in the transcript, and `settled: true` marks an outcome that could not be proven. A queued send (plain `--json`, or `--queue`) is a durable record on disk: it is never dropped silently, and a failure reaches a sender session's inbox. The other modes (`--wait`/`--no-wait`/`--draft`/`--defer-if-busy`) are NOT durable: if the send fails or the sender dies, the message is gone. Claude-to-Claude and Claude-to-Codex messages carry `[agent-deck from:<your id>]`; an urgent reply reaches an idle Claude sender through its inbox. Codex tagging requires a verified Claude pane. Replies require a matching local rollout turn and notify payload. Pi-to-Pi and Pi-to-Claude messages carry the same source ID; the receiver reads the sender's `tool` from `agent-deck session show <sender-id> --json` and replies explicitly with `agent-deck session send <sender-id> "answer"`, because source attribution does not promise automatic Pi reply delivery. `--no-tag` / `[send] tag_sends = false` opts out; slash commands, Pi `!`/`!!` commands, drafts and heartbeats stay unchanged. |
 | **output** | read a session's last reply | `session output <id> -q` | Read-only transcript snapshot; non-consuming; `--pane` returns the tmux pane capture instead. Default text is ANSI-stripped and capped at `--max-tokens` (default 25000) with the full output kept on disk; `--json`/`-q`/`--copy` carry the full source. |
 | **children** | parent reads its child fleet | `session children --json`, `--follow [--until-done]` | Read-only; merges live status with the completion ledger; explicitly does NOT clear the inbox. |
+| **wait** | anyone waits on any session's result (parent or not) | `session wait <id>... [--since now\|any\|<rfc3339>] [--timeout 1h] [--json]` | Reads the done line from the completion ledger, never from the pane (works on the alternate screen); exit 0 all ok, 4 a `status=fail`, 5 ended (error/stopped/removed for 10s) first, 6 timeout. `session show --json` has the same `done_status`/`done_summary`/`done_at`. |
 | **inbox drain** | child completions → parent | `inbox drain self --json` | THE durable channel (records are tiered `urgent`/`info` and carry the child's new `text`, so act on the record instead of re-reading the child; only `urgent` wakes an idle parent, see `[inbox]` in config-reference): fsync'd append + WAL, at-least-once delivery with exactly-once effects (turn-fingerprint dedup), survives crashes and restarts. Only a running notify-daemon writes these records: with none, `inbox drain` warns `no notify-daemon running` and an empty drain proves nothing (`inbox writer-status` checks). Last-wins PER CHILD: intermediate events are dropped by design. Single-profile only. Draining consumes. |
 | **transition events** | daemon → parent's inbox | automatic (requires `parent_session_id`) | Only `running → waiting/error/idle` edges fire, plus an idle child's death (`waiting → error` with its pane gone past a grace period), reported once as urgent; deduped (90s + 2h windows); sessions with no parent link are WARN-logged once and DROPPED. |
-| **[DONE] sentinel** | worker asserts completion | worker prints `===AGENTDECK_DONE=== status=ok summary=...` | Idempotent per distinct completion; the only trustworthy "finished" signal (see [Completion sentinel](sub-agents.md#completion-sentinel-trustworthy-worker-finished-signal-1186)). |
-| **heartbeat** | bridge → conductor | bridge-driven `send --wait -q` | Lossy by design: skipped while the conductor is busy, never queued; only fires when waiting>0 or error>0. |
+| **[DONE] sentinel** | worker asserts completion | worker prints `===AGENTDECK_DONE=== status=ok summary=...` as its own line (a quoted or backticked marker does not count) | Idempotent per distinct completion; the only trustworthy "finished" signal (see [Completion sentinel](sub-agents.md#completion-sentinel-trustworthy-worker-finished-signal-1186)). |
+| **heartbeat** | bridge → conductor | bridge-driven `send --wait -q` | Lossy by design: skipped while the conductor is busy, never queued; only fires when waiting>0 or error>0. Counts the sessions that report to the conductor, in any group, plus those in its own group that have no conductor above them (`supervised_by` in `list --json`). |
 | **handoff** | Claude → Codex context copy | `session handoff <id> [--json --out file]` | One-shot read-only transcript copy (32k-char tail budget); no ongoing link afterwards. |
 
 ## Verified commands
@@ -35,6 +36,7 @@ agent-deck -p <profile> session output <id> -q                           # read 
 agent-deck -p <profile> session output <id> --pane                       # pane capture, ANSI stripped + capped (fallback when transcript read refuses)
 agent-deck -p <profile> session children --json                          # child fleet snapshot + parent id
 agent-deck -p <profile> session children --follow --until-done           # JSONL event stream, exits when all children terminal
+agent-deck -p <profile> session wait <id>... --since "$t" --timeout 30m   # block until each session records its done line (no parent needed)
 agent-deck -p <profile> inbox drain self --json                          # heartbeat fallback; your UserPromptSubmit hook already drains into [agent-deck inbox] context at every turn start
 agent-deck -p <profile> inbox peek self                                  # look without consuming
 agent-deck -p <profile> session show <id> --json                         # parent_session_id + substate (list --json has both too)
@@ -45,7 +47,7 @@ agent-deck -p <profile> session search "term" --json --limit 5           # subst
 ## What each channel guarantees, and what it does not
 
 - **`send` result is evidence-graded, not binary.** With `--json --wait` (or `--no-wait`) read the `delivery`
-  field: `submitted` / `unverified` / `typed_not_submitted` / `no_evidence` / `send_failed`.
+  field: `submitted` / `delivered` / `unverified` / `typed_not_submitted` / `send_failed`.
   A send that typed but could not submit says what it left in the input box: `composer_residue:"left"`
   (still typed there, unsubmitted: a person must submit or clear it) or `"absent"` (the box reads empty: it may
   have been submitted, do not blindly resend); `"none"` means nothing was typed. agent-deck never removes or
@@ -76,11 +78,13 @@ agent-deck -p <profile> session search "term" --json --limit 5           # subst
 - **Single-line only for positional messages.** Embedded newlines make `send` exit 1,
   and a backgrounded wrapper swallows the failure (silent loss). For multiline payloads
   use `--message-file <file>` or `--message-file -` (stdin) — that path is safe.
-- **#876 Enter fallback after `--no-wait`.** On a freshly launched session `--no-wait`
-  can leave the message typed but not submitted. Wait ~3s, then send an idempotent
-  Enter: `tmux send-keys -t "$(agent-deck -p <profile> session show --json <id> | jq -r .tmux_session)" Enter`.
-  Note `--no-wait` deliberately disables auto-resend (double-send protection), so this
-  manual fallback is on you.
+- **After `--no-wait` (#876).** `--no-wait` waits up to 30 s for the composer and presses
+  Enter only through the input gate. If it reports `typed_not_submitted`, check the pane
+  (`session output <id> --pane`) and send again with plain `session send` (no `--no-wait`).
+  If it says that Enter was pressed but the message is not confirmed (`unverified`, exit 1),
+  look at the session first: it may have the message already.
+  Never finish a send with a raw Enter (`tmux send-keys ... Enter` or `session send-keys --enter`):
+  if a dialog is open, the Enter picks its highlighted option.
 - **Never spam a busy session.** A `running` target queues your keystrokes into its
   composer mid-turn. Use `--defer-if-busy`, or poll `session show --json` until
   `status` leaves `running`. Bound every repeated signal: 3 identical sends/nudges

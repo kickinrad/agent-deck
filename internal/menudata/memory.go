@@ -15,6 +15,11 @@ type MenuSessionState struct {
 	Tool           string
 	Acknowledged   bool
 	AcknowledgedAt time.Time
+	VisitExact     bool
+	GatewayDown    bool
+	// LatestPrompt is the session's latest prompt preview. The status pass
+	// refreshes it from the transcript between full snapshot publishes.
+	LatestPrompt string
 }
 
 // MemoryMenuData stores one menu snapshot for web mode.
@@ -29,7 +34,15 @@ type MemoryMenuData struct {
 	snapshotFromFallback bool
 	fallbackRevision     int64
 	lastRevisionCheck    time.Time
-	lastFallbackError    error
+	// liveFingerprint is the cheap live-state fingerprint the cached
+	// fallback snapshot was captured under, and lastLiveRefresh is when that
+	// snapshot was fetched. A repeating poller with the same fingerprint
+	// reuses the snapshot for at most memoryMenuLiveRefreshInterval, so
+	// several streams/requests do not each run a full tmux status pass while
+	// a real hook/storage change still invalidates it on the next call.
+	liveFingerprint   string
+	lastLiveRefresh   time.Time
+	lastFallbackError error
 
 	// published holds the last complete snapshot without needing mu. It lets
 	// callers that only need a session lookup (the terminal websocket) skip
@@ -41,7 +54,13 @@ type MemoryMenuData struct {
 }
 
 const (
-	memoryMenuRevisionCheckInterval  = time.Second
+	memoryMenuRevisionCheckInterval = time.Second
+	// memoryMenuLiveRefreshInterval bounds how long a fallback snapshot whose
+	// live-state fingerprint is unchanged is trusted. It is the same order as
+	// the status poll cadence (2 s), so pane-only changes without a hook
+	// file edge are still observed on the next poll while multiple web
+	// streams/requests share one tmux refresh (#3657).
+	memoryMenuLiveRefreshInterval    = 2 * time.Second
 	memoryMenuConsistentLoadAttempts = 3
 )
 
@@ -60,6 +79,16 @@ type MenuDataRevisionLoader interface {
 // assert it at compile time (var _ LiveStateMenuDataLoader = ...).
 type LiveStateMenuDataLoader interface {
 	RefreshesLiveState() bool
+}
+
+// LiveStateFingerprintLoader is the cheap change-detection half of a live
+// state fallback: a digest of the state that can change without a persisted
+// menu revision (storage revision, hook status files, ...). MemoryMenuData
+// reloads a fallback-owned snapshot immediately when the fingerprint differs
+// and reuses it until memoryMenuLiveRefreshInterval when it matches. The
+// fingerprint must not itself run a tmux status pass.
+type LiveStateFingerprintLoader interface {
+	LiveStateFingerprint() (string, error)
 }
 
 // NewMemoryMenuData creates an in-memory menu data store.
@@ -93,17 +122,53 @@ func (m *MemoryMenuData) LoadMenuSnapshot() (snapshot *MenuSnapshot, err error) 
 	}()
 
 	if m.snapshot == nil {
-		return m.loadFallbackSnapshotLocked()
+		// Capture the live-state fingerprint BEFORE the snapshot is loaded: a
+		// hook change during the load must not be missed until the cache expires.
+		m.captureLiveFingerprint()
+		snapshot, loadErr := m.loadFallbackSnapshotLocked()
+		return snapshot, loadErr
 	}
 	if !m.snapshotFromFallback {
 		return cloneMenuSnapshot(m.snapshot), nil
 	}
 
 	revisionLoader, ok := m.fallback.(MenuDataRevisionLoader)
-	if !ok || time.Since(m.lastRevisionCheck) < memoryMenuRevisionCheckInterval {
+	if !ok {
 		return cloneMenuSnapshot(m.snapshot), nil
 	}
-	if liveState, ok := m.fallback.(LiveStateMenuDataLoader); ok && liveState.RefreshesLiveState() {
+	liveState, refreshesLive := m.fallback.(LiveStateMenuDataLoader)
+	liveStateEnabled := refreshesLive && liveState.RefreshesLiveState()
+	fpLoader, hasFingerprint := m.fallback.(LiveStateFingerprintLoader)
+	if time.Since(m.lastRevisionCheck) < memoryMenuRevisionCheckInterval {
+		// The revision throttle must not outlive the live-state deadline: a
+		// fingerprint hit just before the deadline advances lastRevisionCheck,
+		// and a request after the deadline still has to reach the refresh
+		// decision instead of stopping at this fast path.
+		liveFresh := liveStateEnabled && hasFingerprint && !m.lastLiveRefresh.IsZero() &&
+			time.Since(m.lastLiveRefresh) < memoryMenuLiveRefreshInterval
+		if !liveStateEnabled || !hasFingerprint || liveFresh {
+			return cloneMenuSnapshot(m.snapshot), nil
+		}
+	}
+	if liveStateEnabled {
+		if hasFingerprint {
+			fp, err := fpLoader.LiveStateFingerprint()
+			if err != nil {
+				return nil, fmt.Errorf("load live state fingerprint: %w", err)
+			}
+			if !m.lastLiveRefresh.IsZero() && fp == m.liveFingerprint &&
+				time.Since(m.lastLiveRefresh) < memoryMenuLiveRefreshInterval {
+				m.lastRevisionCheck = time.Now()
+				return cloneMenuSnapshot(m.snapshot), nil
+			}
+			snapshot, err := m.loadFallbackSnapshotLocked()
+			if err != nil {
+				return nil, err
+			}
+			m.liveFingerprint = fp
+			m.lastLiveRefresh = time.Now()
+			return snapshot, nil
+		}
 		return m.loadFallbackSnapshotLocked()
 	}
 
@@ -117,6 +182,23 @@ func (m *MemoryMenuData) LoadMenuSnapshot() (snapshot *MenuSnapshot, err error) 
 	}
 
 	return m.loadFallbackSnapshotLocked()
+}
+
+// captureLiveFingerprint records the current live-state fingerprint after a
+// successful snapshot load. Failures are ignored here: the next poll will
+// retry the fingerprint and, if needed, reload through the normal path.
+func (m *MemoryMenuData) captureLiveFingerprint() {
+	if liveState, ok := m.fallback.(LiveStateMenuDataLoader); !ok || !liveState.RefreshesLiveState() {
+		return
+	}
+	fpLoader, ok := m.fallback.(LiveStateFingerprintLoader)
+	if !ok {
+		return
+	}
+	if fp, err := fpLoader.LiveStateFingerprint(); err == nil {
+		m.liveFingerprint = fp
+		m.lastLiveRefresh = time.Now()
+	}
 }
 
 // loadFallbackSnapshotLocked loads one snapshot with a stable storage revision.
@@ -214,6 +296,8 @@ func (m *MemoryMenuData) InvalidateCache() {
 	m.snapshotFromFallback = false
 	m.fallbackRevision = 0
 	m.lastRevisionCheck = time.Time{}
+	m.liveFingerprint = ""
+	m.lastLiveRefresh = time.Time{}
 	m.lastFallbackError = nil
 	m.published.Store(nil)
 	m.mu.Unlock()
@@ -229,12 +313,15 @@ func (m *MemoryMenuData) SetSnapshot(snapshot *MenuSnapshot) {
 	m.snapshotFromFallback = false
 	m.fallbackRevision = 0
 	m.lastRevisionCheck = time.Time{}
+	m.liveFingerprint = ""
+	m.lastLiveRefresh = time.Time{}
 	m.lastFallbackError = nil
 	m.published.Store(cloneMenuSnapshot(m.snapshot))
 	m.mu.Unlock()
 }
 
-// UpdateSessionStates updates status/tool fields in-place for existing sessions.
+// UpdateSessionStates updates status, tool and latest-prompt fields in place
+// for existing sessions.
 func (m *MemoryMenuData) UpdateSessionStates(states map[string]MenuSessionState, generatedAt time.Time) {
 	if m == nil || len(states) == 0 {
 		return
@@ -260,6 +347,9 @@ func (m *MemoryMenuData) UpdateSessionStates(states map[string]MenuSessionState,
 		item.Session.Status = state.Status
 		item.Session.Acknowledged = state.Acknowledged
 		item.Session.AcknowledgedAt = state.AcknowledgedAt
+		item.Session.VisitExact = state.VisitExact
+		item.Session.GatewayDown = state.GatewayDown
+		item.Session.LatestPrompt = state.LatestPrompt
 		if state.Tool != "" {
 			item.Session.Tool = state.Tool
 		}

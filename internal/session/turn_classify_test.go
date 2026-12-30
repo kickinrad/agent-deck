@@ -89,74 +89,29 @@ func TestClassifyTranscriptTail_BackgroundTaskTurnIsInfo(t *testing.T) {
 	if f.UUID != "a2" || f.Text != "Lane C merged; two verifiers still running." {
 		t.Fatalf("wrong turn text/uuid: %+v", f)
 	}
-	if f.HasDone || f.Question {
-		t.Fatalf("no sentinel, no question: %+v", f)
+	if f.HasDone {
+		t.Fatalf("no sentinel: %+v", f)
 	}
-	if got := ClassifyTurnTier(f, "waiting", nil); got != TurnTierInfo {
-		t.Fatalf("tier = %q, want info", got)
+	if got := ClassifyTurnTier(f, "waiting", nil); got != TurnTierUrgent {
+		t.Fatalf("tier = %q, want urgent", got)
 	}
 }
 
-func TestClassifyTranscriptTail_HumanTurnReplyIsInfo(t *testing.T) {
+func TestClassifyTranscriptTail_HumanTurnReplyIsUrgent(t *testing.T) {
 	lines := []string{fxHuman("u1", "status?"), fxAssistantText("a1", "All lanes green.")}
 	f := classifyTranscriptTail(lines)
 	if f.Trigger != TurnTriggerHuman {
 		t.Fatalf("trigger = %q", f.Trigger)
 	}
-	// Conductor ruling 2026-10-03: a plain reply, even to the parent's own
-	// prompt, is info. Only a sentinel, an error or a question is urgent.
-	if got := ClassifyTurnTier(f, "waiting", nil); got != TurnTierInfo {
-		t.Fatalf("tier = %q, want info", got)
-	}
-}
-
-// The four replies that woke the conductor on 2026-10-03 although they were
-// progress notes or acknowledgements, as fixtures: each is a reply to a send
-// (tagged or plain) and must classify as info.
-func TestClassifyTurnTier_ProgressRepliesToSendsAreInfo(t *testing.T) {
-	cases := []struct {
-		name, prompt, reply string
-		tagged              bool
-	}{
-		{"macapp re-freeze report", "status of the freeze?", "Re-freeze report: p9 preview rebuilt after the layout fix, full window suite green (0 skips), the two accepted reds unchanged. Freeze is on; INSTALL.txt names the accepted failures.", true},
-		{"ledger round 2 saved", "how is round 2 going?", "Round 2 report saved, waiting for Docker.", true},
-		{"ledger relay fold", "proceed with the relay rule", "relay-rule fold committed, suites running.", false},
-		{"macapp noted study", "FYI: the MonoCode study is in the shared folder", "Noted the MonoCode study; nothing changes for the freeze.", true},
-	}
-	for _, c := range cases {
-		prompt := c.prompt
-		if c.tagged {
-			prompt = "[agent-deck from:conductor-1] " + prompt
-		}
-		f := classifyTranscriptTail([]string{fxHuman("u1", prompt), fxAssistantText("a1", c.reply)})
-		if want := map[bool]string{true: TurnTriggerSend, false: TurnTriggerHuman}[c.tagged]; f.Trigger != want {
-			t.Fatalf("%s: trigger = %q, want %q", c.name, f.Trigger, want)
-		}
-		if f.Question || f.HasDone {
-			t.Fatalf("%s: neither a question nor a sentinel: %+v", c.name, f)
-		}
-		if got := ClassifyTurnTier(f, "waiting", nil); got != TurnTierInfo {
-			t.Fatalf("%s: tier = %q, want info (a progress note must not wake the parent)", c.name, got)
-		}
-	}
-	// The same reply with an explicit question, or a sentinel, or at error, is urgent.
-	q := classifyTranscriptTail([]string{fxHuman("u1", "[agent-deck from:c] go"), fxAssistantText("a1", "Round 2 saved.\nNEED: may I merge?")})
-	if ClassifyTurnTier(q, "waiting", nil) != TurnTierUrgent {
-		t.Fatal("question must be urgent")
-	}
-	d := classifyTranscriptTail([]string{fxHuman("u1", "go"), fxAssistantText("a1", "Done.\n===AGENTDECK_DONE=== status=ok summary=x")})
-	if ClassifyTurnTier(d, "waiting", nil) != TurnTierUrgent {
-		t.Fatal("sentinel must be urgent")
-	}
-	e := classifyTranscriptTail([]string{fxHuman("u1", "go"), fxAssistantText("a1", "Login expired · Please run /login")})
-	if ClassifyTurnTier(e, "error", nil) != TurnTierUrgent {
-		t.Fatal("error status must be urgent")
+	// Every stop wakes the parent, a silent one too (stop.go).
+	if got := ClassifyTurnTier(f, "waiting", nil); got != TurnTierUrgent {
+		t.Fatalf("tier = %q, want urgent", got)
 	}
 }
 
 func TestClassifyTranscriptTail_QuestionAndSentinelAreUrgent(t *testing.T) {
 	q := classifyTranscriptTail([]string{fxTaskNotification("u1"), fxAssistantText("a1", "Lane B needs a ruling.\nNEED: merge or hold?")})
-	if !q.Question || ClassifyTurnTier(q, "waiting", nil) != TurnTierUrgent {
+	if len(AsksIn(q.Text)) != 1 || ClassifyTurnTier(q, "waiting", nil) != TurnTierUrgent {
 		t.Fatalf("question turn must be urgent: %+v", q)
 	}
 	d := classifyTranscriptTail([]string{fxTaskNotification("u1"), fxAssistantText("a1", "All done.\n===AGENTDECK_DONE=== status=ok summary=board at zero")})
@@ -165,12 +120,6 @@ func TestClassifyTranscriptTail_QuestionAndSentinelAreUrgent(t *testing.T) {
 	}
 	if ClassifyTurnTier(d, "waiting", nil) != TurnTierUrgent {
 		t.Fatal("sentinel turn must be urgent")
-	}
-	// A background turn whose text merely contains a question mark mid-text
-	// but ends with a statement is info.
-	m := classifyTranscriptTail([]string{fxTaskNotification("u1"), fxAssistantText("a1", "Was it flaky? Re-ran, green now.")})
-	if m.Question {
-		t.Fatalf("mid-text ? is not a question: %+v", m)
 	}
 }
 
@@ -199,8 +148,8 @@ func TestClassifyTurnTier_NoiseOnUnchangedTextAndClass(t *testing.T) {
 		t.Fatalf("flip into error is never noise: tier = %q", got)
 	}
 	changed := classifyTranscriptTail([]string{fxTaskNotification("u1"), fxAssistantText("a2", "new text")})
-	if got := ClassifyTurnTier(changed, "waiting", prev); got != TurnTierInfo {
-		t.Fatalf("new text after a background turn: tier = %q, want info", got)
+	if got := ClassifyTurnTier(changed, "waiting", prev); got != TurnTierUrgent {
+		t.Fatalf("new text after a background turn: tier = %q, want urgent", got)
 	}
 	// A new sentinel on otherwise identical text is urgent, not noise.
 	done := classifyTranscriptTail([]string{fxTaskNotification("u1"), fxAssistantText("a3", "same text\n===AGENTDECK_DONE=== status=ok summary=x")})
@@ -232,34 +181,6 @@ func TestClassifyTrigger_PrefixFallbacksAndEnvelope(t *testing.T) {
 	}
 }
 
-func TestTextAsksParent_TolerantForms(t *testing.T) {
-	yes := []string{
-		"**NEED:** a ruling on the budget",
-		"- NEED: merge or hold",
-		"> QUESTION: which port",
-		"Which port should the API use?\nThanks.",
-		"Should I open 8080 too?)",
-		"**Do you want the digest daily?**",
-		"ask: proceed with the freeze",
-	}
-	no := []string{
-		"All 42 tests pass.",
-		"Was it flaky? Re-ran, green now.\nMerged.\nDone.",
-		"The need: field is documented.",
-		"Round 2 report saved, waiting for Docker.",
-	}
-	for _, s := range yes {
-		if !textAsksParent(s) {
-			t.Errorf("must read as a question: %q", s)
-		}
-	}
-	for _, s := range no {
-		if textAsksParent(s) {
-			t.Errorf("must not read as a question: %q", s)
-		}
-	}
-}
-
 func TestCapTurnText(t *testing.T) {
 	long := strings.Repeat("é", 400) // 800 bytes
 	got := CapTurnText(long, 100)
@@ -279,7 +200,7 @@ func TestInboxConfig_Defaults(t *testing.T) {
 	if !c.WakesFor(TurnTierUrgent) || c.WakesFor(TurnTierInfo) || !c.WakesFor("") {
 		t.Fatal("default wake_on is urgent (and legacy untiered records)")
 	}
-	if c.GetMaxTextBytes() != DefaultTurnTextBytes || c.GetInfoDigestMinutes() != 15 || !c.GetQuestionWakes() || c.GetJournalKeep() != DefaultTurnJournalKeep {
+	if c.GetMaxTextBytes() != DefaultTurnTextBytes || c.GetInfoDigestMinutes() != 15 || c.GetJournalKeep() != DefaultTurnJournalKeep {
 		t.Fatalf("defaults: %+v", c)
 	}
 	c.WakeOn = []string{"urgent", "info"}

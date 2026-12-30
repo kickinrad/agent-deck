@@ -11,10 +11,22 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/mattn/go-runewidth"
+
+	"github.com/asheshgoplani/agent-deck/internal/session"
 )
+
+// maxDetailWidth bounds the session words shown in a reason.
+const maxDetailWidth = 120
 
 // DefaultTimeout is the per-host time budget.
 const DefaultTimeout = 3 * time.Second
+
+// NeedsOwner reports a row the owner has to answer: it asks or is blocked,
+// and reports to no other session. Its status does not matter: an ask counts
+// while the session works on.
+func (r Row) NeedsOwner() bool { return !r.Archived && r.Stop.NeedsOwner(r.ReportTargetID) }
 
 // Row is the part of a `list --json` row this package reads.
 type Row struct {
@@ -24,12 +36,14 @@ type Row struct {
 	Profile        string `json:"profile"`
 	Status         string `json:"status"`
 	Substate       string `json:"substate"`
-	SubstateDetail string `json:"substate_detail"`
 	LastActivityAt string `json:"last_activity_at"` // not used for ordering
-	// WaitingSince is when the session began waiting, when the host says so.
-	WaitingSince string `json:"waiting_since"`
-	CreatedAt    string `json:"created_at"`
-	Archived     bool   `json:"archived"`
+	CreatedAt      string `json:"created_at"`
+	Archived       bool   `json:"archived"`
+	// Stop is why the session stopped, as its host stored it, and
+	// ReportTargetID whom its stops go to ("": the owner). A host too old to
+	// send them has nothing on the list.
+	Stop           *session.Stop `json:"stop,omitempty"`
+	ReportTargetID string        `json:"report_target_id,omitempty"`
 	// ConductorName is set for a conductor session (from its conductor
 	// flag, so a renamed conductor keeps it); "" for every other session
 	// and from a host too old to send it.
@@ -53,7 +67,7 @@ type Options struct {
 	Now     func() time.Time
 }
 
-// Session is one waiting session (desk contract section 5).
+// Session is one session that waits for the owner (desk contract section 5).
 type Session struct {
 	ID             string `json:"id"`
 	Title          string `json:"title"`
@@ -83,38 +97,27 @@ type Result struct {
 	Errors   []HostError `json:"errors"`
 }
 
-// Reason is the one-line human reason for a waiting session, from the
-// substate and its free-text detail (detail is only shown for the limit and
-// blocked substates).
-func Reason(substate, detail string) string {
-	detail = cleanDetail(detail)
-	withDetail := func(base string) string {
-		if detail == "" {
-			return base
+// Reason is the one-line human reason of a stop that needs an answer, in the
+// session's own words. It reads as a clause about the session ("it asks ...").
+func Reason(stop *session.Stop) string {
+	verb, words, more := "is blocked", stop.Text, 0
+	if stop.Reason == session.StopAsking {
+		verb, words = "asks a question", ""
+		if len(stop.Asks) > 0 {
+			verb, words, more = "asks", stop.Asks[0].Text, len(stop.Asks)-1
 		}
-		return base + " (" + detail + ")"
 	}
-	switch substate {
-	case "interactive-menu":
-		return "asks a question"
-	case "idle-at-empty-prompt":
-		return "finished, waiting for your next message"
-	case "auth-401":
-		return "needs you to log in"
-	case "usage-limit":
-		return withDetail("hit a usage limit")
-	case "model-limit":
-		return withDetail("hit a model limit")
-	case "model-unavailable":
-		return "model unavailable"
-	case "account-blocked":
-		return withDetail("account blocked")
-	case "unknown-exit", "process-exited":
-		return "process exited"
+	if words = cleanDetail(words); words != "" {
+		verb += ": " + words
 	}
-	return "waiting for you"
+	if more > 0 {
+		verb += fmt.Sprintf(" (and %d more)", more)
+	}
+	return verb
 }
 
+// cleanDetail makes a session's words safe for one terminal or spoken line:
+// no control characters, at most maxDetailWidth columns.
 func cleanDetail(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -126,11 +129,7 @@ func cleanDetail(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	out := strings.TrimSpace(b.String())
-	if rs := []rune(out); len(rs) > 80 {
-		out = string(rs[:80])
-	}
-	return out
+	return runewidth.Truncate(strings.TrimSpace(b.String()), maxDetailWidth, "…")
 }
 
 type fetched struct {
@@ -194,7 +193,7 @@ func Collect(ctx context.Context, opts Options) Result {
 			continue
 		}
 		for _, r := range f.rows {
-			if r.Status != "waiting" || r.Archived {
+			if !r.NeedsOwner() {
 				continue
 			}
 			profile := r.Profile
@@ -207,15 +206,12 @@ func Collect(ctx context.Context, opts Options) Result {
 			}
 			seen[key] = true
 			s := Session{ID: r.ID, Title: r.Title, Group: r.Group, Profile: profile, Host: src.Host,
-				Status: "waiting", Substate: r.Substate, Reason: Reason(r.Substate, r.SubstateDetail),
+				Status: r.Status, Substate: r.Substate, Reason: Reason(r.Stop),
 				ConductorName: r.ConductorName}
-			// Only an explicit waiting_since counts (`list --json` writes it
-			// from state.db's status-change stamp). last_activity_at can be
-			// the creation time, which would give a wrong wait and order. A
-			// time in the future (a skewed or hostile remote clock) is
+			// A time in the future (a skewed or hostile remote clock) is
 			// unknown, so it can never sort a session first.
-			if t, ok := parseTime(r.WaitingSince); ok && !t.After(now().Add(time.Minute)) {
-				s.Since = r.WaitingSince
+			if t := r.Stop.At; !t.IsZero() && !t.After(now().Add(time.Minute)) {
+				s.Since = t.UTC().Format(time.RFC3339)
 				if w := int64(now().Sub(t) / time.Second); w > 0 {
 					s.WaitingSeconds = w
 				}
@@ -238,14 +234,6 @@ func Collect(ctx context.Context, opts Options) Result {
 	})
 	res.Count = len(res.Sessions)
 	return res
-}
-
-func parseTime(s string) (time.Time, bool) {
-	if s == "" {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339Nano, s)
-	return t, err == nil
 }
 
 // Line is the plain-text line for a session: "title [host]: reason, waiting 2m".

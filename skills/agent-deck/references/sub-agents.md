@@ -70,7 +70,7 @@ Files to read first:
 
 ### Completion sentinel (trustworthy "worker finished" signal, #1186)
 
-A worker's `Stop` hook fires at the end of *every* turn, so "waiting" never means "done" — the conductor would otherwise have to poll RESULTS files / `gh pr` / `session output` to know a task actually finished. Instead, instruct every worker to **assert completion** by ending its final turn with a single machine-greppable line:
+A worker's `Stop` hook fires at the end of *every* turn, so "waiting" never means "done" — the conductor would otherwise have to poll RESULTS files / `gh pr` / `session output` to know a task actually finished. Instead, every worker **asserts completion** by ending its final turn with a single machine-greppable line:
 
 ```
 ===AGENTDECK_DONE=== status=<ok|fail> summary=<one line to end of line>
@@ -84,19 +84,14 @@ agent-deck detects this on the `Stop` edge (scanning the transcript tail) and em
 
 instead of the generic `[EVENT] … is waiting`. This is by-construction: completion is asserted by the only party that knows (the worker), not inferred from terminal cosmetics.
 
-**Bake this line into every worker prompt's final instruction:**
-
-```
-## Final step — assert completion
-When the task is fully done, print exactly this as the last line of your final message:
-  ===AGENTDECK_DONE=== status=ok summary=<what you accomplished, one line>
-Use status=fail if you could not complete it; put the blocker in the summary.
-```
+**Leave the instruction out of your worker prompts.** The identity block teaches the line to every session that gets one, and `launch` adds it to the first message of a Claude child that gets none.
 
 Notes:
 - Fires once per distinct completion (idempotent per task): re-reading the same sentinel across polls — or repeating an identical sentinel on a later `Stop` — does not re-emit. A genuinely new completion (different summary) emits again.
 - Absent on ordinary mid-task `Stop` edges, so existing `waiting` behavior is unchanged.
 - Malformed sentinel lines (missing/invalid `status`) are ignored, not guessed at.
+- **Don't scrape a pane for the sentinel.** A session on the alternate screen (Codex, Claude Code's fullscreen TUI) keeps no tmux scrollback, so a done line that scrolled off is gone. The notify-daemon records every session's completion, with or without a parent: read it with `agent-deck session show <id> --json` (`done_status`, `done_summary`, `done_at`) or block on it with `agent-deck session wait <id>... [--since now|any|<rfc3339>] [--timeout 1h] [--json]` (exit 0 all ok, 4 one or more `status=fail`, 5 a session stayed error/stopped or was removed for 10s with no new completion, 6 timeout). `--since now` (the default, to the second) ignores a completion recorded before the wait started, so take the time before you launch or send and pass it. A later turn that repeats the same done line counts at its own time. Both read the done line from the ledger, which needs a running `notify-daemon`.
+- The marker counts only at the **start of its own line** (leading spaces are fine). A marker after other text, inside quotes or backticks, or inside a fenced code block is a quote, not this session's done (#3338), so a coordinator can relay a worker's record verbatim without asserting its own completion. Close every code fence you open: a sentinel after an unclosed fence is inside it and does not count.
 
 ## Consult Another Agent (Codex, Gemini)
 

@@ -4,25 +4,23 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/asheshgoplani/agent-deck/internal/needsme"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
-// GET /api/conductor/status is the web view of `agent-deck conductor status`
-// plus the profile's needs-me list: every conductor configured for the
-// server's profile with its live session state and heartbeat settings, the
-// bridge and transition-notifier daemons, and the sessions waiting on the
-// owner. Session state comes from the menu snapshot (with the hook overlay),
-// so it matches the session list and the command center.
+// GET /api/conductor/status is the web view of `agent-deck conductor status`:
+// every conductor configured for the server's profile with its live session
+// state and heartbeat settings, and the bridge and transition-notifier
+// daemons. Session state comes from the menu snapshot (with the hook overlay),
+// so it matches the session list and the command center. The sessions waiting
+// on the owner are the command center's list, not repeated here.
 
 // ConductorStatusResponse is the /api/conductor/status body.
 type ConductorStatusResponse struct {
-	Profile         string             `json:"profile"`
-	GeneratedAt     string             `json:"generatedAt"`
-	BridgeRunning   bool               `json:"bridgeRunning"`
-	NotifierRunning bool               `json:"notifierRunning"`
-	Conductors      []ConductorStatus  `json:"conductors"`
-	NeedsMe         []ConductorNeedsMe `json:"needsMe"`
+	Profile         string            `json:"profile"`
+	GeneratedAt     string            `json:"generatedAt"`
+	BridgeRunning   bool              `json:"bridgeRunning"`
+	NotifierRunning bool              `json:"notifierRunning"`
+	Conductors      []ConductorStatus `json:"conductors"`
 }
 
 // ConductorStatus is one configured conductor.
@@ -50,17 +48,6 @@ type ConductorHeartbeat struct {
 	// DaemonStale: the installed timer runs a heartbeat script other than
 	// this conductor's (re-run conductor setup to fix).
 	DaemonStale bool `json:"daemonStale,omitempty"`
-}
-
-// ConductorNeedsMe is one session waiting on the owner, with the same reason
-// line `agent-deck needs-me` prints.
-type ConductorNeedsMe struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	Group         string `json:"group,omitempty"`
-	Substate      string `json:"substate,omitempty"`
-	Reason        string `json:"reason"`
-	ConductorName string `json:"conductorName,omitempty"`
 }
 
 // conductorProbe reads the host state the endpoint reports. Each field is
@@ -127,12 +114,11 @@ func (s *Server) loadConductorStatus(probe conductorProbe) (*ConductorStatusResp
 }
 
 // buildConductorStatus joins the configured conductors with their sessions in
-// the menu and collects the waiting sessions. menu may be nil.
+// the menu. menu may be nil.
 func buildConductorStatus(menu *MenuSnapshot, metas []session.ConductorMeta, globalInterval int, daemonStale func(string) bool) *ConductorStatusResponse {
 	resp := &ConductorStatusResponse{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Conductors:  make([]ConductorStatus, 0, len(metas)),
-		NeedsMe:     []ConductorNeedsMe{},
 	}
 
 	byConductor := map[string]*MenuSession{}
@@ -145,16 +131,6 @@ func buildConductorStatus(menu *MenuSnapshot, metas []session.ConductorMeta, glo
 			name := menuConductorName(ms)
 			if name != "" && byConductor[name] == nil {
 				byConductor[name] = ms
-			}
-			if ms.Status == session.StatusWaiting {
-				resp.NeedsMe = append(resp.NeedsMe, ConductorNeedsMe{
-					ID:            ms.ID,
-					Title:         ms.Title,
-					Group:         ms.GroupPath,
-					Substate:      ms.Substate,
-					Reason:        needsme.Reason(ms.Substate, ms.SubstateDetail),
-					ConductorName: name,
-				})
 			}
 		}
 	}

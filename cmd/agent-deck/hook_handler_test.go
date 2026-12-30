@@ -270,7 +270,7 @@ func TestWriteHookStatus_StopDoesNotClearStickySession(t *testing.T) {
 func TestWriteHookStatus_PreservesNativeSessionStartSource(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
-	writeHookStatusWithSource("inst-clear", "waiting", "sess-clear", "SessionStart", "clear", "/tmp/project")
+	writeHookStatusFull("inst-clear", "waiting", "sess-clear", "SessionStart", "clear", "/tmp/project", "", "", doneScanResult{}, time.Time{}, piRunInfo{}, "", "")
 	data, err := os.ReadFile(filepath.Join(getHooksDir(), "inst-clear.json"))
 	if err != nil {
 		t.Fatal(err)

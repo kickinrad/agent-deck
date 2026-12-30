@@ -1,7 +1,6 @@
 package session
 
 import (
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -138,24 +137,32 @@ func UntrackedTmuxSessions(instances []*Instance) ([]UntrackedTmuxSession, error
 	return untracked, nil
 }
 
-// GroupByProject groups sessions by their parent project directory
-func GroupByProject(instances []*Instance) map[string][]*Instance {
-	groups := make(map[string][]*Instance)
-
-	for _, inst := range instances {
-		// Extract parent directory name
-		projectName := extractProjectName(inst.ProjectPath)
-		groups[projectName] = append(groups[projectName], inst)
-	}
-
-	return groups
-}
-
 // FilterByQuery filters sessions by title, project path, tool, or status.
 // Text matches substrings with a query-length-dependent Levenshtein tolerance:
 // zero edits for 1–3 characters, one for 4–5, and two for longer queries.
 // Supports status filters: "waiting", "running", "idle", "error"
 func FilterByQuery(instances []*Instance, query string) []*Instance {
+	return FilterByQueryFields(instances, query, func(inst *Instance) SearchFields {
+		return SearchFields{Title: inst.Title, ProjectPath: inst.ProjectPath, Tool: inst.Tool, Status: inst.Status}
+	})
+}
+
+// SearchFields are the values FilterByQueryFields matches a session on: the
+// stored title, project path and launch tool, and the status.
+type SearchFields struct {
+	Title       string
+	ProjectPath string
+	Tool        string
+	Status      Status
+}
+
+// FilterByQueryFields is FilterByQuery with the matched values supplied by
+// fields instead of read from each Instance, for a caller that shares the
+// instances with goroutines editing them (the TUI, whose sessions a web PATCH
+// renames): fields returns a copy taken under the session's lock or from a
+// published snapshot. The returned slice holds the given instances,
+// unchanged; fields is called at most once per instance.
+func FilterByQueryFields(instances []*Instance, query string, fields func(*Instance) SearchFields) []*Instance {
 	if query == "" {
 		return instances
 	}
@@ -175,7 +182,13 @@ func FilterByQuery(instances []*Instance, query string) []*Instance {
 	// overlay and tui-reference.md write the words as "/waiting": the search
 	// box is opened with "/", so a second, typed slash is accepted too.
 	if status, ok := statusFilters[strings.TrimPrefix(query, "/")]; ok {
-		return filterByStatus(instances, status)
+		filtered := make([]*Instance, 0)
+		for _, inst := range instances {
+			if fields(inst).Status == status {
+				filtered = append(filtered, inst)
+			}
+		}
+		return filtered
 	}
 
 	// Local fuzzy search on title, path, tool. Results are ranked by edit
@@ -190,7 +203,8 @@ func FilterByQuery(instances []*Instance, query string) []*Instance {
 
 	for _, inst := range instances {
 		best := -1
-		for _, field := range []string{inst.Title, inst.ProjectPath, inst.Tool} {
+		f := fields(inst)
+		for _, field := range []string{f.Title, f.ProjectPath, f.Tool} {
 			if d, ok := localQueryDistance(field, query); ok && (best < 0 || d < best) {
 				best = d
 			}
@@ -207,17 +221,6 @@ func FilterByQuery(instances []*Instance, query string) []*Instance {
 		filtered[i] = m.inst
 	}
 	return filtered
-}
-
-// matchesLocalQuery compares a normalized query with any substring of text.
-// A zero-cost start at each text position preserves substring search while
-// allowing up to two insertions, deletions, or substitutions for longer queries.
-// Short queries use a smaller tolerance to avoid matching nearly every session.
-// Work on runes so non-ASCII characters count as single edits, not multiple
-// UTF-8 bytes.
-func matchesLocalQuery(text, query string) bool {
-	_, ok := localQueryDistance(text, query)
-	return ok
 }
 
 // localQueryDistance returns the smallest edit distance between query and any
@@ -265,17 +268,6 @@ func localQueryDistance(text, query string) (int, bool) {
 	return 0, false
 }
 
-// filterByStatus returns only instances with the specified status
-func filterByStatus(instances []*Instance, status Status) []*Instance {
-	filtered := make([]*Instance, 0)
-	for _, inst := range instances {
-		if inst.Status == status {
-			filtered = append(filtered, inst)
-		}
-	}
-	return filtered
-}
-
 // detectToolFromName tries to detect tool type from session name
 func detectToolFromName(name string) string {
 	nameLower := strings.ToLower(name)
@@ -296,29 +288,23 @@ func detectToolFromName(name string) string {
 	return "shell"
 }
 
-// extractProjectName extracts the parent directory name from a path
-func extractProjectName(projectPath string) string {
-	// Clean the path and split into parts
-	cleanPath := filepath.Clean(projectPath)
-	parts := strings.Split(cleanPath, string(filepath.Separator))
-
-	// Filter out empty parts
-	var filteredParts []string
-	for _, part := range parts {
-		if part != "" {
-			filteredParts = append(filteredParts, part)
+// ImportableTmuxSessions lists the live tmux sessions on the default socket
+// that another agent-deck profile does not own: the candidates `agent-deck
+// discover` offers for import. Unlike DiscoverExistingTmuxSessions it only
+// reads: it never sets a tmux option and builds no Instance. Filtering out
+// the sessions this profile already tracks is the caller's.
+func ImportableTmuxSessions(profile string) ([]*tmux.Session, error) {
+	tmuxSessions, err := tmux.DiscoverAllTmuxSessions()
+	if err != nil {
+		return nil, err
+	}
+	var out []*tmux.Session
+	for _, sess := range tmuxSessions {
+		foreign, err := tmuxOwnedByOtherProfile(sess, profile)
+		if err != nil || foreign {
+			continue
 		}
+		out = append(out, sess)
 	}
-
-	// For /home/user/projects/devops, we want "projects" (second-to-last)
-	if len(filteredParts) >= 2 {
-		return filteredParts[len(filteredParts)-2]
-	}
-
-	// Fallback to the last part
-	if len(filteredParts) > 0 {
-		return filteredParts[len(filteredParts)-1]
-	}
-
-	return "unknown"
+	return out, nil
 }

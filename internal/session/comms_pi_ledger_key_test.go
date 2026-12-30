@@ -83,14 +83,7 @@ func TestLedgerConsumer_APiRunTheInboxShowedFirstKeepsItsText(t *testing.T) {
 			if path == "prompt" {
 				dl, _ = LedgerPromptContext(f.parent.ID, "hi", "", f.parent.Tool == "pi")
 			} else {
-				// Fork issue #16: Stop blocks only for a completion or a terminal
-				// child, so this plain edge stays queued for the next prompt.
 				dl, _ = LedgerStopDecision(f.parent.ID, false)
-				if dl.Text != "" || !InboxHasPending(f.parent.ID) {
-					t.Fatalf("a plain edge must stay queued past Stop: %q", dl.Text)
-				}
-				dl.Done(false)
-				dl, _ = LedgerPromptContext(f.parent.ID, "hi", "", f.parent.Tool == "pi")
 			}
 			if !strings.Contains(dl.Text, f.child.Title) {
 				t.Fatalf("the inbox shows the run the ledger does not hold yet: %q", dl.Text)
@@ -173,7 +166,7 @@ func TestLedgerConsumer_AnErroredPiRunIsTheInboxErrorOnce(t *testing.T) {
 		t.Fatalf("an errored run is no ledger turn: %+v", turns)
 	}
 	dl, _ := LedgerPromptContext(f.parent.ID, "hi", "", f.parent.Tool == "pi")
-	if n := strings.Count(dl.Text, f.child.Title); n != 1 || !strings.Contains(dl.Text, "error") {
+	if n := strings.Count(dl.Text, f.child.Title); n != 1 || !strings.Contains(dl.Text, "failed") {
 		t.Fatalf("the error once, from the inbox: %q", dl.Text)
 	}
 	dl.Done(true)

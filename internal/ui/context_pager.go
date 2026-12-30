@@ -11,6 +11,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/ctxtext"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 // ContextPager is the full-screen, read-only overlay over one session's
@@ -1538,6 +1539,11 @@ func (p *ContextPager) View() string {
 	headStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorText)
 	badStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorError)
 	selStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorText).Background(ColorBorder)
+	if paletteIsLight() {
+		// Text on Border is about 3.9:1 in the light palette. Inverting text
+		// and background keeps the dark selection bar at about 7.6:1.
+		selStyle = lipgloss.NewStyle().Bold(true).Foreground(ColorBg).Background(ColorText)
+	}
 
 	var b strings.Builder
 
@@ -1638,18 +1644,18 @@ func (p *ContextPager) View() string {
 // window, with the window's source, because a denominator with no provenance
 // turns an honest numerator into a misleading percentage.
 func (p *ContextPager) headerIdentity() string {
-	name := contextOrDefault(p.title, contextOrDefault(p.sessionID, "session"))
+	name := termtext.CleanField(contextOrDefault(p.title, contextOrDefault(p.sessionID, "session")))
 	parts := []string{name}
 	if p.report != nil {
 		rep := p.report
-		parts = append(parts, contextOrDefault(rep.Harness, p.tool))
+		parts = append(parts, termtext.CleanField(contextOrDefault(rep.Harness, p.tool)))
 		if adapter := strings.TrimSpace(rep.Adapter); adapter != "" && adapter != rep.Harness {
 			parts = append(parts, "adapter "+adapter)
 		}
 		parts = append(parts, contextOrDefault(rep.Model, "model not recorded"))
 		parts = append(parts, "window "+contextWindowLine(rep.Window))
 	} else if strings.TrimSpace(p.tool) != "" {
-		parts = append(parts, p.tool)
+		parts = append(parts, termtext.CleanField(p.tool))
 	}
 	return strings.Join(parts, " · ")
 }

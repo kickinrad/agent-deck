@@ -74,9 +74,9 @@ func assertHeldSendAnswered(t *testing.T, f *pr5Fixture, senderID, text string) 
 		t.Fatalf("sender must be woken exactly once, got %d", f.woken[senderID])
 	}
 	parentRecs := childRecords(t, f)
-	if len(parentRecs) != 1 || parentRecs[0].Trigger != TurnTriggerTask || parentRecs[0].Tier != TurnTierInfo ||
+	if len(parentRecs) != 1 || parentRecs[0].Trigger != TurnTriggerTask || parentRecs[0].Tier != TurnTierUrgent ||
 		parentRecs[0].TargetKind != "parent" {
-		t.Fatalf("parent must keep exactly its single task/info record: %+v", parentRecs)
+		t.Fatalf("parent must keep exactly its single task record: %+v", parentRecs)
 	}
 	if _, err := os.Stat(heldSendPath(f.child.ID)); !os.IsNotExist(err) {
 		t.Fatalf("held send record must be cleared once answered (stat err %v)", err)

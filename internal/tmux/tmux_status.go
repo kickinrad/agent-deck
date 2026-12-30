@@ -34,6 +34,7 @@ func (s *Session) AcknowledgeWithSnapshot() {
 
 	// Set acknowledged state immediately without capturing
 	s.stateTracker.acknowledged = true
+	s.bumpAckPaneLocked()
 	s.stateTracker.acknowledgedAt = time.Now() // Set grace period start
 	s.lastStableStatus = "idle"
 
@@ -69,6 +70,9 @@ func (s *Session) GetStatus() (string, error) {
 	finish := logging.TraceOp(perfLog, "get_status", 100*time.Millisecond,
 		slog.String("session", s.TmuxName()))
 	defer finish()
+
+	// Taken before any early return so a pending capture only ever applies to the next poll.
+	captureDue := s.statusCaptureDue.Swap(false)
 
 	shortName := s.DisplayName
 	if len(shortName) > 12 {
@@ -151,30 +155,36 @@ func (s *Session) GetStatus() (string, error) {
 			s.ensureStateTrackerLocked()
 			s.stateTracker.lastChangeTime = time.Now()
 			s.stateTracker.realActivityConfirmed = true
-			s.stateTracker.acknowledged = false
+			s.clearAcknowledgedLocked()
 			s.resetPromptNoBusyHoldLocked()
 			s.stateTracker.spinnerTracker.MarkBusy()
 			s.lastStableStatus = "active"
 			s.startupAt = time.Time{}
 			s.mu.Unlock()
-			statusLog.Debug("title_working", slog.String("session", shortName), slog.String("title", paneInfo.Title))
+			logging.Aggregate(logging.CompStatus, "title_working")
 			return "active", nil
 
 		case TitleStateDone:
 			// Done marker, Claude still alive. Fall through to existing detection
 			// for waiting vs idle (prompt detection + acknowledgment logic).
-			statusLog.Debug("title_done_fallthrough", slog.String("session", shortName))
+			logging.Aggregate(logging.CompStatus, "title_done_fallthrough")
 
 		default:
 			// Unknown title (non-Claude tools). Fall through to full detection.
 		}
 	}
 
+	capture := s.CapturePane
+	if captureDue {
+		// A capture that read the pane before the send can still publish its frame to the cache, so ask tmux directly.
+		capture = s.CapturePaneFresh
+	}
+
 	// Get current activity timestamp (fast: ~4ms)
 	currentTS, err := s.GetWindowActivity()
 	if err != nil {
 		// Fallback to content-hash based detection
-		return s.getStatusFallback()
+		return s.getStatusFallback(capture)
 	}
 
 	s.mu.Lock()
@@ -182,7 +192,7 @@ func (s *Session) GetStatus() (string, error) {
 
 	// Skip expensive busy indicator check if no activity change and not in active state
 	// This is the key optimization: only call CapturePane() when activity detected
-	needsBusyCheck := false
+	needsBusyCheck := captureDue
 	if s.stateTracker != nil {
 		// Check busy indicator if:
 		// Check busy indicator if:
@@ -201,7 +211,7 @@ func (s *Session) GetStatus() (string, error) {
 	if needsBusyCheck {
 		// Release lock for slow CapturePane operation
 		s.mu.Unlock()
-		rawContent, err := s.CapturePane()
+		rawContent, err := capture()
 		s.mu.Lock()
 
 		// Strip ANSI escape sequences for pattern matching.
@@ -277,19 +287,7 @@ func (s *Session) GetStatus() (string, error) {
 
 			// Check for explicit busy indicator (spinner, "ctrl+c to interrupt")
 			isExplicitlyBusy := s.hasBusyIndicator(content)
-			// Debug: show last line of content for this session
-			lines := strings.Split(content, "\n")
-			lastLine := ""
-			for i := len(lines) - 1; i >= 0; i-- {
-				if strings.TrimSpace(lines[i]) != "" {
-					lastLine = lines[i]
-					if len(lastLine) > 60 {
-						lastLine = lastLine[:60] + "..."
-					}
-					break
-				}
-			}
-			statusLog.Debug("needs_busy_check", slog.String("session", shortName), slog.Bool("busy", isExplicitlyBusy), slog.String("last_line", lastLine))
+			logging.Aggregate(logging.CompStatus, "needs_busy_check")
 
 			// Check for prompt indicators (AskUserQuestion, permission dialogs, etc.)
 			// BUSY indicator is AUTHORITATIVE: if spinner is active (or in grace period),
@@ -299,12 +297,12 @@ func (s *Session) GetStatus() (string, error) {
 			if isExplicitlyBusy {
 				s.stateTracker.lastChangeTime = time.Now()
 				s.stateTracker.realActivityConfirmed = true
-				s.stateTracker.acknowledged = false
+				s.clearAcknowledgedLocked()
 				s.resetPromptNoBusyHoldLocked()
 				s.stateTracker.lastActivityTimestamp = currentTS
 				s.lastStableStatus = "active"
 				s.startupAt = time.Time{}
-				statusLog.Debug("busy_indicator_active", slog.String("session", shortName))
+				logging.Aggregate(logging.CompStatus, "busy_indicator_active")
 				return "active", nil
 			}
 
@@ -337,13 +335,16 @@ func (s *Session) GetStatus() (string, error) {
 			// Not busy. Check for prompt indicators to distinguish YELLOW vs fall-through.
 			hasPrompt := s.hasPromptIndicator(content)
 			if hasPrompt {
+				// Record the observed activity timestamp so subsequent polls with
+				// unchanged window_activity skip redundant CapturePane calls.
+				s.stateTracker.lastActivityTimestamp = currentTS
 				// Respect acknowledgment: if user already acknowledged (e.g. by attaching),
 				// keep idle status. The prompt is still visible but the user is looking at it.
 				if s.stateTracker.acknowledged {
 					s.resetPromptNoBusyHoldLocked()
 					s.lastStableStatus = "idle"
 					s.startupAt = time.Time{}
-					statusLog.Debug("prompt_detected_idle", slog.String("session", shortName))
+					logging.Aggregate(logging.CompStatus, "prompt_detected_idle")
 					return "idle", nil
 				}
 				if s.shouldHoldActiveOnPromptLocked() {
@@ -359,7 +360,7 @@ func (s *Session) GetStatus() (string, error) {
 				}
 				s.lastStableStatus = "waiting"
 				s.startupAt = time.Time{}
-				statusLog.Debug("prompt_detected_waiting", slog.String("session", shortName))
+				logging.Aggregate(logging.CompStatus, "prompt_detected_waiting")
 				return "waiting", nil
 			}
 
@@ -446,7 +447,7 @@ func (s *Session) GetStatus() (string, error) {
 			if s.stateTracker.activityChangeCount >= 2 {
 				// Gate the spike: confirm with content check before setting GREEN
 				s.mu.Unlock()
-				content, captureErr := s.CapturePane()
+				content, captureErr := capture()
 				s.mu.Lock()
 				if captureErr == nil {
 					content = s.prepareFrame(StripANSI(content))
@@ -460,7 +461,7 @@ func (s *Session) GetStatus() (string, error) {
 					if isExplicitlyBusy {
 						s.stateTracker.lastChangeTime = now
 						s.stateTracker.realActivityConfirmed = true
-						s.stateTracker.acknowledged = false
+						s.clearAcknowledgedLocked()
 						s.resetPromptNoBusyHoldLocked()
 						s.stateTracker.activityCheckStart = time.Time{} // Reset window
 						s.stateTracker.activityChangeCount = 0
@@ -665,9 +666,34 @@ func (s *Session) GetStatus() (string, error) {
 	return "waiting", nil
 }
 
+// SampleBusyForTransfer requires a fresh frame of the managed agent's pane.
+// Unlike status polling, it must never turn a failed read into cached waiting
+// evidence. An unrecognized frame requires confirmation before stopping, too.
+func (s *Session) SampleBusyForTransfer() (bool, error) {
+	raw, err := s.CapturePrimaryPaneFresh()
+	if err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	content := s.prepareFrame(StripANSI(raw))
+	if s.hasErrorBannerIndicator(content) {
+		return false, nil
+	}
+	if s.hasBusyIndicator(content) {
+		return true, nil
+	}
+	if s.isClaudeTool() && !s.lastBackgroundBlocked &&
+		(s.lastBackgroundWork.PaneProven().Running() || claudeBackgroundWorkPending(content)) {
+		return true, nil
+	}
+	tool := inferToolFromSessionFields(s.detectedTool, s.customToolName, s.launchCommand())
+	return !s.hasPromptIndicator(content) && !(tool == "codex" && CodexPaneAtComposer(raw)), nil
+}
+
 // getStatusFallback uses content-hash based detection as fallback
 // when activity timestamp detection fails
-func (s *Session) getStatusFallback() (string, error) {
+func (s *Session) getStatusFallback(capture func() (string, error)) (string, error) {
 	// Once-per-session WARN landmark; closes logging-review G8.
 	s.recordHashFallbackUsed()
 
@@ -676,7 +702,7 @@ func (s *Session) getStatusFallback() (string, error) {
 		shortName = shortName[:12]
 	}
 
-	rawContent, err := s.CapturePane()
+	rawContent, err := capture()
 	if err != nil {
 		if errors.Is(err, ErrCaptureTimeout) {
 			// Timeout: preserve previous state instead of going inactive
@@ -712,7 +738,7 @@ func (s *Session) getStatusFallback() (string, error) {
 		s.ensureStateTrackerLocked()
 		s.stateTracker.lastChangeTime = time.Now()
 		s.stateTracker.realActivityConfirmed = true
-		s.stateTracker.acknowledged = false
+		s.clearAcknowledgedLocked()
 		s.resetPromptNoBusyHoldLocked()
 		s.lastStableStatus = "active"
 		s.startupAt = time.Time{}
@@ -761,7 +787,7 @@ func (s *Session) getStatusFallback() (string, error) {
 			return "active", nil
 		}
 		s.resetPromptNoBusyHoldLocked()
-		s.stateTracker.acknowledged = false
+		s.clearAcknowledgedLocked()
 		if s.lastStableStatus != "waiting" {
 			s.stateTracker.waitingSince = time.Now()
 		}
@@ -858,6 +884,7 @@ func (s *Session) Acknowledge() {
 
 	s.ensureStateTrackerLocked()
 	s.stateTracker.acknowledged = true
+	s.bumpAckPaneLocked()
 	s.resetPromptNoBusyHoldLocked()
 	s.lastStableStatus = "idle"
 }
@@ -871,9 +898,176 @@ func (s *Session) ResetAcknowledged() {
 
 	s.ensureStateTrackerLocked()
 	s.stateTracker.acknowledged = false
+	s.bumpAckPaneLocked()
 	s.resetPromptNoBusyHoldLocked()
 	s.stateTracker.waitingSince = time.Now() // Track when session became waiting for ordering
 	s.lastStableStatus = "waiting"
+}
+
+// ReconcileAcknowledged atomically aligns acknowledgment with an observed
+// persisted status. It returns whether the acknowledgment changed.
+func (s *Session) ReconcileAcknowledged(ack, force bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	return s.reconcileAcknowledgedLocked(ack, force)
+}
+
+// clearAcknowledgedLocked clears the seen mark when a status pass sees the
+// pane busy or at an unseen prompt. Every such sample counts as a new
+// revision (ackGen), set bit or not: a mark decided before it must not land
+// over it (running and seen). Caller holds s.mu.
+func (s *Session) clearAcknowledgedLocked() {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	s.stateTracker.acknowledged = false
+	s.ackGen.Add(1)
+}
+
+// bumpAckPaneLocked records a pane-side input to the seen mark (a mark
+// write, a new pane, the startup-timeout hold). Every ackGen bump is made
+// under ackMu, so CommitAtRevision orders a commit wholly before or after
+// it. Caller holds s.mu, not ackMu.
+func (s *Session) bumpAckPaneLocked() {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	s.ackGen.Add(1)
+}
+
+// AckGeneration returns the seen-mark revision (ackGen) for
+// ReconcileAcknowledgedRev. It takes no lock, so it never waits on a pane
+// respawn.
+func (s *Session) AckGeneration() uint64 { return s.ackGen.Load() }
+
+// AckRevision returns AckGeneration and, read with it, the part of it that
+// moves only on pane-side inputs (a busy sample, a new pane, a mark write)
+// and lifecycle inputs (BumpAckLifecycle), not on the hook records the
+// session layer feeds (BumpAckGeneration). It never waits on a pane respawn.
+func (s *Session) AckRevision() (gen, pane uint64) {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	gen = s.ackGen.Load()
+	return gen, gen - s.hookBumps
+}
+
+// BumpAckGeneration records a hook record the caller holds outside this
+// session: a mark decided before it is decided again, and a local visit may
+// retry against it (AckRevision's pane part does not move). It takes ackMu,
+// not mu, so it never waits on a pane respawn.
+func (s *Session) BumpAckGeneration() {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	s.hookBumps++
+	s.ackGen.Add(1)
+}
+
+// BumpAckLifecycle records a lifecycle input the caller holds outside this
+// session (a confirmed stop or kill, the instance dropping this session
+// object for another): unlike a hook record it moves AckRevision's pane
+// part, so a visit decided before it is dropped, not retried. It takes
+// ackMu, not mu, so it never waits on a pane respawn.
+func (s *Session) BumpAckLifecycle() {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	s.ackGen.Add(1)
+}
+
+// CommitAtRevision runs commit only while the revision is still rev
+// (AckGeneration), holding ackMu across the check and commit: every input
+// that moves the revision (a busy sample, a mark write, a new pane, a hook
+// record, a lifecycle bump) lands wholly before (commit does not run) or
+// after it. It takes ackMu, not mu, so it never waits on a pane respawn; the
+// caller may hold Instance.mu. commit must be short, in-memory and take no
+// lock but a leaf one (Instance.visitMu). Reports whether commit ran.
+func (s *Session) CommitAtRevision(rev uint64, commit func()) bool {
+	s.ackMu.Lock()
+	defer s.ackMu.Unlock()
+	if s.ackGen.Load() != rev {
+		return false
+	}
+	commit()
+	return true
+}
+
+// testHookAckRevChecked, when set by a test, runs in
+// ReconcileAcknowledgedRev between the revision check and the write.
+var testHookAckRevChecked func()
+
+// ReconcileAcknowledgedIf is ReconcileAcknowledgedRev reporting only whether
+// the mark changed.
+func (s *Session) ReconcileAcknowledgedIf(gen uint64, ack, force bool) bool {
+	changed, _, _ := s.ReconcileAcknowledgedRev(gen, ack, force)
+	return changed
+}
+
+// ReconcileAcknowledgedRev is ReconcileAcknowledged applied only when the
+// revision is still gen (AckGeneration): a mark decided from older state must
+// not undo a newer input. ok reports whether it was applied, and next is the
+// revision after it, so the caller can commit what it decided with the mark
+// only if nothing landed after the write either.
+func (s *Session) ReconcileAcknowledgedRev(gen uint64, ack, force bool) (changed, ok bool, next uint64) {
+	return s.ReconcileAcknowledgedRevThen(gen, ack, force, nil)
+}
+
+// ReconcileAcknowledgedRevThen is ReconcileAcknowledgedRev that runs then,
+// when the mark is applied, in the same step (a visit time published with
+// its mark). then must be short and take no lock but a leaf one.
+func (s *Session) ReconcileAcknowledgedRevThen(gen uint64, ack, force bool, then func()) (changed, ok bool, next uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reconcileAcknowledgedRevThenLocked(gen, ack, force, then)
+}
+
+// TryReconcileAcknowledgedRevThen is ReconcileAcknowledgedRevThen that never
+// waits on tmux I/O: it gives up (ok false) when the revision has already
+// moved past gen, or when mu is held (a pane respawn, a status capture).
+func (s *Session) TryReconcileAcknowledgedRevThen(gen uint64, ack, force bool, then func()) (changed, ok bool, next uint64) {
+	if s.AckGeneration() != gen {
+		return false, false, 0
+	}
+	if !s.mu.TryLock() {
+		return false, false, 0
+	}
+	defer s.mu.Unlock()
+	return s.reconcileAcknowledgedRevThenLocked(gen, ack, force, then)
+}
+
+// reconcileAcknowledgedRevThenLocked is the step of
+// ReconcileAcknowledgedRevThen under mu. Caller holds s.mu.
+func (s *Session) reconcileAcknowledgedRevThenLocked(gen uint64, ack, force bool, then func()) (changed, ok bool, next uint64) {
+	s.ackMu.Lock() // check, write and next as one step against a hook bump
+	defer s.ackMu.Unlock()
+	if s.ackGen.Load() != gen {
+		return false, false, 0
+	}
+	if testHookAckRevChecked != nil {
+		testHookAckRevChecked()
+	}
+	changed = s.reconcileAcknowledgedLocked(ack, force)
+	if then != nil {
+		then()
+	}
+	return changed, true, s.ackGen.Load()
+}
+
+// reconcileAcknowledgedLocked applies ack. Caller holds s.mu and s.ackMu.
+func (s *Session) reconcileAcknowledgedLocked(ack, force bool) bool {
+	s.ensureStateTrackerLocked()
+	changed := s.stateTracker.acknowledged != ack
+	if !changed && !force {
+		return false
+	}
+	s.stateTracker.acknowledged = ack
+	s.ackGen.Add(1)
+	s.resetPromptNoBusyHoldLocked()
+	if ack {
+		s.lastStableStatus = "idle"
+	} else {
+		s.stateTracker.waitingSince = time.Now()
+		s.lastStableStatus = "waiting"
+	}
+	return changed
 }
 
 // ApplySharedAcknowledged applies acknowledgment state replicated from SQLite.
@@ -895,6 +1089,7 @@ func (s *Session) ApplySharedAcknowledged(ack bool) {
 	}
 
 	s.stateTracker.acknowledged = ack
+	s.bumpAckPaneLocked()
 	s.resetPromptNoBusyHoldLocked()
 	if ack {
 		s.stateTracker.acknowledgedAt = time.Now()
@@ -1004,16 +1199,23 @@ func (s *Session) BackgroundWorkPending() bool {
 // Safe to call WITHOUT holding s.mu (acquires it
 // internally; releases it for the slow capture).
 func (s *Session) BackgroundWorkSince(notBefore time.Time) (work BackgroundWork, blocked bool, foregroundBusy bool) {
+	currentActivity := s.GetCachedWindowActivity()
 	s.mu.Lock()
 	if !s.isClaudeTool() {
 		s.mu.Unlock()
 		return BackgroundWork{}, false, false
 	}
-	if !s.bgWorkCheckedAt.IsZero() && time.Since(s.bgWorkCheckedAt) < bgWorkCacheTTL &&
-		!s.bgWorkCheckedAt.Before(notBefore) {
-		work, blocked, foregroundBusy = s.bgWork, s.bgWorkBlocked, s.bgWorkForegroundBusy
-		s.mu.Unlock()
-		return work, blocked, foregroundBusy
+	if !s.bgWorkCheckedAt.IsZero() && !s.bgWorkCheckedAt.Before(notBefore) {
+		freshTTL := time.Since(s.bgWorkCheckedAt) < bgWorkCacheTTL
+		paneQuiet := !s.bgWork.InFlight() && !s.bgWorkForegroundBusy &&
+			s.bgWorkPaneActivity > 0 &&
+			currentActivity == s.bgWorkPaneActivity &&
+			s.bgWorkCheckedAt.Sub(time.Unix(s.bgWorkPaneActivity, 0)) >= 2*time.Second
+		if freshTTL || paneQuiet {
+			work, blocked, foregroundBusy = s.bgWork, s.bgWorkBlocked, s.bgWorkForegroundBusy
+			s.mu.Unlock()
+			return work, blocked, foregroundBusy
+		}
 	}
 	s.mu.Unlock()
 
@@ -1039,6 +1241,7 @@ func (s *Session) BackgroundWorkSince(notBefore time.Time) (work BackgroundWork,
 	s.bgWorkForegroundBusy = foregroundBusy
 	s.bgWork, s.bgWorkBlocked = work, blocked
 	s.bgWorkCheckedAt = time.Now()
+	s.bgWorkPaneActivity = currentActivity
 	s.lastBackgroundWork, s.lastBackgroundBlocked = work, blocked
 	s.mu.Unlock()
 	return work, blocked, foregroundBusy
@@ -1100,7 +1303,7 @@ func (s *Session) markBackgroundWorkActiveLocked(content string, currentTS int64
 	s.ensureStateTrackerLocked()
 	s.stateTracker.lastChangeTime = time.Now()
 	s.stateTracker.realActivityConfirmed = true
-	s.stateTracker.acknowledged = false
+	s.clearAcknowledgedLocked()
 	s.resetPromptNoBusyHoldLocked()
 	if currentTS != 0 {
 		s.stateTracker.lastActivityTimestamp = currentTS
@@ -1268,9 +1471,16 @@ func (s *Session) hasBusyIndicatorResolved(content string) bool {
 	s.ensureStateTrackerLocked()
 	tracker := s.stateTracker.spinnerTracker
 
+	// An ASCII spinner in scrollback must not revive a completed Claude turn.
+	if strings.EqualFold(tool, "claude") && strings.Contains(content, "* ") && strings.Contains(content, "…") &&
+		hasClaudeASCIIFrame(content) {
+		tracker.MarkBusy()
+		return true
+	}
+
 	if strings.EqualFold(tool, "codex") && codexLiveStatusLine(content) {
 		tracker.MarkBusy()
-		statusLog.Debug("busy_codex_status_line", slog.String("session", shortName))
+		logging.Aggregate(logging.CompStatus, "busy_codex_status_line")
 		return true
 	}
 
@@ -1283,14 +1493,21 @@ func (s *Session) hasBusyIndicatorResolved(content string) bool {
 		if tool == "pi" {
 			regexContent = piBusyPatternContent(content)
 		}
+		// Wrappers inherit the frame matchers. Custom patterns keep their usual window.
+		var frame string
+		framed := false
 		for _, re := range patterns.BusyRegexps {
-			if re.MatchString(regexContent) {
+			window := regexContent
+			switch re.String() {
+			case antigravityBusyFooter, antigravityQueuedBusy:
+				if !framed {
+					frame, framed = antigravityFrameTail(content), true
+				}
+				window = frame
+			}
+			if re.MatchString(window) {
 				tracker.MarkBusy()
-				statusLog.Debug(
-					"busy_pattern_match",
-					slog.String("session", shortName),
-					slog.String("pattern", re.String()),
-				)
+				logging.Aggregate(logging.CompStatus, "busy_pattern_match")
 				return true
 			}
 		}
@@ -1319,7 +1536,7 @@ func (s *Session) hasBusyIndicatorResolved(content string) bool {
 				}
 			}
 			tracker.MarkBusy()
-			statusLog.Debug("busy_string_match", slog.String("session", shortName), slog.String("pattern", str))
+			logging.Aggregate(logging.CompStatus, "busy_string_match")
 			return true
 		}
 	}
@@ -1342,7 +1559,7 @@ func (s *Session) hasBusyIndicatorResolved(content string) bool {
 		hasActiveContext := strings.Contains(lineClean, "…") || strings.Contains(lineLower, "interrupt")
 		if !isClaude || isBrailleSpinnerChar(char) || hasActiveContext {
 			tracker.MarkBusy()
-			statusLog.Debug("busy_spinner_found", slog.String("session", shortName), slog.String("char", char))
+			logging.Aggregate(logging.CompStatus, "busy_spinner_found")
 			return true
 		}
 		statusLog.Debug("busy_spinner_ignored_no_active_context",
@@ -1358,7 +1575,7 @@ func (s *Session) hasBusyIndicatorResolved(content string) bool {
 		return true
 	}
 
-	statusLog.Debug("busy_no_spinner", slog.String("session", shortName))
+	logging.Aggregate(logging.CompStatus, "busy_no_spinner")
 	return false
 }
 
@@ -1481,7 +1698,7 @@ func (s *Session) substateDetailLocked(content string) string {
 // behavior stays byte-stable. Returns SubstateNone on a dead/absent pane, a
 // non-claude tool; a capture failure retains the previous substate.
 func (s *Session) GetSubstate() Substate {
-	sub, _, _ := s.getSubstate()
+	sub, _, _, _ := s.getSubstate()
 	return sub
 }
 
@@ -1489,14 +1706,35 @@ func (s *Session) GetSubstate() Substate {
 // same successful capture. A failed read is unknown, not cached evidence that
 // can promote a newly waiting session back to running.
 func (s *Session) GetSubstateWithLiveSpinner() (Substate, bool) {
-	sub, liveSpinner, err := s.getSubstate()
-	if err != nil {
-		return SubstateNone, false
-	}
-	return sub, liveSpinner
+	ev := s.GetSubstateEvidence()
+	return ev.Substate, ev.LiveSpinner
 }
 
-func (s *Session) getSubstate() (Substate, bool, error) {
+// SubstateEvidence is what one pane capture tells the substate accessors.
+type SubstateEvidence struct {
+	Substate    Substate
+	LiveSpinner bool
+	// CodexAtComposer: a codex pane at its bare composer
+	// (CodexPaneAtComposer). CodexRaw is that capture with ANSI intact, for
+	// the composer-draft check; "" otherwise.
+	CodexAtComposer bool
+	CodexRaw        string
+}
+
+// GetSubstateEvidence is GetSubstateWithLiveSpinner plus the codex composer
+// evidence from the same capture. A failed read reports SubstateNone and no
+// evidence of any kind.
+func (s *Session) GetSubstateEvidence() SubstateEvidence {
+	sub, liveSpinner, raw, err := s.getSubstate()
+	if err != nil {
+		return SubstateEvidence{}
+	}
+	return SubstateEvidence{Substate: sub, LiveSpinner: liveSpinner, CodexAtComposer: raw != "", CodexRaw: raw}
+}
+
+// getSubstate returns the substate, the live-spinner cue and, for a codex
+// pane at its bare composer, the raw capture ("" otherwise).
+func (s *Session) getSubstate() (Substate, bool, string, error) {
 	if !s.Exists() || s.IsPaneDead() {
 		// A dead/absent pane has no live substate; clear the cached value so a
 		// stale auth/model-unavailable glyph does not linger on a stopped
@@ -1506,14 +1744,14 @@ func (s *Session) getSubstate() (Substate, bool, error) {
 		s.lastSubstateDetail = ""
 		s.lastSubstateAt = time.Now()
 		s.mu.Unlock()
-		return SubstateNone, false, nil
+		return SubstateNone, false, "", nil
 	}
 	rawContent, err := s.CapturePane()
 	if err != nil {
 		s.mu.Lock()
 		cached := s.lastSubstate
 		s.mu.Unlock()
-		return cached, false, err
+		return cached, false, "", err
 	}
 	// Hold s.mu across classifySubstate: it mutates the shared
 	// cachedPromptDetector, which GetStatus also touches under the same lock.
@@ -1521,8 +1759,12 @@ func (s *Session) getSubstate() (Substate, bool, error) {
 	content := s.prepareFrame(StripANSI(rawContent))
 	sub := s.classifyFrameLocked(content)
 	liveSpinner := s.isClaudeTool() && hasClaudeLiveSpinner(content)
+	codexRaw := ""
+	if s.cachedPromptDetectorTool == "codex" && sub == SubstateNone && CodexPaneAtComposer(content) {
+		codexRaw = rawContent
+	}
 	s.mu.Unlock()
-	return sub, liveSpinner, nil
+	return sub, liveSpinner, codexRaw, nil
 }
 
 // classifyFrameLocked records everything a captured (ANSI-stripped) pane
@@ -1581,6 +1823,62 @@ func (s *Session) InheritCachedSubstate(prev *Session) {
 	}
 }
 
+// InheritQuietProbeState carries over prev's cached substate, activity
+// tracker, tool detection, and background-work cache to a freshly constructed
+// Session representing the same quiet tmux session on an unchanged forced
+// recheck (issue #3419). Because callers invoke this only when the hook
+// record, pane activity, title, and command are unchanged, carrying the
+// tracker lets GetStatus and BackgroundWorkSince skip redundant capture-pane
+// calls while window_activity has not moved.
+func (s *Session) InheritQuietProbeState(prev *Session) {
+	if prev == nil || prev == s || prev.TmuxName() != s.TmuxName() {
+		return
+	}
+	prev.mu.Lock()
+	sub, detail, subAt := prev.lastSubstate, prev.lastSubstateDetail, prev.lastSubstateAt
+	stable := prev.lastStableStatus
+	var trackerCopy *StateTracker
+	if prev.stateTracker != nil {
+		tc := *prev.stateTracker
+		if prev.stateTracker.spinnerTracker != nil {
+			sc := *prev.stateTracker.spinnerTracker
+			tc.spinnerTracker = &sc
+		}
+		trackerCopy = &tc
+	}
+	bgWork, bgBlocked, bgBusy := prev.bgWork, prev.bgWorkBlocked, prev.bgWorkForegroundBusy
+	bgCheckedAt, bgActivity := prev.bgWorkCheckedAt, prev.bgWorkPaneActivity
+	lastBG, lastBGBlocked := prev.lastBackgroundWork, prev.lastBackgroundBlocked
+	detTool, detAt := prev.detectedTool, prev.toolDetectedAt
+	prev.mu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastSubstate == SubstateNone {
+		s.lastSubstate, s.lastSubstateDetail, s.lastSubstateAt = sub, detail, subAt
+	}
+	if trackerCopy != nil && (s.stateTracker == nil || s.stateTracker.lastActivityTimestamp == 0) {
+		if s.stateTracker != nil {
+			// Preserve any acknowledgment already applied by ReconnectSessionLazy
+			// or UpdateHookStatus before this forced recheck.
+			trackerCopy.acknowledged = s.stateTracker.acknowledged
+			trackerCopy.acknowledgedAt = s.stateTracker.acknowledgedAt
+		}
+		s.stateTracker = trackerCopy
+		if s.lastStableStatus == "" {
+			s.lastStableStatus = stable
+		}
+	}
+	if s.bgWorkCheckedAt.IsZero() && !bgCheckedAt.IsZero() {
+		s.bgWork, s.bgWorkBlocked, s.bgWorkForegroundBusy = bgWork, bgBlocked, bgBusy
+		s.bgWorkCheckedAt, s.bgWorkPaneActivity = bgCheckedAt, bgActivity
+		s.lastBackgroundWork, s.lastBackgroundBlocked = lastBG, lastBGBlocked
+	}
+	if s.detectedTool == "" && detTool != "" {
+		s.detectedTool, s.toolDetectedAt = detTool, detAt
+	}
+}
+
 // CachedSubstateAt is when the cached substate was last set from the pane
 // (see lastSubstateAt); zero when it never was.
 func (s *Session) CachedSubstateAt() time.Time {
@@ -1618,12 +1916,6 @@ func lastNLines(content string, n int) []string {
 var (
 	// Matches Claude Code status line: "(45s · 1234 tokens · ctrl+c to interrupt)" and "(35s · ↑ 673 tokens)"
 	dynamicStatusPattern = regexp.MustCompile(`\([^)]*\d+s\s*·[^)]*(?:tokens|↑|↓)[^)]*\)`)
-
-	// Claude Code 2.1.25+ active spinner: symbol + unicode ellipsis (U+2026)
-	// Matches: "✳ Gusting…", "✻ Adding mcp-proxy subcommand…" (single or multi-word)
-	// Does NOT match done state: "✻ Worked for 54s" (no ellipsis)
-	// Anchored to line start to prevent mid-line · in welcome banner from false-positiving
-	claudeSpinnerActivePattern = regexp.MustCompile(`(?m)^[·✳✽✶✻✢]\s*.+…`)
 
 	// Matches whimsical thinking words with timing info (e.g., "⠋ Flibbertigibbeting... (25s · 340 tokens)")
 	// Requires spinner prefix to avoid matching normal English words like "processing" or "computing"

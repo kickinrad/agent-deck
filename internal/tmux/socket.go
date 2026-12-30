@@ -168,6 +168,10 @@ func tmuxArgs(socketName string, args ...string) []string {
 	if len(args) > 0 && args[0] == tmuxutf8.Flag {
 		args = args[1:]
 	}
+	// An attach never starts a server, so a refused connection to a busy
+	// server cannot make tmux unlink the live socket (#3634). Here, not at the
+	// call sites, so every attach spawned through this package gets it.
+	args = withNoStartServerForAttach(args, func() bool { return attachNoStartServer(versionBinary(socketName)) })
 	name := strings.TrimSpace(socketName)
 	if name == "" && tmuxEnvNamesConfiguredSocket(os.Getenv) {
 		// A session with no socket name lives on the default server. Without
@@ -386,6 +390,13 @@ var tmuxMutationTimeout = 5 * time.Second
 // timeout arrives as an opaque `signal: killed` ExitError and gets treated as
 // the latter.
 var errTmuxTimeout = errors.New("tmux command exceeded its deadline")
+
+// ErrTimeout is errTmuxTimeout for callers outside this package.
+var ErrTimeout = errTmuxTimeout
+
+// IsTimeout reports whether err is (or wraps) a tmux command we abandoned at
+// its deadline.
+func IsTimeout(err error) bool { return errors.Is(err, errTmuxTimeout) }
 
 // annotateDeadline wraps a failed run with errTmuxTimeout when the command's
 // context deadline had fired, preserving the original error for logs. The

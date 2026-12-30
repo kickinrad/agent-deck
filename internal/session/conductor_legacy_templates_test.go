@@ -36,10 +36,10 @@ func TestLegacyConductorTemplates_SessionsRowSkipsArchived(t *testing.T) {
 }
 
 // The legacy templates must describe the heartbeat reply the way the bridge
-// parses it today (tiers from #2469), not the pre-tier "only NEED: is
+// parses it today (tiers from #2469), not the pre-tier "only ASK is
 // forwarded" wording.
 func TestLegacyConductorTemplates_HeartbeatReplyDocMatchesTiers(t *testing.T) {
-	want := "NEED: api-fix - asking whether to run integration tests against staging or prod\n" + conductorHeartbeatReplyDoc
+	want := "ASK question: api-fix - run its integration tests against staging or prod? [Staging | Prod]\n" + conductorHeartbeatReplyDoc
 	for _, name := range []string{"conductor-claude.md", "conductor-hermes.md"} {
 		path := filepath.Join("..", "..", "conductor", name)
 		raw, err := os.ReadFile(path)
@@ -50,7 +50,7 @@ func TestLegacyConductorTemplates_HeartbeatReplyDocMatchesTiers(t *testing.T) {
 			t.Errorf("%s: heartbeat reply format does not match the shared template's tiered wording", name)
 		}
 		if strings.Contains(string(raw), "if it contains `NEED:` lines, those get") {
-			t.Errorf("%s: still says only NEED: lines are forwarded", name)
+			t.Errorf("%s: still says only ASK lines are forwarded", name)
 		}
 	}
 }

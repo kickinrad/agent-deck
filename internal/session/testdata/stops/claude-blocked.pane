@@ -1,0 +1,19 @@
+● I sand the door first.
+
+● Bash(sand --grit 80 door)
+  ⎿  Running…
+
+────────────────────────────────────────────────────────────
+ Bash command
+
+   sand --grit 80 door
+   Sand the shed door
+
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for: sand:*
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+e to explain

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
@@ -31,8 +32,9 @@ func (i *Instance) UpdateClaudeSession(excludeIDs map[string]bool) {
 func (i *Instance) updateClaudeSession(excludeIDs map[string]bool) {
 	// Read from tmux environment (set by capture-resume pattern)
 	if sessionID := i.GetSessionIDFromTmux(); sessionID != "" {
-		if i.ClaudeSessionID != sessionID {
-			rejected := false
+		changed := i.ClaudeSessionID != sessionID
+		rejected := false
+		if changed {
 			// Quality gate: don't adopt a zombie ID from tmux env when current has real data
 			if i.ClaudeSessionID != "" {
 				currentHasData := sessionHasConversationData(i, i.ClaudeSessionID)
@@ -69,35 +71,28 @@ func (i *Instance) updateClaudeSession(excludeIDs map[string]bool) {
 				i.noteClaudeSessionIDFromOwnPane()
 			}
 		}
-		i.ClaudeDetectedAt = time.Now()
-	}
-
-	// Update latest prompt from JSONL file (tail-read with size caching)
-	if i.ClaudeSessionID != "" {
-		jsonlPath := i.GetJSONLPath()
-		if jsonlPath != "" {
-			if prompt := i.readJSONLTail(jsonlPath); prompt != "" {
-				i.LatestPrompt = prompt
-			}
+		// Avoid drifting ClaudeDetectedAt on every 2s poll while still
+		// refreshing at most once per minute (well inside CanFork's 5m window
+		// for remote sessions) (#3414).
+		if !rejected && (changed || i.ClaudeDetectedAt.IsZero() || time.Since(i.ClaudeDetectedAt) >= time.Minute) {
+			i.ClaudeDetectedAt = time.Now()
 		}
 	}
+
+	i.refreshClaudeLatestPrompt()
 }
 
-// syncClaudeSessionFromDisk is a legacy shim kept for compatibility.
-// Disk scan is intentionally NOT authoritative for session identity.
-// Session ID binding must come from tmux env and/or hook session anchor.
-func (i *Instance) syncClaudeSessionFromDisk() {
-	if !IsClaudeCompatible(i.Tool) {
+// refreshClaudeLatestPrompt updates LatestPrompt from the bound transcript
+// (tail read with size caching). Caller holds i.mu.
+func (i *Instance) refreshClaudeLatestPrompt() {
+	if i.ClaudeSessionID == "" {
 		return
 	}
-	sessionLog.Debug("claude_session_disk_scan_disabled",
-		slog.String("instance", i.ID),
-		slog.String("reason", "disk_scan_not_authoritative"),
-	)
-	_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
-		InstanceID: i.ID, Tool: i.Tool, Action: "scan_disabled",
-		Source: "disk_scan", Reason: "disk_scan_not_authoritative",
-	})
+	if jsonlPath := i.GetJSONLPath(); jsonlPath != "" {
+		if prompt := i.readJSONLTail(jsonlPath); prompt != "" {
+			i.LatestPrompt = prompt
+		}
+	}
 }
 
 // UpdateHookStatus updates the instance's hook-based status fields.
@@ -128,6 +123,7 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	// it carried had already been written here and stuck, flipping this
 	// instance's status. See the candidate_has_no_conversation_data branch.
 	prevHookStatus, prevHookEvent, prevHookLastUpdate := i.hookStatus, i.hookEvent, i.hookLastUpdate
+	prevHookReceivedAt, prevHookPriorWaitingAt := i.hookReceivedAt, i.hookPriorWaitingAt
 	prevStartedGen, prevCompletedGen := i.codexStartedGeneration, i.codexCompletedGeneration
 	prevStartedSID, prevCompletedSID := i.codexStartedSessionID, i.codexCompletedSessionID
 	// rejected tracks whether this event was rolled back by restoreHook below.
@@ -138,20 +134,42 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	restoreHook := func() {
 		rejected = true
 		i.hookStatus, i.hookEvent, i.hookLastUpdate = prevHookStatus, prevHookEvent, prevHookLastUpdate
+		i.hookReceivedAt, i.hookPriorWaitingAt = prevHookReceivedAt, prevHookPriorWaitingAt
 		i.codexStartedGeneration, i.codexCompletedGeneration = prevStartedGen, prevCompletedGen
 		i.codexStartedSessionID, i.codexCompletedSessionID = prevStartedSID, prevCompletedSID
 		i.codexInvalidatingGeneration = prevInvalidatingGen
 	}
 
+	// A clean exit that lands after its dead pane was judged error (Claude
+	// runs SessionEnd in the background, issue #3603) reopens that verdict:
+	// the next status pass judges the pane again instead of keeping error
+	// for the confirmed-ghost interval. Runs before the unlock, and reads the
+	// file only for a record this instance had not taken yet.
+	newRecord := status.Status != prevHookStatus || status.UpdatedAt.After(prevHookLastUpdate)
+	defer func() {
+		if !rejected && newRecord && i.hookStatus == HookStatusExited && i.lateCleanExitOnDiskLocked(nil) {
+			i.lastErrorCheck = time.Time{}
+		}
+	}()
+
 	// Detect whether this is genuinely new data (newer timestamp than last seen).
 	// Only reset acknowledgment on new events — not on re-application of the same
 	// stale hook file, which would undo the user's intentional acknowledge.
-	isNewEvent := status.UpdatedAt.After(i.hookLastUpdate)
+	// "ts" is whole seconds: within one second the received time (the
+	// handler's, or the spawn seed's), where both records have one, orders
+	// them (a Stop right after a SessionStart).
+	isNewEvent := status.UpdatedAt.After(i.hookLastUpdate) ||
+		(status.UpdatedAt.Equal(i.hookLastUpdate) && !i.hookReceivedAt.IsZero() &&
+			status.ReceivedAt.After(i.hookReceivedAt))
 
 	i.hookStatus = status.Status
 	i.hookEvent = status.Event
 	i.hookLastUpdate = status.UpdatedAt
+	i.hookReceivedAt, i.hookPriorWaitingAt = status.ReceivedAt, status.PriorWaitingAt
 	i.setCodexGenerationEvidence(status)
+	// A hook record is an input to the seen mark: a visit or an observed row
+	// that decided before it decides again (ApplyObservedStatusAt, markSeen).
+	i.bumpAckRevisionLocked()
 
 	// Permission-type events are always attention-needed, even if the user
 	// previously acknowledged this session. A mid-task permission block is new
@@ -161,22 +179,37 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	if isNewEvent && status.Status == "waiting" && i.tmuxSession != nil {
 		if status.Event == "PermissionRequest" || status.Event == "Notification" {
 			i.tmuxSession.ResetAcknowledged()
+			i.lastIdleCheck = time.Time{} // the cached idle verdict is stale
 		}
 	}
 
 	// The first hook a rebuilt instance sees gets the same check as the COLD
 	// LOAD read in updateStatus, which this call pre-empts on the CLI and
 	// watcher paths: a "waiting" event the user has not seen since their last
-	// visit clears the acknowledgment restored from storage. Only an ack with
-	// a recorded visit time is checked; one implied by a stored "idle" status
-	// keeps the existing rule that a Stop does not clear it. Deferred so a
-	// rejected foreign event (restoreHook) cannot clear it.
-	if prevHookStatus == "" && status.Status == "waiting" && i.tmuxSession != nil &&
-		!i.acknowledgedAt.IsZero() &&
-		!HookPredatesVisit(status.UpdatedAt, status.ReceivedAt, i.acknowledgedAt) {
+	// visit clears the acknowledgment restored from storage. An ack with no
+	// visit time (one implied by a stored "idle" status) keeps the existing
+	// rule that a Stop does not clear it, but not over a turn a restart
+	// replaced (seenMarkHidesTurn). Deferred so a rejected foreign event
+	// (restoreHook) cannot clear it. A restart is not a turn: only the turn
+	// it replaced counts (HookTurnUnseen), or every storage reload would
+	// rebuild the instance and blink the dot (#2950). So the first event
+	// after a restart record gets the same check: with its running edge
+	// missed, a Stop newer than the visit is still unseen. So does every new
+	// restart record: the turn it replaced may be one this feed never saw.
+	// A record that ties with an older one lacking received_at_ns cannot be
+	// ordered, but a carried turn other than the one held here is still new
+	// evidence; the same carried turn fed again is not.
+	firstTurn := prevHookStatus == "" ||
+		(isNewEvent && (IsRestartHook(prevHookEvent) || IsRestartHook(status.Event))) ||
+		(!status.PriorWaitingAt.IsZero() && !status.PriorWaitingAt.Equal(prevHookPriorWaitingAt))
+	visit, exact := i.lastVisit()
+	if firstTurn && status.Status == "waiting" && i.tmuxSession != nil &&
+		seenMarkHidesTurn(status, visit, exact) {
 		defer func() {
 			if !rejected {
 				i.tmuxSession.ResetAcknowledged()
+				// The cached idle verdict is stale: show it on the next pass.
+				i.lastIdleCheck = time.Time{}
 			}
 		}()
 	}
@@ -226,23 +259,7 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 	// skipped and the prior ClaudeSessionID stays. That is the correct call —
 	// the session is already gone, so binding its (possibly reused) id onto a
 	// now-dead instance is the corruption we are preventing, not a feature.
-	//
-	// A terminal event still passes the ownership checks below: a nested agent
-	// CLI run in this pane (a slow shell command running `claude -p`) inherits
-	// AGENTDECK_INSTANCE_ID, and its SessionEnd read this instance as dead
-	// while it kept running, sending its parent an error record
-	// (kickinrad/agent-deck#28).
 	if isTerminalHookEvent(status.Event) {
-		if IsClaudeCompatible(i.Tool) {
-			if reason := i.foreignClaudeHookReason(strings.TrimSpace(status.SessionID), status.Cwd, false); reason != "" {
-				restoreHook()
-				_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
-					InstanceID: i.ID, Tool: i.Tool, Action: "reject",
-					Source: "hook_payload", OldID: i.ClaudeSessionID, Candidate: strings.TrimSpace(status.SessionID),
-					HookEvent: status.Event, Reason: reason,
-				})
-			}
-		}
 		return
 	}
 
@@ -284,15 +301,22 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 		// the new transcript may be smaller and not yet flushed. Other starts
 		// (including resume) remain subject to every established guard.
 		explicitClear := i.isExplicitClaudeClearStart(status)
-		// A foreign ephemeral never influences instance state: no bind, no
-		// rebind, and no status flip (restore the pre-event fields). See
-		// foreignClaudeHookReason.
-		if reason := i.foreignClaudeHookReason(sessionID, status.Cwd, explicitClear); reason != "" {
+		// Issue #1729 guard: a candidate whose hook-reported cwd is provably
+		// outside every path this instance owns is a foreign ephemeral — the
+		// classic case is a headless `claude -p --no-session-persistence`
+		// worker (spawned by a plugin with cwd=$TMPDIR) that inherited our
+		// AGENTDECK_INSTANCE_ID from the tmux pane environment. Such
+		// candidates must never influence instance state: no bind (including
+		// cold start, which previously accepted ANY first candidate), no
+		// rebind, and no status flip (restore the pre-event fields). An empty
+		// cwd (legacy hook files, agents that send none) is not evidence and
+		// never blocks.
+		if i.hookCwdIsForeign(status.Cwd) {
 			restoreHook()
 			_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
 				InstanceID: i.ID, Tool: i.Tool, Action: "reject",
 				Source: hookSource, OldID: i.ClaudeSessionID, Candidate: sessionID,
-				HookEvent: status.Event, Reason: reason,
+				HookEvent: status.Event, Reason: "candidate_cwd_outside_instance_paths",
 			})
 			i.retractClaudeCandidateLink(sessionID)
 			return
@@ -301,6 +325,23 @@ func (i *Instance) UpdateHookStatus(status *HookStatus) {
 		// unconditionally; there is nothing to protect.
 		if i.ClaudeSessionID == "" {
 			i.bindClaudeSessionFromHook(sessionID, hookSource, status.Event, "bind")
+			return
+		}
+		// v1.7.7 guard: candidate must have any conversation data at all.
+		if !explicitClear && !sessionHasConversationData(i, sessionID) {
+			// A different session id with NO conversation data on an established
+			// instance is a foreign ephemeral (a `claude -p` child that inherited
+			// our AGENTDECK_INSTANCE_ID) — it doesn't own this instance, so its
+			// status must not stick either. Restore the pre-event status so the
+			// foreign hook is a no-op, not a flip. (A real /clear or fork carries
+			// conversation data and never reaches this branch.)
+			restoreHook()
+			_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
+				InstanceID: i.ID, Tool: i.Tool, Action: "reject",
+				Source: hookSource, OldID: i.ClaudeSessionID, Candidate: sessionID,
+				HookEvent: status.Event, Reason: "candidate_has_no_conversation_data",
+			})
+			i.retractClaudeCandidateLink(sessionID)
 			return
 		}
 		// v1.7.23 guard (issue #661): when BOTH current and candidate have
@@ -483,45 +524,6 @@ func isManagedRootClaudeProcessFromTable(panePIDs []int, candidatePID int, procT
 	return false
 }
 
-// foreignClaudeHookReason reports why a Claude hook naming sessionID, sent
-// from cwd, belongs to a session other than this instance's own, or "" when
-// it may be the instance's own. Caller holds i.mu. The foreign session is an
-// ephemeral agent CLI that inherited our AGENTDECK_INSTANCE_ID from the tmux
-// pane: a headless `claude -p` worker a plugin spawns, or one a slow shell
-// command in this pane runs.
-//
-//   - Issue #1729: its hook-reported cwd is provably outside every path this
-//     instance owns. An empty cwd (legacy hook files, agents that send none)
-//     is not evidence and never blocks. Checked even before a first bind,
-//     which would otherwise accept any candidate.
-//   - v1.7.7: an established instance sees a different session id with no
-//     conversation data at all. A real /clear or fork carries conversation
-//     data and never matches. explicitClear (an owned native /clear start,
-//     see isExplicitClaudeClearStart) vouches for a fresh session instead.
-func (i *Instance) foreignClaudeHookReason(sessionID, cwd string, explicitClear bool) string {
-	if sessionID == "" || sessionID == i.ClaudeSessionID {
-		return ""
-	}
-	if i.hookCwdIsForeign(cwd) {
-		return "candidate_cwd_outside_instance_paths"
-	}
-	if i.ClaudeSessionID != "" && !explicitClear && !sessionHasConversationData(i, sessionID) {
-		return "candidate_has_no_conversation_data"
-	}
-	return ""
-}
-
-// claudeHookIsForeign reports whether hs, any event, comes from a session
-// other than this Claude instance's own (see foreignClaudeHookReason), with
-// UpdateHookStatus's rules: an owned native /clear start vouches for itself.
-// A nested `claude -p` run in the pane writes SessionStart, Stop and
-// SessionEnd to this instance's hook file; a raw read of that file must not
-// take them for this instance's turn (kickinrad/agent-deck#32). The caller
-// checks that the instance is Claude-compatible. Caller holds i.mu or owns i.
-func (i *Instance) claudeHookIsForeign(hs *HookStatus) bool {
-	return i.foreignClaudeHookReason(strings.TrimSpace(hs.SessionID), hs.Cwd, i.isExplicitClaudeClearStart(hs)) != ""
-}
-
 // bindCodexSessionFromHook is the Codex counterpart of
 // bindClaudeSessionFromHook (see that function's doc comment for the
 // PERSIST-12 rationale). It performs the same bookkeeping that the
@@ -668,18 +670,89 @@ func (i *Instance) LastHookActivityTime() (time.Time, bool) {
 	return i.hookLastUpdate, true
 }
 
+// HookRecordsCleanExit reports whether the hook file holds the user's clean
+// exit of the agent's current launch ("exited", issue #3603;
+// exitedRecordFromCurrentLaunch). The attach return keeps such a record
+// instead of clearing it: it never makes a live pane look alive, and without
+// it the pane that /exit closed reads as error. Fleet recovery reads it to
+// leave a session the user quit alone. A nonzero exit code kept for the
+// launch outranks the record (TerminalExitVerdict): a process that crashed
+// after the user's /exit is a crash, and fleet recovers it.
+func (i *Instance) HookRecordsCleanExit() bool {
+	return TerminalExitVerdict(i.ID, readHookStatusFile(i.ID), 0, false) == ExitClean
+}
+
 // ClearHookStatus resets the hook-based status and removes the persisted hook
 // record, forcing the next UpdateStatus() to fall through to polling. Used
 // when the user manually overrides status (e.g., pressing 'u' to unacknowledge
 // after an Escape interrupt where the Stop hook didn't fire).
 func (i *Instance) ClearHookStatus() {
+	i.clearHookStatus(false)
+}
+
+// ClearHookStatusUnlessCleanExit is ClearHookStatus for the attach return
+// (issue #3603). Claude runs SessionEnd in the background, so the /exit typed
+// in the attached pane can publish its record at any moment around the
+// return. Whether the file holds the current launch's clean exit is decided
+// under the hook handler's status lock, the one it writes under, and the file
+// is removed in the same hold only when it does not: a record cannot land
+// between the check and the unlink. One that lands after the unlink is a new
+// file and reopens the verdict as any late record does. It reports whether
+// the clean exit was kept. When the lock cannot be taken the file is left
+// as it is (never removed unchecked) and false is returned, as for any other
+// record: the in-memory copies are dropped.
+func (i *Instance) ClearHookStatusUnlessCleanExit() bool {
+	return i.clearHookStatus(true)
+}
+
+// clearHookStatusCheckedForTest, when set, runs under the status lock after
+// ClearHookStatusUnlessCleanExit checked the file and before it removes it.
+var clearHookStatusCheckedForTest func()
+
+// hookStatusLockAttempts and hookStatusLockDelay bound how long the attach
+// return waits for a hook handler that holds the status lock (~1s).
+const (
+	hookStatusLockAttempts = 50
+	hookStatusLockDelay    = 20 * time.Millisecond
+)
+
+// withHookStatusLock runs fn holding the hook handler's status lock for
+// instanceID in dir (hooks/<id>.lock, or the sandbox scope's), and reports
+// whether it ran.
+func withHookStatusLock(dir, instanceID string, fn func()) bool {
+	lock, err := os.OpenFile(filepath.Join(dir, filepath.Base(instanceID)+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = lock.Close() }()
+	for attempt := 0; ; attempt++ {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN)) || attempt+1 >= hookStatusLockAttempts {
+			return false
+		}
+		time.Sleep(hookStatusLockDelay)
+	}
+	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
+	fn()
+	return true
+}
+
+func (i *Instance) clearHookStatus(keepCleanExit bool) (kept bool) {
+	// A clean exit already on disk is kept whole, the in-memory copy too.
+	// The check is repeated under the lock below for one that lands now.
+	if keepCleanExit && i.HookRecordsCleanExit() {
+		return true
+	}
 	i.mu.Lock()
 	// #1846: the file removed below is the only durable record of this
 	// session's last real activity, and the in-memory copy is zeroed right
 	// after. Fold it into the durable last-activity record first.
 	i.noteAgentActivityLocked(i.hookLastUpdate)
 	i.hookStatus = ""
-	i.hookLastUpdate = time.Time{}
+	i.hookLastUpdate, i.hookPriorWaitingAt = time.Time{}, time.Time{}
 	i.mu.Unlock()
 	// Flush BEFORE removing the file below, bypassing the write throttle —
 	// this evidence has no other way to survive. Outside i.mu: the SQLite
@@ -687,7 +760,7 @@ func (i *Instance) ClearHookStatus() {
 	i.persistLastActivity(true)
 	if i.Tool == "hermes" || i.Tool == "kimi" {
 		i.clearHermesHookStatuses()
-		return
+		return false
 	}
 
 	// Remove the persisted status file. Sandbox sessions bridge a PER-INSTANCE
@@ -703,13 +776,30 @@ func (i *Instance) ClearHookStatus() {
 	if i.IsSandboxed() {
 		hookPath = filepath.Join(GetHooksDir(), "sandbox", i.ID, i.ID+".json")
 	}
-	if err := os.Remove(hookPath); err != nil && !os.IsNotExist(err) {
-		sessionLog.Debug("clear_hook_status_file_failed",
-			slog.String("instance", i.ID),
-			slog.String("path", hookPath),
-			slog.String("error", err.Error()),
-		)
+	remove := func() {
+		if err := os.Remove(hookPath); err != nil && !os.IsNotExist(err) {
+			sessionLog.Debug("clear_hook_status_file_failed",
+				slog.String("instance", i.ID),
+				slog.String("path", hookPath),
+				slog.String("error", err.Error()),
+			)
+		}
 	}
+	if !keepCleanExit {
+		remove()
+		return false
+	}
+	withHookStatusLock(filepath.Dir(hookPath), i.ID, func() {
+		if HookCleanExitOfCurrentLaunch(i.ID, readHookStatusFile(i.ID)) {
+			kept = true
+			return
+		}
+		if clearHookStatusCheckedForTest != nil {
+			clearHookStatusCheckedForTest()
+		}
+		remove()
+	})
+	return kept
 }
 
 // SetGeminiYoloMode sets the YOLO mode for Gemini and syncs it to the tmux environment.
@@ -738,8 +828,8 @@ func (i *Instance) UpdateGeminiSession(excludeIDs map[string]bool) {
 	if i.Tool != "gemini" {
 		return
 	}
-	i.syncGeminiSessionFromTmux()
-	i.syncGeminiSessionFromDisk()
+	envSessionID := i.syncGeminiSessionFromTmux()
+	i.syncGeminiSessionFromDiskWithEnv(envSessionID)
 	i.updateGeminiAnalytics()
 	i.updateGeminiLatestPrompt()
 }
@@ -821,15 +911,21 @@ func (i *Instance) applyOpenCodeSessionCandidate(lookedUpFrom, candidate string)
 }
 
 // syncGeminiSessionFromTmux reads session ID and YOLO mode from tmux environment (authoritative source).
-func (i *Instance) syncGeminiSessionFromTmux() {
+// Returns the GEMINI_SESSION_ID currently stored in the tmux environment (empty if unset).
+func (i *Instance) syncGeminiSessionFromTmux() string {
 	if i.tmuxSession == nil {
-		return
+		return ""
 	}
+	envSessionID := ""
 	if sessionID, err := i.tmuxSession.GetEnvironment("GEMINI_SESSION_ID"); err == nil && sessionID != "" {
-		if i.GeminiSessionID != sessionID {
+		envSessionID = sessionID
+		changed := i.GeminiSessionID != sessionID
+		if changed {
 			i.GeminiSessionID = sessionID
 		}
-		i.GeminiDetectedAt = time.Now()
+		if changed || i.GeminiDetectedAt.IsZero() {
+			i.GeminiDetectedAt = time.Now()
+		}
 	}
 
 	// Detect YOLO Mode from environment (authoritative sync)
@@ -837,11 +933,16 @@ func (i *Instance) syncGeminiSessionFromTmux() {
 		enabled := yoloEnv == "true"
 		i.GeminiYoloMode = &enabled
 	}
+	return envSessionID
 }
 
 // syncGeminiSessionFromDisk scans the filesystem for the most recent session.
 // Krudony fix: user may have started a NEW session, so always scan rather than using stale cached ID.
 func (i *Instance) syncGeminiSessionFromDisk() {
+	i.syncGeminiSessionFromDiskWithEnv("")
+}
+
+func (i *Instance) syncGeminiSessionFromDiskWithEnv(envSessionID string) {
 	sessions, err := ListGeminiSessions(i.ProjectPath)
 	if err != nil || len(sessions) == 0 {
 		return
@@ -849,7 +950,8 @@ func (i *Instance) syncGeminiSessionFromDisk() {
 
 	// Pick the most recent session (list is sorted by LastUpdated desc)
 	mostRecent := sessions[0]
-	if mostRecent.SessionID != i.GeminiSessionID {
+	changed := mostRecent.SessionID != i.GeminiSessionID
+	if changed {
 		sessionLog.Debug(
 			"gemini_session_update",
 			slog.String("old_id", i.GeminiSessionID),
@@ -857,10 +959,13 @@ func (i *Instance) syncGeminiSessionFromDisk() {
 		)
 	}
 	i.GeminiSessionID = mostRecent.SessionID
-	i.GeminiDetectedAt = time.Now()
+	if changed || i.GeminiDetectedAt.IsZero() {
+		i.GeminiDetectedAt = time.Now()
+	}
 
-	// Sync back to tmux environment for future restarts
-	if i.tmuxSession != nil && i.tmuxSession.Exists() {
+	// Sync back to tmux environment for future restarts (skip redundant
+	// subprocess writes when the env already holds this session ID).
+	if (changed || envSessionID != i.GeminiSessionID) && i.tmuxSession != nil && i.tmuxSession.Exists() {
 		_ = i.tmuxSession.SetEnvironment("GEMINI_SESSION_ID", i.GeminiSessionID)
 	}
 }
@@ -968,6 +1073,10 @@ func (i *Instance) SyncSessionIDsToTmux() {
 		_ = i.tmuxSession.SetEnvironment("COPILOT_SESSION_ID", i.CopilotSessionID)
 	}
 
+	// Sync DevinSessionID under the binding's lifecycle guard, so a fresh
+	// restart cannot clear the binding between the snapshot and the write.
+	i.publishDevinSessionIDToTmux()
+
 	// Custom [tools.*] resume id: re-publish so a restart that still has the
 	// old pane (or a respawn) sees the same id. The agent-deck-owned variable
 	// is written too, so a tool that exposes no env var of its own is still
@@ -1022,6 +1131,15 @@ func (i *Instance) SyncSessionIDsFromTmux() {
 		if i.CopilotDetectedAt.IsZero() {
 			i.CopilotDetectedAt = time.Now()
 		}
+	}
+
+	if id, err := i.tmuxSession.GetEnvironment("DEVIN_SESSION_ID"); err == nil && id != "" {
+		i.devinMu.Lock()
+		i.DevinSessionID = id
+		if i.DevinDetectedAt.IsZero() {
+			i.DevinDetectedAt = time.Now()
+		}
+		i.devinMu.Unlock()
 	}
 
 	// Custom tool: pull the live conversation id into GenericSessionID +

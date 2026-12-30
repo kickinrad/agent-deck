@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 )
 
 type editFieldKind int
@@ -26,10 +27,9 @@ type editField struct {
 	kind        editFieldKind
 	input       textinput.Model
 	pillOptions []string
-	// pillLabels, when set, supplies human display text for each pillOption
+	// pillLabels supplies human display text for each pillOption
 	// (e.g. "Off"/"Top"/"Bottom" for the pin field). The committed value is
-	// still pillOptions[cursor]; only the rendering differs. nil = render the
-	// pillOptions verbatim as tool pills.
+	// still pillOptions[cursor].
 	pillLabels []string
 	pillCursor int
 	checked    bool
@@ -70,8 +70,8 @@ func (d *EditSessionDialog) Show(inst *session.Instance) {
 	d.visible = true
 	d.remoteName, d.remoteAccounts, d.remoteAccountsLoaded = "", nil, false
 	d.sessionID = inst.ID
-	d.sessionTitle = inst.Title
-	d.groupName = displayGroupName(inst.GroupPath)
+	d.sessionTitle = termtext.CleanField(inst.Title)
+	d.groupName = termtext.CleanField(displayGroupName(inst.GroupPath))
 	d.sourceTool = inst.Tool
 	d.sourceAccount = inst.Account
 	d.validationErr = ""
@@ -83,7 +83,7 @@ func (d *EditSessionDialog) Show(inst *session.Instance) {
 		{key: session.FieldTitle, label: "Title", kind: editFieldText,
 			input: mkInput("Session title", MaxNameLength, inst.Title)},
 		{key: session.FieldTool, label: "Harness (choose destination first)", kind: editFieldPills,
-			pillOptions: tools, pillCursor: toolCursor},
+			pillOptions: tools, pillLabels: toolPillLabels(tools), pillCursor: toolCursor},
 		// Pin position — anchors the session to the top/bottom of its group,
 		// exempt from the status/recency sort (pin-sessions feature). Applies
 		// to every tool, so it lives in the shared field block.
@@ -234,11 +234,19 @@ func toolPillsForInstance(tool string) ([]string, int) {
 	return presets, len(presets) - 1
 }
 
+// editDialogBaseWidth is the Edit Session box's .Width() up to 80 columns and
+// editDialogInputWidth its text fields' width at that size; both grow on a
+// wider terminal (scaledDialogWidth, grownInputWidth).
+const (
+	editDialogBaseWidth  = 60
+	editDialogInputWidth = 48
+)
+
 func mkInput(placeholder string, charLimit int, initial string) textinput.Model {
-	ti := textinput.New()
+	ti := newTextInput()
 	ti.Placeholder = placeholder
 	ti.CharLimit = charLimit
-	ti.Width = 48
+	ti.Width = editDialogInputWidth
 	ti.SetValue(initial)
 	ti.Blur()
 	return ti
@@ -255,7 +263,7 @@ func (d *EditSessionDialog) ShowRemote(info session.RemoteSessionInfo, remoteNam
 	d.visible = true
 	d.remoteName, d.remoteAccounts, d.remoteAccountsLoaded = remoteName, nil, false
 	d.sessionID = info.ID
-	d.sessionTitle = info.Title
+	d.sessionTitle = termtext.CleanField(info.Title)
 	d.groupName = displayGroupName(info.Group)
 	d.sourceTool = info.Tool
 	d.sourceAccount = info.Account
@@ -267,7 +275,7 @@ func (d *EditSessionDialog) ShowRemote(info session.RemoteSessionInfo, remoteNam
 		{key: session.FieldTitle, label: "Title", kind: editFieldText,
 			input: mkInput("Session title", MaxNameLength, info.Title)},
 		{key: session.FieldTool, label: "Harness (choose destination first)", kind: editFieldPills,
-			pillOptions: tools, pillCursor: toolCursor},
+			pillOptions: tools, pillLabels: toolPillLabels(tools), pillCursor: toolCursor},
 	}
 	if session.CanonicalSwitchHarnessForUI(info.Tool) != "" {
 		opts, labels, cursor := accountPillsForInstance(info.Account, nil)
@@ -645,8 +653,8 @@ func (d *EditSessionDialog) switchSummary() string {
 	if !d.hasField(session.FieldAccount) && session.CanonicalSwitchHarnessForUI(targetHarness) == session.CanonicalSwitchHarnessForUI(d.sourceTool) {
 		targetAccount = d.sourceAccount
 	}
-	source := fmt.Sprintf("%s/%s", d.sourceTool, displayEditAccount(d.sourceAccount))
-	target := fmt.Sprintf("%s/%s", targetHarness, displayEditAccount(targetAccount))
+	source := termtext.CleanField(fmt.Sprintf("%s/%s", d.sourceTool, displayEditAccount(d.sourceAccount)))
+	target := termtext.CleanField(fmt.Sprintf("%s/%s", targetHarness, displayEditAccount(targetAccount)))
 	if session.CanonicalSwitchHarnessForUI(targetHarness) == session.CanonicalSwitchHarnessForUI(d.sourceTool) {
 		return "Current: " + source + " → " + target + "\nsame-harness resume"
 	}
@@ -683,7 +691,7 @@ func (d *EditSessionDialog) View() string {
 	dimStyle := lipgloss.NewStyle().Foreground(ColorComment)
 	helpStyle := lipgloss.NewStyle().Foreground(ColorComment).MarginTop(1)
 
-	dialogWidth := 60
+	dialogWidth := scaledDialogWidth(editDialogBaseWidth, dialogMaxWidth, d.width)
 	if d.width > 0 && d.width < dialogWidth+10 {
 		dialogWidth = d.width - 4
 		if dialogWidth < 24 {
@@ -695,6 +703,14 @@ func (d *EditSessionDialog) View() string {
 		lineWidth = 12
 	}
 	compact := dialogWidth < 45
+	// The text fields widen with the box, so a long title or path does not
+	// scroll inside a 48-cell field on a wide terminal.
+	inputWidth := grownInputWidth(editDialogInputWidth, editDialogBaseWidth, dialogWidth)
+	for i := range d.fields {
+		if d.fields[i].kind == editFieldText {
+			setTextInputWidth(&d.fields[i].input, inputWidth)
+		}
+	}
 
 	dialogStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -713,7 +729,7 @@ func (d *EditSessionDialog) View() string {
 		content.WriteString(titleStyle.Render("Edit Session"))
 	}
 	content.WriteString("\n")
-	content.WriteString(groupInfoStyle.Render("  in group: " + d.groupName))
+	content.WriteString(groupInfoStyle.Render("  in group: " + termtext.CleanField(d.groupName)))
 	content.WriteString("\n")
 	content.WriteString(dimStyle.Render("  session: " + clipEditDialogText(d.sessionTitle, lineWidth-11)))
 	content.WriteString("\n")
@@ -752,9 +768,6 @@ func (d *EditSessionDialog) View() string {
 			content.WriteString(f.input.View())
 		case editFieldPills:
 			labels := f.pillLabels
-			if labels == nil {
-				labels = toolPillLabels(f.pillOptions)
-			}
 			cursor := f.pillCursor
 			if compact && cursor >= 0 && cursor < len(labels) {
 				labels = labels[cursor : cursor+1]
@@ -801,4 +814,15 @@ func (d *EditSessionDialog) View() string {
 
 	dialog := renderFittedDialog(dialogStyle, d.height, sections)
 	return lipgloss.Place(d.width, d.height, lipgloss.Center, lipgloss.Center, dialog)
+}
+
+// restylePlaceholders re-applies the palette's placeholder colour to the
+// inputs Show built, so an open dialog follows a live theme switch.
+func (d *EditSessionDialog) restylePlaceholders() {
+	if d == nil {
+		return
+	}
+	for i := range d.fields {
+		restyleTextInput(&d.fields[i].input)
+	}
 }

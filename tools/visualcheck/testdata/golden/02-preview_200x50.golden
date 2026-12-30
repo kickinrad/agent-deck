@@ -16,7 +16,7 @@ SESSIONS                                                               │ PREVI
    ├─ ○ pi-idle pi                                                     │ ───────────────────────────────────────────────────────── Output ─────────────────────────────────────────────────────────
   ▶├─ ◐ claude-i18n claude                                             │ Claude Code synthetic fixture
    └─ ○ shell-live shell                                               │ ❯
-  ▾ remotes/lab (0) · unreachable: host down · poll <age>              │ fixture received: VC_I18N
+  ▾ remotes/lab (0) · offline                                          │ fixture received: VC_I18N
                                                                        │ esc to interrupt
                                                                        │ नमस्ते दुनिया 🚀🌟 यह परीक्षण है।
                                                                        │ ❯
@@ -47,4 +47,4 @@ SESSIONS                                                               │ PREVI
                                                                        │
                                                                        │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Session:  Enter  Attach  n/N  New/Quick  g  Group  R  Restart  T  Restart Fresh  f/F  Fork  m  MCP  v  Both  s  Skills  H  Shell  o  Send  Q  Queue  c  Copy  V  Copy pane  x  Send …  ↑↓ Nav │ q Quit
+Session:  Enter  Attach  n/N  New/Quick  g  Group  R  Restart  T  Restart Fresh  f/F  Fork  m  MCP  v  Both  s  Skills  H  Shell  o  Msg  Q  Queue  c  Copy  V  Copy pane  x  Send …   ↑↓ Nav │ q Quit

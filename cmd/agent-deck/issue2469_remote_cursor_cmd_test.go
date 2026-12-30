@@ -103,7 +103,7 @@ func TestIssue2469PR3_InboxExportAfterAndCursorCLI(t *testing.T) {
 	drainTestHome(t)
 	if _, err := session.AppendTurnJournal(session.TurnJournalEntry{
 		TS: time.Now().Add(-time.Minute), Child: "w9", Profile: "default", Status: "waiting",
-		Tier: "urgent", UUID: "u9", Text: "question?", Question: true,
+		Tier: "urgent", UUID: "u9", Text: "question?", Reason: session.StopAsking,
 	}, 0); err != nil {
 		t.Fatal(err)
 	}

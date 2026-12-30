@@ -50,14 +50,16 @@ func localSource(selfPath, profile string) Source {
 	}}
 }
 
-// remoteSources is one source per configured remote, in name order.
+// remoteSources is one source per active remote, in name order.
 func remoteSources() []Source {
 	var srcs []Source
 	cfg, err := session.LoadUserConfig()
 	if err == nil && cfg != nil {
 		names := make([]string, 0, len(cfg.Remotes))
-		for n := range cfg.Remotes {
-			names = append(names, n)
+		for n, rc := range cfg.Remotes {
+			if !rc.Paused {
+				names = append(names, n)
+			}
 		}
 		sort.Strings(names)
 		for _, n := range names {
@@ -139,8 +141,8 @@ func remoteRows(infos []session.RemoteSessionInfo, profile string) []Row {
 	rows := make([]Row, 0, len(infos))
 	for _, i := range infos {
 		rows = append(rows, Row{ID: i.ID, Title: i.Title, Group: i.Group, Profile: profile,
-			Status: i.Status, Substate: i.Substate, SubstateDetail: i.SubstateDetail,
-			LastActivityAt: i.LastActivityAt, WaitingSince: i.WaitingSince, CreatedAt: i.CreatedAt, Archived: i.Archived,
+			Status: i.Status, Substate: i.Substate, Stop: i.Stop, ReportTargetID: i.ReportTargetID,
+			LastActivityAt: i.LastActivityAt, CreatedAt: i.CreatedAt, Archived: i.Archived,
 			ConductorName: i.ConductorName, Tool: i.Tool})
 	}
 	return rows

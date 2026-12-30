@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
+	"github.com/asheshgoplani/agent-deck/internal/shellwords"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 	"github.com/asheshgoplani/agent-deck/internal/termtext"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -30,6 +33,71 @@ func fixMalformedTildePath(path string) string {
 	return path
 }
 
+// normalizeLegacyBakedClaudeCommand rewrites narrow pre-#3008 global-search
+// baked command strings stored on claude rows back to the plain "claude" tool
+// command so buildClaudeResumeCommand rebuilds the launch line instead of
+// splicing the baked string after its own exec (exit 127).
+//
+// Only these exact baked shapes are rewritten; anything else is untouched:
+//   - [CLAUDE_CONFIG_DIR=<dir>] exec claude (--resume|--session-id) <id> [perm-flag]
+//   - exec CLAUDE_CONFIG_DIR=<dir> claude [(--resume|--session-id) <id>] [perm-flag]
+//
+// where perm-flag is at most one of --dangerously-skip-permissions or
+// --allow-dangerously-skip-permissions.
+func normalizeLegacyBakedClaudeCommand(tool, command, storedID string) string {
+	if tool != "claude" || command == "" || command == "claude" {
+		return command
+	}
+	trimmed := strings.TrimSpace(command)
+	spans, ok := shellwords.CommandSpans(trimmed)
+	if !ok || len(spans) != 1 || spans[0].Text != trimmed {
+		return command
+	}
+	words, ok := shellwords.Split(trimmed)
+	if !ok || len(words) < 3 {
+		return command
+	}
+
+	isClaudeConfigDir := func(w string) bool {
+		v, ok := strings.CutPrefix(w, "CLAUDE_CONFIG_DIR=")
+		return ok && v != ""
+	}
+
+	var rest []string
+	requireIDFlag := false
+	switch {
+	case words[0] == "exec" && words[1] == "claude":
+		rest = words[2:]
+		requireIDFlag = true
+	case isClaudeConfigDir(words[0]) && words[1] == "exec" && len(words) >= 4 && words[2] == "claude":
+		rest = words[3:]
+		requireIDFlag = true
+	case words[0] == "exec" && isClaudeConfigDir(words[1]) && words[2] == "claude":
+		rest = words[3:]
+	default:
+		return command
+	}
+
+	if len(rest) >= 2 && (rest[0] == "--resume" || rest[0] == "--session-id") {
+		// Keep the explicit ID available to adoptExplicitClaudeSessionID
+		// until the row independently records that same conversation.
+		if rest[1] == "" || rest[1] != storedID || strings.HasPrefix(rest[1], "-") {
+			return command
+		}
+		rest = rest[2:]
+	} else if requireIDFlag {
+		return command
+	}
+
+	if len(rest) == 1 && (rest[0] == "--dangerously-skip-permissions" || rest[0] == "--allow-dangerously-skip-permissions") {
+		rest = rest[1:]
+	}
+	if len(rest) != 0 {
+		return command
+	}
+	return "claude"
+}
+
 // StorageData represents the JSON structure for persistence (kept for migration/compat)
 type StorageData struct {
 	Instances []*InstanceData `json:"instances"`
@@ -40,6 +108,7 @@ type StorageData struct {
 // InstanceData represents the serializable session data
 type InstanceData struct {
 	ID                 string `json:"id"`
+	TransferID         string `json:"transfer_id,omitempty"` // idempotency key for a cross-host move
 	Title              string `json:"title"`
 	ProjectPath        string `json:"project_path"`
 	GroupPath          string `json:"group_path"`
@@ -48,6 +117,9 @@ type InstanceData struct {
 	IsConductor        bool   `json:"is_conductor,omitempty"`         // True if this session is a conductor orchestrator
 	NoTransitionNotify bool   `json:"no_transition_notify,omitempty"` // Suppress transition event dispatch
 	TitleLocked        bool   `json:"title_locked,omitempty"`         // #697: block Claude session-name sync into Title
+
+	TransferFingerprint string `json:"-"`
+
 	// Acknowledged and AcknowledgedAt carry the user's "seen" mark from the
 	// acknowledged columns into a rebuilt session, so a reload does not undo it.
 	Acknowledged   bool      `json:"-"`
@@ -57,9 +129,11 @@ type InstanceData struct {
 	ConductorName string `json:"conductor_name,omitempty"`
 	// ReportsTo mirrors Instance.ReportsTo (tool_data extras zone, issue #3165).
 	ReportsTo string `json:"reports_to,omitempty"`
+	// ForkedFrom mirrors Instance.ForkedFrom (tool_data extras zone, issue #3639).
+	ForkedFrom string `json:"forked_from,omitempty"`
 	// SubcommandPassthrough mirrors Instance.SubcommandPassthrough (#1821).
 	// Persisted via the tool_data extras zone (see
-	// WriteSubcommandPassthroughToToolData), not a dedicated SQL column, so
+	// applySubcommandPassthrough), not a dedicated SQL column, so
 	// it round-trips across binary versions without a schema migration.
 	SubcommandPassthrough bool `json:"subcommand_passthrough,omitempty"`
 	TrackCommandExit      bool `json:"track_command_exit,omitempty"`
@@ -252,6 +326,12 @@ type InstanceData struct {
 
 	KimiSessionID  string    `json:"kimi_session_id,omitempty"`
 	KimiDetectedAt time.Time `json:"-"`
+	// DevinSessionID mirrors Instance.DevinSessionID, stored in the tool_data
+	// extras zone (devin_session_persist.go).
+	DevinSessionID string `json:"devin_session_id,omitempty"`
+	// DevinDetectedAt is when the binding was recorded (tool_data
+	// devin_detected_at).
+	DevinDetectedAt time.Time `json:"-"`
 }
 
 // GroupData represents serializable group data
@@ -283,7 +363,42 @@ type Storage struct {
 // If profile is empty, uses the effective profile (from env var or config).
 // Automatically runs migration from old layout if needed, then opens SQLite.
 // If sessions.json exists and state.db is empty, auto-migrates data.
+//
+// Whether a missing named profile is created depends on the process: the
+// library default creates it, and the agent-deck CLI calls
+// RequireExistingProfiles so only commands that open with OpenStorage and
+// MayCreateProfile can create one.
 func NewStorageWithProfile(profile string) (*Storage, error) {
+	create, report := implicitProfileCreation()
+	st, err := OpenStorage(profile, create)
+	if err != nil && report != nil {
+		name, resolveErr := ResolveProfileForStorageQuiet(profile)
+		if resolveErr != nil {
+			name = profile
+		}
+		report(name, err)
+	}
+	return st, err
+}
+
+// OpenStorage opens a profile's store. With ExistingProfileOnly a named
+// profile without a store is an *UnknownProfileError (or, when its store
+// sits under the other data root, the ErrStoreExistsElsewhere error) and
+// nothing is created: no directory, no database. The default profile is
+// always created on first use.
+//
+// When the process installed SanitizeStorageErrors, the text of every error
+// returned here goes through that one function; errors.Is and errors.As
+// still see the original error.
+func OpenStorage(profile string, create ProfileCreation) (*Storage, error) {
+	st, err := openStorage(profile, create)
+	if err != nil {
+		return nil, sanitizeStorageError(err)
+	}
+	return st, nil
+}
+
+func openStorage(profile string, create ProfileCreation) (*Storage, error) {
 	// Run profile layout migration if needed (safe to call multiple times)
 	needsMigration, err := NeedsMigration()
 	if err != nil {
@@ -311,22 +426,49 @@ func NewStorageWithProfile(profile string) (*Storage, error) {
 		return nil, err
 	}
 
-	// A brand-new store is only created when the profile has no store under
-	// the other data root (stray XDG store incidents, 2026-09-19/20).
-	if err := guardNewProfileStore(effectiveProfile, profileDir); err != nil {
-		return nil, err
-	}
-
-	// Ensure directory exists with secure permissions (0700 = owner only)
-	if err := os.MkdirAll(profileDir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create storage directory: %w", err)
-	}
-
-	// Open SQLite database
 	dbPath := filepath.Join(profileDir, "state.db")
-	db, err := statedb.Open(dbPath)
+	var db *statedb.StateDB
+	hasDB, hasJSON, err := profileStoreState(profileDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open state database: %w", err)
+		return nil, fmt.Errorf("checking profile %q: %w", effectiveProfile, err)
+	}
+	switch {
+	case hasDB && create == ExistingProfileOnly && effectiveProfile != DefaultProfile:
+		// Never recreate a store removed after the check above.
+		if db, err = statedb.OpenExisting(dbPath); err != nil {
+			if _, statErr := os.Stat(dbPath); errors.Is(statErr, fs.ErrNotExist) {
+				return nil, unknownProfileError(effectiveProfile, profileDir)
+			}
+			return nil, fmt.Errorf("failed to open state database: %w", err)
+		}
+	case !hasDB && !hasJSON && create == ExistingProfileOnly && effectiveProfile != DefaultProfile:
+		return nil, unknownProfileError(effectiveProfile, profileDir)
+	default:
+		// A brand-new store is only created when the profile has no store
+		// under the other data root (stray XDG store incidents, 2026-09-19/20).
+		if err := guardNewProfileStore(effectiveProfile, profileDir); err != nil {
+			return nil, err
+		}
+
+		// Ensure directory exists with secure permissions (0700 = owner only)
+		if err := os.MkdirAll(profileDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create storage directory: %w", err)
+		}
+
+		// Open SQLite database. A pre-SQLite sessions.json still migrates
+		// into a new state.db below; that profile already existed.
+		// Schedule the creation notice as soon as this open created the file:
+		// a concurrent opener racing the first WAL switch can return
+		// SQLITE_BUSY after the file is already on disk, and skipping the
+		// notice there would leave no caller announcing the new profile.
+		var created bool
+		db, created, err = statedb.OpenCreating(dbPath)
+		if created && !hasJSON && effectiveProfile != DefaultProfile {
+			defer reportProfileCreated(effectiveProfile)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to open state database: %w", err)
+		}
 	}
 
 	// Create tables if they don't exist.
@@ -400,10 +542,75 @@ func NewReadOnlyStorageWithProfile(profile string) (*Storage, error) {
 	return newReadOnlyStorageWithProfile(profile, statedb.OpenReadOnly)
 }
 
+// DoctorInstances reads the selected profile without initializing storage,
+// running startup cleanup or migrating pending sessions.json rows.
+func DoctorInstances(profile string) ([]*Instance, error) {
+	effective, err := ResolveProfileForStorage(profile)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := GetProfileDir(effective)
+	if err != nil {
+		return nil, err
+	}
+	storage, err := newReadOnlyStorageWithProfile(effective, statedb.OpenReadOnlyNoCreate)
+	if err == nil {
+		instances, err := storage.Load()
+		_ = storage.Close()
+		if err != nil || len(instances) != 0 {
+			return instances, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// The JSON migration imports tmux names when SQLite has no instances.
+	// Only the names are needed to distinguish tracked tmux sessions.
+	path := filepath.Join(dir, "sessions.json")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) && storage != nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var data struct {
+		Instances []struct {
+			Name string `json:"tmux_session"`
+		}
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, err
+	}
+	var instances []*Instance
+	for _, row := range data.Instances {
+		instances = append(instances, &Instance{tmuxSession: &tmux.Session{Name: row.Name}})
+	}
+	return instances, nil
+}
+
 // NewLiveReadOnlyStorageWithProfile reads committed WAL state for authoritative
 // live catalogs and preflight. It does not initialize schema or write rows.
 func NewLiveReadOnlyStorageWithProfile(profile string) (*Storage, error) {
 	return newReadOnlyStorageWithProfile(profile, statedb.OpenReadOnlyLive)
+}
+
+// OpenStorageForRead opens profile's store for a command that only reads it,
+// without writing to it, so the command also works where the data directory
+// is read-only. A store that cannot be opened that way (no store yet, a
+// pending sessions.json, a split root) goes through NewStorageWithProfile,
+// which creates the default profile and names an unknown one.
+func OpenStorageForRead(profile string) (*Storage, error) {
+	if storage, err := NewLiveReadOnlyStorageWithProfile(profile); err == nil {
+		return storage, nil
+	}
+	return NewStorageWithProfile(profile)
 }
 
 func newReadOnlyStorageWithProfile(profile string, open func(string) (*statedb.StateDB, error)) (*Storage, error) {
@@ -595,10 +802,24 @@ func (s *Storage) rememberInstanceSnapshot(inst *Instance, original, stored *sta
 	}
 }
 
+// switchSourceCommand binds a pending load-time migration to the exact
+// command we read. Never normalize a concurrent writer's command for the CAS.
+func (s *Storage) switchSourceCommand(inst *Instance, id statedb.NativeHarnessSwitchIdentity) string {
+	snap := inst.storageSnapshot
+	if snap != nil && snap.dbPath == s.dbPath && snap.stored != nil {
+		row := snap.stored
+		if row.ID == id.ID && row.Tool == id.Tool && row.Command != id.Command &&
+			normalizeLegacyBakedClaudeCommand(row.Tool, row.Command, id.ClaudeSessionID) == id.Command {
+			return row.Command
+		}
+	}
+	return id.Command
+}
+
 // CommitNativeHarnessSwitch persists a same-harness switch after its lifecycle
 // work has completed. Unlike SaveWithGroups, it does not replay a full stale
 // registry snapshot: it compare-and-swaps the source identity and writes only
-// account, tool, and native-ID fields. Monitor status changes and unrelated
+// account, tool, native IDs and any pending command migration. Status and unrelated
 // sessions/edits therefore survive, while a changed account, command, path, or
 // native ID refuses recovery rather than overwriting a newer operation.
 func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitchResult) error {
@@ -613,6 +834,10 @@ func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitc
 
 	source := nativeSwitchStorageIdentity(result.nativeSource)
 	target := nativeSwitchStorageIdentity(result.nativeTarget)
+	if stored := s.switchSourceCommand(inst, source); stored != source.Command && source.Command == target.Command {
+		target.MigrateCommand = true
+		source.Command = stored
+	}
 	// A move of the conversation to another account or harness resets the
 	// transcript limit verdict in the same CAS (the moved transcript still
 	// ends in the old account's rejection); a rollback restores what the
@@ -688,6 +913,8 @@ func (s *Storage) FinalizeCrossHarnessSupersession(source, target *Instance) err
 		ID: target.ID, Tool: target.Tool, Account: target.Account, ProjectPath: target.ProjectPath, Command: target.Command,
 		ClaudeSessionID: target.ClaudeSessionID, CodexSessionID: target.CodexSessionID, ParentSessionID: target.ParentSessionID,
 	}
+	sourceIdentity.Command = s.switchSourceCommand(source, sourceIdentity)
+	targetIdentity.Command = s.switchSourceCommand(target, targetIdentity)
 	_, _, err := s.db.CommitCrossHarnessSupersession(sourceIdentity, targetIdentity, time.Now().UTC())
 	if err != nil {
 		return fmt.Errorf("commit cross-harness supersession: %w", err)
@@ -911,6 +1138,10 @@ var ErrInsertNotPersistent = errors.New("insert not persistent: row dropped by c
 // InsertSessionAndVerify inserts one new snapshot and verifies its presence.
 // The insert and optional groups commit together. Missing rows are reported to
 // the caller; retrying an UPSERT here would undo another writer's deletion.
+var insertSessionVerifyExists = func(s *Storage, id string) (bool, error) {
+	return s.InstanceExists(id)
+}
+
 func (s *Storage) InsertSessionAndVerify(newInstance *Instance, groupTree *GroupTree) error {
 	if newInstance == nil {
 		return fmt.Errorf("nil instance")
@@ -924,7 +1155,7 @@ func (s *Storage) InsertSessionAndVerify(newInstance *Instance, groupTree *Group
 	// committed liveness observation instead of aborting. The instance the
 	// launch goes on to report must describe that merged row.
 	adoptCommittedLiveness(newInstance, rows[0])
-	exists, err := s.InstanceExists(newInstance.ID)
+	exists, err := insertSessionVerifyExists(s, newInstance.ID)
 	if err != nil {
 		return fmt.Errorf("verify insert of %s: %w", newInstance.ID, err)
 	}
@@ -1117,7 +1348,7 @@ func (s *Storage) PersistRevivedInstances(instances []*Instance) error {
 		}
 		updates = append(updates, statedb.InstanceStatusUpdate{
 			ID:     inst.ID,
-			Status: string(inst.Status),
+			Status: string(inst.GetStatusThreadSafe()),
 		})
 	}
 	if len(updates) == 0 {
@@ -1209,98 +1440,124 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 		inst.AutoLinkedChannels,        // RFC §4.7 (G4/C2 fix)
 		inst.Color,                     // issue #391
 	)
-	// #1143: idle_timeout_secs lives in the tool_data extras zone — outside
-	// the positional MarshalToolData signature so legacy binaries that don't
-	// know the key preserve it via MergeToolDataExtras.
-	toolData = WriteIdleTimeoutSecsToToolData(toolData, inst.IdleTimeoutSecs)
-	toolData = WriteFavoriteToToolData(toolData, inst.Favorite, inst.favoriteCleared)
-	// #1821: subcommand_passthrough lives in the same extras zone — see
-	// Instance.SubcommandPassthrough's doc for why losing it on reload must
-	// never silently re-enable claude/codex account-routing treatment for a
-	// command that was never explicitly validated as one.
-	toolData = WriteSubcommandPassthroughToToolData(toolData, inst.SubcommandPassthrough)
-	toolData = writeTrackCommandExitToToolData(toolData, inst.TrackCommandExit)
-	// The launch decision is the launch's to write (pi_socket_persist.go); a
-	// save writes it only for a launch that found no row (a session started
-	// before its first save). Otherwise it is left out, and the stored one is
-	// carried forward.
-	if inst.launchUnrecorded.Load() {
-		toolData = writeLaunchDecisionToToolData(toolData, tmuxName, inst.LaunchedTool, inst.PiSocketExported)
-	}
-	// Identity-injection opt-out lives in the same extras zone so a restart
-	// from any process honours `--no-identity`.
-	toolData = WriteIdentityInjectionDisabledToToolData(toolData, inst.IdentityInjectionDisabled)
-	// Stable conductor identity (conductor_identity.go). Never cleared, so an
-	// empty value leaves the stored key to MergeToolDataExtras.
-	toolData = WriteConductorNameToToolData(toolData, inst.storedConductorName())
-	// Issue #3165: the launcher this session reports to.
-	toolData = WriteReportsToToToolData(toolData, inst.ReportsTo, inst.reportsToCleared)
-	// #2260: the per-session context-level override lives in the same extras
-	// zone so a restart from any process honours `session set ... context-level`.
-	toolData = WriteContextLevelToToolData(toolData, inst.ContextLevel)
-	// #3206: per-session instruction files, read at every spawn.
-	toolData = WriteInstructionsFilesToToolData(toolData, inst.InstructionsFiles)
-	toolData = WriteQueuedMessageToToolData(toolData, inst.QueuedMessage)
-	toolData = WritePromptSuggestionsToToolData(toolData, inst.PromptSuggestions)
-	toolData = WriteWaitTimeoutToToolData(toolData, inst.WaitTimeout)
-	toolData = WriteIntendedSwitchToToolData(toolData, inst.IntendedSwitch)
-	toolData = WriteLimitVerdictResetToToolData(toolData, inst.LimitVerdictResetAt)
-	// #1815: the resume-identity taint travels with the id it describes, so a
-	// writer that saves a discovered conversation id without ever passing
-	// through the resume builder (e.g. `switch-account --no-restart`) cannot
-	// leave an unverified id on disk that the next process treats as recorded.
-	//
-	// Only write the marker when there is a current id to describe it. When
-	// inst.ClaudeSessionID is empty, claude_session_id is OMITTED from this
-	// blob (MarshalToolData's omitempty) and MergeToolDataExtras carries the
-	// prior sticky-preserved id forward unchanged; the taint marker must be
-	// omitted too so it rides along with that same carried-forward id instead
-	// of being overwritten with an explicit `false`. Writing an explicit
-	// false here would erase a persisted taint while the tainted id itself
-	// survives via the sticky merge -- reopening #1815 through this exact
-	// persistence layer (review finding on #1830).
-	if inst.ClaudeSessionID != "" {
-		toolData = WriteClaudeSessionUnverifiedToToolData(toolData, inst.claudeSessionIDIsUnverified())
-	}
-	// #1704 blocker fix: same extras-zone treatment for last_started_at, so
-	// `status --stale` (and ShouldSkipRestart's freshness guard) see a real
-	// value from a fresh CLI process instead of always-zero.
-	toolData = WriteLastStartedAtToToolData(toolData, inst.LastStartedAt)
-	toolData = WriteOpenCodeSessionDirToToolData(toolData, openCodeSessionID, openCodeSessionDir)
-	// Custom [tools.*] conversation id — reboot-safe resume when resume_flag set.
-	// intentionalClear makes sticky MergeToolDataExtras honor operator clears
-	// without breaking stale-empty full-table saves (see generic_session_persist.go).
-	// The genericSessionIDCleared flag is consumed by the save caller after a
-	// successful DB write, not here: converting
-	// without persisting must not drop clear intent.
-	toolData = WriteGenericSessionIDToToolData(toolData, inst.GenericSessionID, inst.GenericDetectedAt, inst.genericSessionIDCleared)
-	// The scope travels with the id, under the same omission/explicit-empty
-	// protocol: a writer that has not observed the binding must not state a
-	// scope for it either.
-	toolData = WriteGenericSessionScopeToToolData(toolData, inst.GenericSessionTool, inst.GenericSessionCommand, inst.GenericSessionLocation, inst.genericSessionIDCleared)
-	// #1846: same treatment for the durable last-activity record, so the
-	// timestamp badge and preview survive a TUI restart instead of
-	// collapsing back to CreatedAt/LastAccessedAt.
-	toolData = WriteLastActivityAtToToolData(toolData, inst.LastActivityAt())
-	// PR #1942 review (P1c): the DeepSeek headless task rides the same extras
-	// zone. For a one-shot the task IS the invocation, so a row that forgets it
-	// can only ever be "restarted" into dsh's usage error.
-	toolData = WriteDeepSeekTaskToToolData(toolData, inst.DeepSeekTask)
-	toolData = WriteHermesSessionIDToToolData(toolData, inst.HermesSessionID)
-	toolData = WriteKimiSessionIDToToolData(toolData, inst.KimiSessionID)
-	// Discovery writes the Antigravity binding under inst.mu; capture the
-	// three fields from one snapshot so a row never mixes two observations.
-	// No caller of instanceToRow holds inst.mu (a nested RLock could deadlock
-	// behind a waiting writer).
 	inst.mu.RLock()
+	account := inst.Account
+	if inst.Tool == "antigravity" {
+		account = inst.antigravityAccountLocked()
+	}
 	antigravityID := inst.AntigravitySessionID
 	antigravityDetectedAt := inst.AntigravityDetectedAt
 	antigravityCleared := inst.antigravitySessionCleared
 	antigravityForkParent := inst.antigravityForkParentID
 	inst.mu.RUnlock()
-	toolData = WriteAntigravitySessionIDToToolData(toolData, antigravityID, antigravityDetectedAt, antigravityCleared)
-	toolData = WriteAntigravityForkParentToToolData(toolData, antigravityForkParent)
-	toolData = WriteCrossHarnessLineageToToolData(toolData, inst.SupersededBy, inst.Supersedes)
+	// Devin's captured conversation id rides the same extras zone; a save that
+	// never observed the binding omits the key and MergeToolDataExtras keeps it.
+	// One snapshot under devinMu, taken before the edit.
+	devinSID, devinDetectedAt := inst.devinBinding()
+	// The tool_data extras zone: every key outside MarshalToolData's
+	// positional fields, applied as edits to one decoded blob (decoded and
+	// encoded once per row, not once per key).
+	toolData = editToolData(toolData, func(m toolDataFields) bool {
+		// #1143: idle_timeout_secs lives in the tool_data extras zone — outside
+		// the positional MarshalToolData signature so legacy binaries that don't
+		// know the key preserve it via MergeToolDataExtras.
+		applyIdleTimeoutSecs(m, inst.IdleTimeoutSecs)
+		applyFavorite(m, inst.Favorite, inst.favoriteCleared)
+		// #1821: subcommand_passthrough lives in the same extras zone — see
+		// Instance.SubcommandPassthrough's doc for why losing it on reload must
+		// never silently re-enable claude/codex account-routing treatment for a
+		// command that was never explicitly validated as one.
+		applySubcommandPassthrough(m, inst.SubcommandPassthrough)
+		applyTrackCommandExit(m, inst.TrackCommandExit)
+		// The launch decision is the launch's to write (pi_socket_persist.go); a
+		// save writes it only for a launch that found no row (a session started
+		// before its first save). Otherwise it is left out, and the stored one is
+		// carried forward.
+		if inst.launchUnrecorded.Load() {
+			applyLaunchDecision(m, tmuxName, inst.LaunchedTool, inst.PiSocketExported)
+		}
+		// Identity-injection opt-out lives in the same extras zone so a restart
+		// from any process honours `--no-identity`.
+		applyIdentityInjectionDisabled(m, inst.IdentityInjectionDisabled)
+		// Stable conductor identity (conductor_identity.go). Never cleared, so an
+		// empty value leaves the stored key to MergeToolDataExtras.
+		applyConductorName(m, inst.storedConductorName())
+		// Issue #3165: the launcher this session reports to.
+		applyReportsTo(m, inst.ReportsTo, inst.reportsToCleared)
+		// #3639: the session this one was forked from. Never cleared.
+		applyForkedFrom(m, inst.ForkedFrom)
+		// #2260: the per-session context-level override lives in the same extras
+		// zone so a restart from any process honours `session set ... context-level`.
+		applyToolDataString(m, toolDataContextLevelKey, inst.ContextLevel)
+		// #3206: per-session instruction files, read at every spawn.
+		applyInstructionsFiles(m, inst.InstructionsFiles)
+		applyToolDataString(m, toolDataQueuedMessageKey, inst.QueuedMessage)
+		applyToolDataString(m, toolDataPromptSuggestionsKey, inst.PromptSuggestions)
+		applyToolDataString(m, toolDataWaitTimeoutKey, inst.WaitTimeout)
+		applyIntendedSwitch(m, inst.IntendedSwitch)
+		applyLimitVerdictReset(m, inst.LimitVerdictResetAt)
+		// #1815: the resume-identity taint travels with the id it describes, so a
+		// writer that saves a discovered conversation id without ever passing
+		// through the resume builder (e.g. `switch-account --no-restart`) cannot
+		// leave an unverified id on disk that the next process treats as recorded.
+		//
+		// Only write the marker when there is a current id to describe it. When
+		// inst.ClaudeSessionID is empty, claude_session_id is OMITTED from this
+		// blob (MarshalToolData's omitempty) and MergeToolDataExtras carries the
+		// prior sticky-preserved id forward unchanged; the taint marker must be
+		// omitted too so it rides along with that same carried-forward id instead
+		// of being overwritten with an explicit `false`. Writing an explicit
+		// false here would erase a persisted taint while the tainted id itself
+		// survives via the sticky merge -- reopening #1815 through this exact
+		// persistence layer (review finding on #1830).
+		if inst.ClaudeSessionID != "" {
+			applyClaudeSessionUnverified(m, inst.claudeSessionIDIsUnverified())
+		}
+		// #1704 blocker fix: same extras-zone treatment for last_started_at, so
+		// `status --stale` (and ShouldSkipRestart's freshness guard) see a real
+		// value from a fresh CLI process instead of always-zero.
+		applyLastStartedAt(m, inst.LastStartedAt)
+		applyOpenCodeSessionDir(m, openCodeSessionID, openCodeSessionDir)
+		// Custom [tools.*] conversation id — reboot-safe resume when resume_flag set.
+		// intentionalClear makes sticky MergeToolDataExtras honor operator clears
+		// without breaking stale-empty full-table saves (see generic_session_persist.go).
+		// The genericSessionIDCleared flag is consumed by the save caller after a
+		// successful DB write, not here: converting
+		// without persisting must not drop clear intent.
+		applyGenericSessionID(m, inst.GenericSessionID, inst.GenericDetectedAt, inst.genericSessionIDCleared)
+		// The scope travels with the id, under the same omission/explicit-empty
+		// protocol: a writer that has not observed the binding must not state a
+		// scope for it either.
+		applyGenericSessionScope(m, inst.GenericSessionTool, inst.GenericSessionCommand, inst.GenericSessionLocation, inst.genericSessionIDCleared)
+		// #1846: same treatment for the durable last-activity record, so the
+		// timestamp badge and preview survive a TUI restart instead of
+		// collapsing back to CreatedAt/LastAccessedAt.
+		applyLastActivityAt(m, inst.LastActivityAt())
+		// PR #1942 review (P1c): the DeepSeek headless task rides the same extras
+		// zone. For a one-shot the task IS the invocation, so a row that forgets it
+		// can only ever be "restarted" into dsh's usage error.
+		applyDeepSeekTask(m, inst.DeepSeekTask)
+		applyHermesSessionID(m, inst.HermesSessionID)
+		applyKimiSessionID(m, inst.KimiSessionID)
+		applyAntigravitySessionID(m, antigravityID, antigravityDetectedAt, antigravityCleared)
+		applyAntigravityForkParent(m, antigravityForkParent)
+		// A named Antigravity slot must stay strict if its data_dir is
+		// later removed, even if it also has settings for another tool.
+		if inst.Tool == "antigravity" && account != "" {
+			m["antigravity_account"] = json.RawMessage("true")
+		}
+		applyDevinSessionID(m, devinSID)
+		applyDevinDetectedAt(m, devinDetectedAt)
+		applyToolDataString(m, "transfer_id", inst.TransferID)
+		applyToolDataString(m, "transfer_fingerprint", inst.TransferFingerprint)
+		if len(inst.transferManifest) != 0 {
+			m["transfer_manifest"] = inst.transferManifest
+		}
+		// The TUI saves the live pointers the switch worker updates, so read
+		// the successor under its lock (#3639).
+		applyCrossHarnessLineage(m, inst.SupersededByThreadSafe(), inst.Supersedes)
+		return true
+	})
 
 	return &statedb.InstanceRow{
 		ID:                  inst.ID,
@@ -1325,7 +1582,7 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 		WorktreePath:        inst.WorktreePath,
 		WorktreeRepo:        inst.WorktreeRepoRoot,
 		WorktreeBranch:      inst.WorktreeBranch,
-		Account:             inst.Account,
+		Account:             account,
 		ArchivedAt:          inst.ArchivedAtThreadSafe(),
 		Pin:                 string(inst.Pin),
 		ToolData:            toolData,
@@ -1390,116 +1647,7 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 	// Convert to InstanceData format (for backward compat with CLI commands)
 	instances := make([]*InstanceData, len(dbRows))
 	for i, r := range dbRows {
-		claudeSID, claudeAt,
-			geminiSID, geminiAt,
-			geminiYolo, geminiModel,
-			opencodeSID, opencodeAt,
-			codexSID, codexAt,
-			latestPrompt, notes, loadedMCPs,
-			toolOpts,
-			sandboxJSON, sandboxContainer,
-			sshHost2, sshRemotePath2,
-			mrEnabled2, addPaths2,
-			mrTempDir2, mrWorktrees2,
-			channels2,
-			extraArgs2,
-			plugins2,
-			pluginChannelLinkDisabled2,
-			autoLinkedChannels2,
-			color2 := statedb.UnmarshalToolData(r.ToolData)
-		sandboxCfg := decodeSandboxConfig(sandboxJSON)
-
-		instances[i] = &InstanceData{
-			ID:                        r.ID,
-			Title:                     termtext.Clean(r.Title),
-			ProjectPath:               r.ProjectPath,
-			GroupPath:                 r.GroupPath,
-			Order:                     r.Order,
-			ParentSessionID:           r.ParentSessionID,
-			IsConductor:               r.IsConductor,
-			NoTransitionNotify:        r.NoTransitionNotify,
-			TitleLocked:               r.TitleLocked,
-			AutoName:                  r.AutoName,
-			AutoNameDescription:       r.AutoNameDescription,
-			Command:                   r.Command,
-			Wrapper:                   r.Wrapper,
-			Tool:                      r.Tool,
-			Status:                    Status(r.Status),
-			CreatedAt:                 r.CreatedAt,
-			LastAccessedAt:            r.LastAccessed,
-			ArchivedAt:                r.ArchivedAt,
-			TmuxSession:               r.TmuxSession,
-			TmuxSocketName:            r.TmuxSocketName,
-			WorktreePath:              r.WorktreePath,
-			WorktreeRepoRoot:          r.WorktreeRepo,
-			WorktreeBranch:            r.WorktreeBranch,
-			Account:                   r.Account,
-			Pin:                       PinMode(r.Pin),
-			ClaudeSessionID:           claudeSID,
-			ClaudeDetectedAt:          claudeAt,
-			GeminiSessionID:           geminiSID,
-			GeminiDetectedAt:          geminiAt,
-			GeminiYoloMode:            geminiYolo,
-			GeminiModel:               geminiModel,
-			OpenCodeSessionID:         opencodeSID,
-			OpenCodeDetectedAt:        opencodeAt,
-			OpenCodeSessionDir:        ReadOpenCodeSessionDirFromToolData(r.ToolData, opencodeSID),
-			CodexSessionID:            codexSID,
-			CodexDetectedAt:           codexAt,
-			LatestPrompt:              latestPrompt,
-			Notes:                     notes,
-			ToolOptionsJSON:           toolOpts,
-			LoadedMCPNames:            loadedMCPs,
-			Sandbox:                   sandboxCfg,
-			SandboxContainer:          sandboxContainer,
-			SSHHost:                   sshHost2,
-			SSHRemotePath:             sshRemotePath2,
-			MultiRepoEnabled:          mrEnabled2,
-			AdditionalPaths:           addPaths2,
-			MultiRepoTempDir:          mrTempDir2,
-			MultiRepoWorktrees:        mrWorktrees2,
-			Channels:                  channels2,
-			ExtraArgs:                 extraArgs2,
-			Plugins:                   plugins2,
-			PluginChannelLinkDisabled: pluginChannelLinkDisabled2,
-			AutoLinkedChannels:        autoLinkedChannels2,
-			Color:                     color2,
-			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
-			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
-			SubcommandPassthrough:     ReadSubcommandPassthroughFromToolData(r.ToolData),
-			TrackCommandExit:          readTrackCommandExitFromToolData(r.ToolData),
-			PiSocketExported:          rowPiSocketExported(r),
-			LaunchedTool:              rowLaunchedTool(r),
-			IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(r.ToolData),
-			ConductorName:             ReadConductorNameFromToolData(r.ToolData),
-			ReportsTo:                 ReadReportsToFromToolData(r.ToolData),
-			ContextLevel:              ReadContextLevelFromToolData(r.ToolData),
-			InstructionsFiles:         ReadInstructionsFilesFromToolData(r.ToolData),
-			QueuedMessage:             ReadQueuedMessageFromToolData(r.ToolData),
-			PromptSuggestions:         ReadPromptSuggestionsFromToolData(r.ToolData),
-			WaitTimeout:               ReadWaitTimeoutFromToolData(r.ToolData),
-			IntendedSwitch:            ReadIntendedSwitchFromToolData(r.ToolData),
-			LimitVerdictResetAt:       ReadLimitVerdictResetFromToolData(r.ToolData),
-			ClaudeSessionIDUnverified: ReadClaudeSessionUnverifiedFromToolData(r.ToolData),
-			LastStartedAt:             ReadLastStartedAtFromToolData(r.ToolData),
-			GenericSessionID:          ReadGenericSessionIDFromToolData(r.ToolData),
-			GenericDetectedAt:         ReadGenericDetectedAtFromToolData(r.ToolData),
-			GenericSessionTool:        genericScopeTool(r.ToolData),
-			GenericSessionCommand:     genericScopeCommand(r.ToolData),
-			GenericSessionLocation:    genericScopeLocation(r.ToolData),
-			LastActivityAt:            ReadLastActivityAtFromToolData(r.ToolData),
-			HookLag:                   ReadHookLagFromToolData(r.ToolData),
-			DeepSeekTask:              ReadDeepSeekTaskFromToolData(r.ToolData),
-			HermesSessionID:           ReadHermesSessionIDFromToolData(r.ToolData),
-			HermesDetectedAt:          ReadHermesDetectedAtFromToolData(r.ToolData),
-			KimiSessionID:             ReadKimiSessionIDFromToolData(r.ToolData),
-			KimiDetectedAt:            ReadKimiDetectedAtFromToolData(r.ToolData),
-			AntigravitySessionID:      ReadAntigravitySessionIDFromToolData(r.ToolData),
-			AntigravityDetectedAt:     ReadAntigravityDetectedAtFromToolData(r.ToolData),
-			AntigravityForkParentID:   ReadAntigravityForkParentFromToolData(r.ToolData),
-			SupersededBy:              ReadCrossHarnessSupersededByFromToolData(r.ToolData),
-			Supersedes:                ReadCrossHarnessSupersedesFromToolData(r.ToolData),
-		}
+		instances[i] = instanceDataFromRow(r)
 	}
 
 	// Convert groups
@@ -1536,7 +1684,9 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 
 	// Load from SQLite
 	queryStarted := time.Now()
-	snapshot, err := s.db.LoadRegistrySnapshot()
+	// The acknowledged column is read in the same transaction as the rows so a
+	// concurrent ack write cannot pair a row with a later seen mark (#3425 N1).
+	snapshot, acks, ackErr, err := s.db.LoadRegistrySnapshotWithStatuses()
 	health.RecordDBQuery(time.Since(queryStarted))
 	if err != nil {
 		return nil, nil, nil, err
@@ -1548,116 +1698,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 		Instances: make([]*InstanceData, len(dbRows)),
 	}
 	for i, r := range dbRows {
-		claudeSID, claudeAt,
-			geminiSID, geminiAt,
-			geminiYolo, geminiModel,
-			opencodeSID, opencodeAt,
-			codexSID, codexAt,
-			latestPrompt, notes, loadedMCPs,
-			toolOpts,
-			sandboxJSON, sandboxContainer,
-			sshHost, sshRemotePath,
-			mrEnabled, addPaths,
-			mrTempDir, mrWorktrees,
-			channels,
-			extraArgs,
-			plugins,
-			pluginChannelLinkDisabled,
-			autoLinkedChannels,
-			color := statedb.UnmarshalToolData(r.ToolData)
-		sandboxCfg := decodeSandboxConfig(sandboxJSON)
-
-		data.Instances[i] = &InstanceData{
-			ID:                        r.ID,
-			Title:                     termtext.Clean(r.Title),
-			ProjectPath:               r.ProjectPath,
-			GroupPath:                 r.GroupPath,
-			Order:                     r.Order,
-			ParentSessionID:           r.ParentSessionID,
-			IsConductor:               r.IsConductor,
-			NoTransitionNotify:        r.NoTransitionNotify,
-			TitleLocked:               r.TitleLocked,
-			AutoName:                  r.AutoName,
-			AutoNameDescription:       r.AutoNameDescription,
-			Command:                   r.Command,
-			Wrapper:                   r.Wrapper,
-			Tool:                      r.Tool,
-			Status:                    Status(r.Status),
-			CreatedAt:                 r.CreatedAt,
-			LastAccessedAt:            r.LastAccessed,
-			ArchivedAt:                r.ArchivedAt,
-			TmuxSession:               r.TmuxSession,
-			TmuxSocketName:            r.TmuxSocketName,
-			WorktreePath:              r.WorktreePath,
-			WorktreeRepoRoot:          r.WorktreeRepo,
-			WorktreeBranch:            r.WorktreeBranch,
-			Account:                   r.Account,
-			Pin:                       PinMode(r.Pin),
-			ClaudeSessionID:           claudeSID,
-			ClaudeDetectedAt:          claudeAt,
-			GeminiSessionID:           geminiSID,
-			GeminiDetectedAt:          geminiAt,
-			GeminiYoloMode:            geminiYolo,
-			GeminiModel:               geminiModel,
-			OpenCodeSessionID:         opencodeSID,
-			OpenCodeDetectedAt:        opencodeAt,
-			OpenCodeSessionDir:        ReadOpenCodeSessionDirFromToolData(r.ToolData, opencodeSID),
-			CodexSessionID:            codexSID,
-			CodexDetectedAt:           codexAt,
-			LatestPrompt:              latestPrompt,
-			Notes:                     notes,
-			ToolOptionsJSON:           toolOpts,
-			LoadedMCPNames:            loadedMCPs,
-			Sandbox:                   sandboxCfg,
-			SandboxContainer:          sandboxContainer,
-			SSHHost:                   sshHost,
-			SSHRemotePath:             sshRemotePath,
-			MultiRepoEnabled:          mrEnabled,
-			AdditionalPaths:           addPaths,
-			MultiRepoTempDir:          mrTempDir,
-			MultiRepoWorktrees:        mrWorktrees,
-			Channels:                  channels,
-			ExtraArgs:                 extraArgs,
-			Plugins:                   plugins,
-			PluginChannelLinkDisabled: pluginChannelLinkDisabled,
-			AutoLinkedChannels:        autoLinkedChannels,
-			Color:                     color,
-			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
-			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
-			SubcommandPassthrough:     ReadSubcommandPassthroughFromToolData(r.ToolData),
-			TrackCommandExit:          readTrackCommandExitFromToolData(r.ToolData),
-			PiSocketExported:          rowPiSocketExported(r),
-			LaunchedTool:              rowLaunchedTool(r),
-			IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(r.ToolData),
-			ConductorName:             ReadConductorNameFromToolData(r.ToolData),
-			ReportsTo:                 ReadReportsToFromToolData(r.ToolData),
-			ContextLevel:              ReadContextLevelFromToolData(r.ToolData),
-			InstructionsFiles:         ReadInstructionsFilesFromToolData(r.ToolData),
-			QueuedMessage:             ReadQueuedMessageFromToolData(r.ToolData),
-			PromptSuggestions:         ReadPromptSuggestionsFromToolData(r.ToolData),
-			WaitTimeout:               ReadWaitTimeoutFromToolData(r.ToolData),
-			IntendedSwitch:            ReadIntendedSwitchFromToolData(r.ToolData),
-			LimitVerdictResetAt:       ReadLimitVerdictResetFromToolData(r.ToolData),
-			ClaudeSessionIDUnverified: ReadClaudeSessionUnverifiedFromToolData(r.ToolData),
-			LastStartedAt:             ReadLastStartedAtFromToolData(r.ToolData),
-			GenericSessionID:          ReadGenericSessionIDFromToolData(r.ToolData),
-			GenericDetectedAt:         ReadGenericDetectedAtFromToolData(r.ToolData),
-			GenericSessionTool:        genericScopeTool(r.ToolData),
-			GenericSessionCommand:     genericScopeCommand(r.ToolData),
-			GenericSessionLocation:    genericScopeLocation(r.ToolData),
-			LastActivityAt:            ReadLastActivityAtFromToolData(r.ToolData),
-			HookLag:                   ReadHookLagFromToolData(r.ToolData),
-			DeepSeekTask:              ReadDeepSeekTaskFromToolData(r.ToolData),
-			HermesSessionID:           ReadHermesSessionIDFromToolData(r.ToolData),
-			HermesDetectedAt:          ReadHermesDetectedAtFromToolData(r.ToolData),
-			KimiSessionID:             ReadKimiSessionIDFromToolData(r.ToolData),
-			KimiDetectedAt:            ReadKimiDetectedAtFromToolData(r.ToolData),
-			AntigravitySessionID:      ReadAntigravitySessionIDFromToolData(r.ToolData),
-			AntigravityDetectedAt:     ReadAntigravityDetectedAtFromToolData(r.ToolData),
-			AntigravityForkParentID:   ReadAntigravityForkParentFromToolData(r.ToolData),
-			SupersededBy:              ReadCrossHarnessSupersededByFromToolData(r.ToolData),
-			Supersedes:                ReadCrossHarnessSupersedesFromToolData(r.ToolData),
-		}
+		data.Instances[i] = instanceDataFromRow(r)
 	}
 
 	// Convert groups
@@ -1675,9 +1716,9 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 
 	// The "seen" mark lives outside the registry snapshot on purpose: putting it
 	// in the snapshot would make every acknowledgment write trigger a reload.
-	// Read it once per load instead. Best effort: without it the session is
-	// rebuilt from its stored status alone, as before.
-	if acks, ackErr := s.db.ReadAllStatuses(); ackErr == nil {
+	// It is read with the rows above, in one transaction. Best effort: without
+	// it the session is rebuilt from its stored status alone, as before.
+	if ackErr == nil {
 		for _, d := range data.Instances {
 			// Running/starting stays authoritative, as in
 			// SetAcknowledgedFromShared: no seen mark and no visit time.
@@ -1708,6 +1749,9 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 				// Known legacy normalization is migration intent, not an incidental
 				// display difference. Commit membership with the group's path move.
 				original.GroupPath = stored.GroupPath
+			}
+			if stored != nil && stored.Command != inst.Command && normalizeLegacyBakedClaudeCommand(stored.Tool, stored.Command, inst.ClaudeSessionID) == inst.Command {
+				original.Command = stored.Command
 			}
 			s.rememberInstanceSnapshot(inst, original, stored)
 		}
@@ -1816,6 +1860,9 @@ func (s *Storage) GetFileMtime() (time.Time, error) {
 
 // convertToInstances converts StorageData to Instance slice
 func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupData, error) {
+	// Every session below reads config.toml through several helpers; check
+	// the file once for the whole conversion.
+	defer HoldUserConfig()()
 
 	// ═══════════════════════════════════════════════════════════════════
 	// MIGRATION: Convert historic default-group paths to one `sessions` group.
@@ -1858,11 +1905,16 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 
 	// Convert to instances
 	instances := make([]*Instance, len(data.Instances))
+	socket := agentpaths.HomeSocket()
 	for i, instData := range data.Instances {
+		if socket != "" {
+			instData.TmuxSocketName = socket
+		}
 		// PERFORMANCE: Use lazy reconnect to defer tmux configuration until first attach
 		// This reduces TUI startup from ~6s to ~2s by avoiding subprocess overhead.
 		// Configuration (EnableMouseMode, ConfigureStatusBar) runs
 		// on-demand via EnsureConfigured() when user interacts with the session.
+		command := normalizeLegacyBakedClaudeCommand(instData.Tool, instData.Command, instData.ClaudeSessionID)
 		var tmuxSess *tmux.Session
 		if instData.TmuxSession != "" {
 			// Convert Status enum to string for tmux package
@@ -1872,7 +1924,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 				instData.TmuxSession,
 				instData.Title,
 				instData.ProjectPath,
-				instData.Command,
+				command,
 				previousStatus,
 			)
 			// Seed the stored socket so every method call on this Session
@@ -1940,6 +1992,8 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 		inst := &Instance{
 			storageProfile:               s.profile,
 			ID:                           instData.ID,
+			TransferID:                   instData.TransferID,
+			TransferFingerprint:          instData.TransferFingerprint,
 			Title:                        termtext.Clean(instData.Title),
 			ProjectPath:                  projectPath,
 			GroupPath:                    groupPath,
@@ -1950,7 +2004,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			TitleLocked:                  instData.TitleLocked,
 			AutoName:                     instData.AutoName,
 			autoNameDescription:          instData.AutoNameDescription,
-			Command:                      instData.Command,
+			Command:                      command,
 			Wrapper:                      instData.Wrapper,
 			Tool:                         instData.Tool,
 			Status:                       instData.Status,
@@ -1998,6 +2052,8 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			hermesBoundAt:                instData.HermesDetectedAt,
 			KimiSessionID:                instData.KimiSessionID,
 			kimiBoundAt:                  instData.KimiDetectedAt,
+			DevinSessionID:               instData.DevinSessionID,
+			DevinDetectedAt:              instData.DevinDetectedAt,
 			SubcommandPassthrough:        instData.SubcommandPassthrough,
 			TrackCommandExit:             instData.TrackCommandExit,
 			PiSocketExported:             instData.PiSocketExported,
@@ -2005,6 +2061,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			IdentityInjectionDisabled:    instData.IdentityInjectionDisabled,
 			ConductorName:                instData.ConductorName,
 			ReportsTo:                    instData.ReportsTo,
+			ForkedFrom:                   instData.ForkedFrom,
 			ContextLevel:                 instData.ContextLevel,
 			InstructionsFiles:            instData.InstructionsFiles,
 			QueuedMessage:                instData.QueuedMessage,

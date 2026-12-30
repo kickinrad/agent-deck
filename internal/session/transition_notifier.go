@@ -98,12 +98,6 @@ type TransitionNotificationEvent struct {
 	// Timestamp. Format: "<child_id>@<turn-signal-hash>".
 	TurnFingerprint string `json:"turn_fingerprint,omitempty"`
 
-	// WakeSubmission records that a completion's idle wake was submitted. The
-	// submission is deliberately durable before dispatch: send --no-wait cannot
-	// prove whether tmux accepted an ambiguous request, so a daemon restart must
-	// not blindly submit the same completion again.
-	WakeSubmission string `json:"wake_submission,omitempty"`
-
 	// Attempts counts producer commit attempts against an unresolvable target
 	// before the record is moved to the dead-letter store (issue #1225). Bounds
 	// the old dropped_no_target ~1/sec runaway to a terminal state.
@@ -134,16 +128,18 @@ type TransitionNotificationEvent struct {
 	// is the child's new final assistant text, capped at [inbox]
 	// max_text_bytes, so the parent acts on the record instead of re-reading
 	// the child. TextHash identifies the text; TurnUUID the transcript record.
-	// Question marks a parent-facing question. Seq is the child's turn-journal
-	// sequence for this turn, FromID the sender of a tagged send.
-	Tier     string `json:"tier,omitempty"`
-	Trigger  string `json:"trigger,omitempty"`
-	TurnUUID string `json:"turn_uuid,omitempty"`
-	TextHash string `json:"text_hash,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Question bool   `json:"question,omitempty"`
-	Seq      int64  `json:"seq,omitempty"`
-	FromID   string `json:"from_id,omitempty"`
+	// Reason says why the child stopped and Asks what it still wants (stop.go).
+	// Seq is the child's turn-journal sequence for this turn, FromID the
+	// sender of a tagged send.
+	Tier     string     `json:"tier,omitempty"`
+	Trigger  string     `json:"trigger,omitempty"`
+	TurnUUID string     `json:"turn_uuid,omitempty"`
+	TextHash string     `json:"text_hash,omitempty"`
+	Text     string     `json:"text,omitempty"`
+	Reason   StopReason `json:"reason,omitempty"`
+	Asks     []Ask      `json:"asks,omitempty"`
+	Seq      int64      `json:"seq,omitempty"`
+	FromID   string     `json:"from_id,omitempty"`
 	// TurnTextInterim marks a record built while the turn's final text was
 	// not in the transcript yet (a tool call or result newer than Text,
 	// TurnFacts.FinalTextPending): TurnUUID names interim text, so a read of
@@ -172,6 +168,15 @@ type TransitionNotificationEvent struct {
 func (e TransitionNotificationEvent) IsUrgent() bool {
 	return e.Tier == "" || e.Tier == TurnTierUrgent
 }
+
+// needsAnswer reports a record somebody has to answer.
+func (e TransitionNotificationEvent) needsAnswer() bool {
+	return (&Stop{Reason: e.Reason}).NeedsAnswer()
+}
+
+// transitionKindAsk marks a child that asks something while it works on:
+// there is no status edge behind the record.
+const transitionKindAsk = "ask"
 
 // transitionKindFinished marks a TransitionNotificationEvent as a worker-
 // asserted task-completion signal rather than a status transition.
@@ -330,11 +335,11 @@ func (n *TransitionNotifier) Close() {}
 
 // Flush serves the bounded-lifetime callers (`notify-daemon --once`, graceful
 // shutdown, deterministic tests). Issue #1225 made delivery a synchronous commit
-// to the durable outbox; what is still in flight is a pi parent's doorbell, whose
-// socket I/O and typed fallback run in this process, so a one-shot pass would
-// exit under them. Flush waits for the doorbells of this notifier's wiring (and
-// any dispatched without one), bounded. A Claude parent's wake needs no wait: its
-// typing is a child process that outlives the pass.
+// to the durable outbox; what is still in flight is a wake doorbell: a pi
+// parent's socket I/O and typed fallback, and the typed wake of any other
+// parent, whose `session send` child is started from a goroutine in this
+// process, so a one-shot pass would exit under them. Flush waits for the
+// doorbells of this notifier's wiring (and any dispatched without one), bounded.
 func (n *TransitionNotifier) Flush() {
 	if n != nil && n.wake != nil {
 		n.wake.legs.Wait(wakeLegBound)
@@ -420,7 +425,7 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 		event.Timestamp = time.Now()
 	}
 
-	if !ShouldNotifyTransition(event.FromStatus, event.ToStatus) {
+	if event.Kind != transitionKindAsk && !ShouldNotifyTransition(event.FromStatus, event.ToStatus) {
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
@@ -441,7 +446,7 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
-	if n.isDuplicate(event) {
+	if event.Kind != transitionKindAsk && n.isDuplicate(event) {
 		event.DeliveryResult = transitionDeliveryDropped
 		return event
 	}
@@ -451,7 +456,9 @@ func (n *TransitionNotifier) NotifyTransition(event TransitionNotificationEvent)
 	// of gating delivery on the parent being idle.
 	committed, transient, reason := n.commitEventToInbox(event)
 	if committed {
-		n.markNotified(event)
+		if event.Kind != transitionKindAsk { // no turn of the child's was notified
+			n.markNotified(event)
+		}
 		event.DeliveryResult = transitionDeliveryCommitted
 		return event
 	}
@@ -594,7 +601,10 @@ func (n *TransitionNotifier) isDuplicate(event TransitionNotificationEvent) bool
 	// Likewise a Codex run signal (issue #2900): the daemon mints one only for
 	// a run it saw start after the child's last decided turn, so a record
 	// without a signal before it is an earlier turn, never this one.
-	if (event.LastOutputHash == "" || record.OutputHash == "") && !(record.OutputHash == "" && (strings.HasPrefix(event.LastOutputHash, "pi-run:") || strings.HasPrefix(event.LastOutputHash, "codex-run:"))) &&
+	// A verified Codex send also proves the first reply after a signal-less boot.
+	distinctRun := strings.HasPrefix(event.LastOutputHash, "pi-run:") || strings.HasPrefix(event.LastOutputHash, "codex-run:") ||
+		(eventAnswersSend(event) && strings.HasPrefix(event.LastOutputHash, "codex-"))
+	if (event.LastOutputHash == "" || record.OutputHash == "") && !(record.OutputHash == "" && distinctRun) &&
 		record.From == event.FromStatus && record.To == event.ToStatus && elapsed <= shortWindowDedupSeconds {
 		return true
 	}
@@ -622,7 +632,7 @@ func (n *TransitionNotifier) isDuplicate(event TransitionNotificationEvent) bool
 // inside the dedup TTL is a duplicate, not a stale signal.
 func (n *TransitionNotifier) outputHashIsStale(event TransitionNotificationEvent) bool {
 	hash := strings.TrimSpace(event.LastOutputHash)
-	if hash == "" {
+	if hash == "" || isStopSignal(hash) {
 		return false
 	}
 	n.mu.Lock()
@@ -778,7 +788,10 @@ func codexTurnSignal(inst *Instance) string {
 	if inst == nil || !IsCodexCompatible(inst.Tool) {
 		return ""
 	}
-	hs := readHookStatusFile(inst.ID)
+	return codexSignalForHook(inst, readHookStatusFile(inst.ID))
+}
+
+func codexSignalForHook(inst *Instance, hs *HookStatus) string {
 	if hs == nil || inst.codexHookFromForeignThread(hs) {
 		return ""
 	}
@@ -827,6 +840,21 @@ func (n *TransitionNotifier) lastNotifiedTurn(childID string) (to, outputHash st
 		return "", "", false
 	}
 	return rec.To, rec.OutputHash, true
+}
+
+// markAttentionClear replaces the boot attention childID's parent was last told
+// of by the clear pane seen at at, after it, for restoreAttentionClear.
+func (n *TransitionNotifier) markAttentionClear(childID string, since, at time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	rec := n.state.Records[childID]
+	kind, toldAt, ok := splitBootAttentionID(rec.OutputHash)
+	if !ok || strings.HasSuffix(kind, ":clear") || !at.After(toldAt) {
+		return
+	}
+	rec.OutputHash = bootAttentionID(since, "clear", at)
+	n.state.Records[childID] = rec
+	_ = n.saveStateLocked()
 }
 
 // lastNotifiedRecord is lastNotifiedTurn plus the record's time.

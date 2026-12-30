@@ -595,11 +595,11 @@ func TestIssue2792_OldSessionEndAfterTheSpawnRecordIsHeld(t *testing.T) {
 				f := newTurnTestFixture(t)
 				st := stubRestartPIDs(t)
 				f.finishedTurn(t)
-				sends := *f.sends
+				sends, before := *f.sends, len(f.inboxRecords(t))
 				respawn := time.Now().Truncate(time.Second).Add(base)
 				st.realRestart(f, respawn, 20*time.Millisecond, 150*time.Millisecond)
 				f.d.emitTurn("default", f.child, f.byID, "running", "error", respawn.Add(time.Second), observed)
-				for _, r := range f.inboxRecords(t) {
+				for _, r := range f.inboxRecords(t)[before:] {
 					if r.IsUrgent() {
 						t.Fatalf("false urgent on a clean idle restart: %q", r.Text)
 					}

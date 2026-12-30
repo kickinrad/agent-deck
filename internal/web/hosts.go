@@ -20,6 +20,7 @@ func parseHost(value string) (allowedHost, bool) {
 		return allowedHost{}, false
 	}
 	var name, port string
+	hasPort := false
 	switch {
 	case strings.HasPrefix(value, "["):
 		if strings.HasSuffix(value, "]") {
@@ -30,11 +31,13 @@ func parseHost(value string) (allowedHost, bool) {
 			if err != nil {
 				return allowedHost{}, false
 			}
+			hasPort = true
 		}
 	case strings.Count(value, ":") > 1:
 		name = value // Unbracketed IPv6 without a port.
 	case strings.Contains(value, ":"):
 		name, port, _ = strings.Cut(value, ":")
+		hasPort = true
 	default:
 		name = value
 	}
@@ -69,7 +72,7 @@ func parseHost(value string) (allowedHost, bool) {
 			return allowedHost{}, false
 		}
 		port = strconv.Itoa(n)
-	} else if strings.HasSuffix(value, ":") {
+	} else if hasPort {
 		return allowedHost{}, false
 	}
 	return allowedHost{name, port}, true
@@ -111,10 +114,32 @@ func (s *Server) allowHosts(next http.Handler) http.Handler {
 					return
 				}
 			}
+			if bound, ok := s.boundHost(); ok && host.name == bound.name && host.port == bound.port {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		http.Error(w, "unrecognized Host; set [web] allowed_hosts or --allowed-host", http.StatusMisdirectedRequest)
 	})
+}
+
+// boundHost is the exact IP literal and port Listen bound (WT5-1). The
+// startup line names this address (webShownAddr) when --listen is a
+// hostname, so it must not answer 421. Only that one literal on that one
+// port is added: no other address the name resolves to, no interface IPs.
+// A wildcard bind (0.0.0.0 or ::) adds nothing. It is read per request
+// under listenerMu, and Listen sets it before anything is served.
+func (s *Server) boundHost() (allowedHost, bool) {
+	tcp, ok := s.BoundAddr().(*net.TCPAddr)
+	if !ok || tcp == nil || tcp.IP.IsUnspecified() || tcp.Zone != "" {
+		return allowedHost{}, false
+	}
+	ip, ok := netip.AddrFromSlice(tcp.IP)
+	if !ok {
+		return allowedHost{}, false
+	}
+	return allowedHost{ip.Unmap().String(), strconv.Itoa(tcp.Port)}, true
 }
 
 func appendMachineHostname(allowed []allowedHost) []allowedHost {

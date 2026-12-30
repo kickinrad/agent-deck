@@ -52,10 +52,12 @@ const (
 //   - Empty sessionID + !intentionalClear: omits both keys so a stale full-table
 //     save cannot wipe a binding written concurrently via WriteGenericSessionBinding.
 func WriteGenericSessionIDToToolData(td json.RawMessage, sessionID string, detectedAt time.Time, intentionalClear bool) json.RawMessage {
-	m := map[string]json.RawMessage{}
-	if len(td) > 0 {
-		_ = json.Unmarshal(td, &m)
-	}
+	return editToolData(td, func(m toolDataFields) bool {
+		return applyGenericSessionID(m, sessionID, detectedAt, intentionalClear)
+	})
+}
+
+func applyGenericSessionID(m toolDataFields, sessionID string, detectedAt time.Time, intentionalClear bool) bool {
 	if sessionID == "" {
 		if intentionalClear {
 			m[toolDataGenericSessionIDKey] = json.RawMessage(`""`)
@@ -74,8 +76,7 @@ func WriteGenericSessionIDToToolData(td json.RawMessage, sessionID string, detec
 			delete(m, toolDataGenericDetectedAtKey)
 		}
 	}
-	out, _ := json.Marshal(m)
-	return out
+	return true
 }
 
 // ReadGenericSessionIDFromToolData extracts generic_session_id from the blob.
@@ -139,7 +140,15 @@ func (i *Instance) persistGenericSessionIDIfChanged(sessionID string) {
 	if i == nil || sessionID == "" {
 		return
 	}
-	scope := i.currentGenericSessionScope()
+	i.persistGenericSessionIDIfChangedIn(sessionID, i.currentGenericSessionScope())
+}
+
+// persistGenericSessionIDIfChangedIn is persistGenericSessionIDIfChanged with
+// the current scope given (genericSessionScopeFor).
+func (i *Instance) persistGenericSessionIDIfChangedIn(sessionID string, scope genericSessionScope) {
+	if i == nil || sessionID == "" {
+		return
+	}
 	if i.GenericSessionID == sessionID && i.recordedGenericSessionScope() == scope {
 		return
 	}
@@ -160,7 +169,7 @@ func (i *Instance) persistGenericSessionIDIfChanged(sessionID string) {
 	if err != nil {
 		sessionLog.Warn("generic_session_bind_persist_failed",
 			slog.String("instance_id", logging.SanitizeValue(i.ID)),
-			slog.String("tool", logging.SanitizeValue(i.Tool)),
+			slog.String("tool", logging.SanitizeValue(scope.Tool)),
 			slog.String("session_id_fingerprint", fingerprintSessionID(sessionID)),
 			slog.String("error", logging.SanitizeValue(err.Error())))
 	}

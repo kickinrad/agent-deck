@@ -6,8 +6,6 @@ package voicedesk
 import (
 	"strings"
 	"testing"
-
-	"github.com/asheshgoplani/agent-deck/internal/needsme"
 )
 
 func r2Acts(h *harness) string { return strings.Join(h.deck.acts, ",") }
@@ -212,7 +210,7 @@ func TestR2G6_2b_OtherProfileNext(t *testing.T) {
 			h := newHarness(t)
 			h.desk.Config = cfg
 			h.addSession(Session{ID: "p2000001-1700000001", Title: "otter-notes", Group: "team/alex", Profile: "otherprof", Status: "waiting",
-				Reason: "asks a question", WaitingSeconds: 99999, LastActivity: t0})
+				Reason: "asks a question", NeedsOwner: true, WaitingSeconds: 99999, LastActivity: t0})
 			for _, s := range []string{"take me to the next one", "agla wala kholo"} {
 				got := h.do(Request{Sentence: s, Profile: "work"})
 				g6Obs(t, s, got)
@@ -221,22 +219,6 @@ func TestR2G6_2b_OtherProfileNext(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestR2G6_3_ItWaitingForYou(t *testing.T) {
-	reason := needsme.Reason("", "")
-	t.Logf("OBS needsme.Reason(\"\", \"\") = %q", reason)
-	for _, sub := range []string{"", "idle-at-empty-prompt", "model-unavailable", "account-blocked", "process-exited", "auth-401"} {
-		h := newHarness(t)
-		h.addSession(Session{ID: "w4000001-1700000001", Title: "garden-planner", Group: "team/alex", Profile: "work", Status: "waiting",
-			Substate: sub, Reason: needsme.Reason(sub, ""), WaitingSeconds: 99999, LastActivity: t0})
-		got := h.say("take me to the next one")
-		g6Obs(t, "next (substate "+sub+")", got)
-		if strings.Contains(got.Say, ", it waiting for you") || strings.Contains(got.Say, ", it model unavailable") ||
-			strings.Contains(got.Say, ", it account blocked") || strings.Contains(got.Say, ", it process exited") {
-			t.Errorf("SAY ungrammatical: %q", got.Say)
-		}
 	}
 }
 

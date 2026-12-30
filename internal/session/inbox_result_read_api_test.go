@@ -45,7 +45,7 @@ func TestNoteResultRead_RecordsTurnsReadPerChild(t *testing.T) {
 	for name, ev := range map[string]TransitionNotificationEvent{
 		"other turn": {ChildSessionID: "c", Kind: transitionKindFinished, TurnUUID: "u3", Timestamp: t0.Add(-time.Hour)},
 		"no turn":    {ChildSessionID: "c", Kind: transitionKindFinished, Timestamp: t0.Add(-time.Hour)},
-		"question":   {ChildSessionID: "c", ToStatus: "waiting", Question: true, TurnUUID: "u1"},
+		"question":   {ChildSessionID: "c", ToStatus: "waiting", Reason: StopAsking, TurnUUID: "u1"},
 		"error":      {ChildSessionID: "c", ToStatus: "error", TurnUUID: "u1"},
 		"remote":     {ChildSessionID: "c", Kind: transitionKindFinished, SourceRemote: "box", TurnUUID: "u1"},
 		"digest":     {ChildSessionID: "c", ToStatus: "waiting", OverflowTurns: 3, TurnUUID: "u1"},

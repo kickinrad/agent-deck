@@ -152,7 +152,7 @@ func (h *Home) processHookPass() {
 	live := make(map[string]struct{}, len(instances))
 	for _, inst := range instances {
 		live[inst.ID] = struct{}{}
-		if !session.HookStatusTool(inst.Tool) || !h.isPolledByMe(inst.ID) {
+		if !session.HookStatusTool(inst.GetToolThreadSafe()) || !h.isPolledByMe(inst.ID) {
 			continue
 		}
 		hs := h.hookWatcher.GetHookStatus(inst.ID)
@@ -177,6 +177,10 @@ func (h *Home) processHookPass() {
 		}
 	}
 	if len(changed) == 0 {
+		// The pass can refresh a latest prompt without changing a status.
+		if h.webLatestPromptsChanged(instances) {
+			h.publishWebSessionStates(instances)
+		}
 		return
 	}
 	if db := statedb.GetGlobal(); db != nil {

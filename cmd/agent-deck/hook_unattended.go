@@ -17,6 +17,21 @@ import (
 // Claude turn either: a pi started inside a Claude turn inherits its
 // AGENTDECK_INSTANCE_ID, and its session_start must not clear that turn's
 // origin.
+// otherAgentShapedPayload reports another agent's hook payload shape: Codex
+// (turn_id) or Cursor (conversation_id). The pane's own Claude never sends one.
+func otherAgentShapedPayload(p hookPayload) bool {
+	return rawString(p.TurnID) != "" || strings.TrimSpace(p.ConversationID) != ""
+}
+
+// isPromptOrStopHookEvent matches the events that may consume the inbox.
+func isPromptOrStopHookEvent(event string) bool {
+	switch normalizeHookEventKey(event) {
+	case "userpromptsubmit", "stop":
+		return true
+	}
+	return false
+}
+
 func claudeTurnEdge(p hookPayload) string {
 	if rawString(p.TurnID) != "" || p.ConversationID != "" || p.Source == "pi" {
 		return ""
@@ -40,7 +55,7 @@ func claudeTurnEdge(p hookPayload) string {
 // message shown to the model).
 func unattendedDenyDecision(origin, what string) string {
 	msg := fmt.Sprintf("Denied: this turn was started by %s and nobody is watching to approve %s. "+
-		"Do not retry it. Write one NEED: line asking the owner for it, then stop.", origin, what)
+		"Do not retry it. Write one line \"ASK approval: <what you want to do>?\" for it, then go on with what does not depend on it.", origin, what)
 	out, _ := json.Marshal(map[string]any{
 		"hookSpecificOutput": map[string]any{
 			"hookEventName": "PermissionRequest",
@@ -69,7 +84,7 @@ func permissionRequestSummary(p hookPayload) string {
 }
 
 // denyUnattendedPermission answers a permission prompt in an order or
-// heartbeat turn with deny, and queues one urgent NEED for the owner on the
+// heartbeat turn with deny, and queues one urgent ASK for the owner on the
 // conductor's human outbox (the bridge forwards urgent at once).
 func denyUnattendedPermission(instanceID, origin string, p hookPayload) {
 	what := permissionRequestSummary(p)
@@ -85,9 +100,9 @@ func denyUnattendedPermission(instanceID, origin string, p hookPayload) {
 			slog.String("instance", instanceID), slog.String("origin", origin), slog.String("what", what))
 		return
 	}
-	need := fmt.Sprintf("NEED: %s (%s turn) wanted %s; denied because nobody was watching. Reply to allow it.",
+	ask := fmt.Sprintf("ASK approval: %s (%s turn) wanted %s, denied because nobody was watching. Allow it?",
 		session.ConductorSessionTitle(conductor), origin, what)
-	if _, _, err := session.AppendHumanOutbox(conductor, session.TurnTierUrgent, need); err != nil {
-		hookHandlerLog.Warn("unattended_need_queue_failed", slog.String("conductor", conductor), slog.String("error", err.Error()))
+	if _, _, err := session.AppendHumanOutbox(conductor, session.TurnTierUrgent, ask); err != nil {
+		hookHandlerLog.Warn("unattended_ask_queue_failed", slog.String("conductor", conductor), slog.String("error", err.Error()))
 	}
 }

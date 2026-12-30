@@ -6,24 +6,25 @@
 
 Agent Deck works with any terminal-based AI tool:
 
-| Tool | Integration Level |
-|------|-------------------|
-| **Claude Code** | Full (status, MCP, fork, resume) |
-| **Gemini CLI** | Full (status, MCP, resume) |
-| **Antigravity CLI** (`agy`) | Launch, terminal status detection, organization, resume, fork |
-| **OpenCode** | Status detection, MCP, organization, fork |
-| **OpenCode 2** (`opencode2`) | Status detection, MCP, model/agent selection, launch, resume, fork |
-| **Codex** | Status detection, MCP, organization, conductor, fork |
-| **Copilot** | Status detection, organization, launch |
-| **Crush** (charmbracelet/crush) | Status detection, organization, launch |
-| **Muse Code** (`muse`) | Status detection, organization, launch, resume |
-| **Cursor** (terminal) | Status detection (hook-driven), MCP, organization |
-| **Hermes Agent** | Status detection (hook-driven, `agent-deck hermes-hooks install`), organization, launch |
-| **pi** (`pi-coding-agent`) | Status detection (hook-driven), organization, launch, resume, fork |
-| **DeepSeek Harness** (`dsh`) | Status detection, organization, launch, restart, per-account `DSH_HOME` |
-| **Oh My Pi** (`omp`) | Status detection, organization, launch, restart, resume, fork, project skills |
-| **Kimi Code** (`kimi`) | Status detection (hook-driven with pane fallback), organization, launch, native session-ID persistence, restart/resume, model catalog |
-| **Custom tools** | Configurable via `[tools.*]` in config.toml |
+| Tool | `-c` name | Integration Level |
+|------|-----------|-------------------|
+| **Claude Code** | `claude` | Full (status, MCP, fork, resume) |
+| **Gemini CLI** | `gemini` | Full (status, MCP, resume) |
+| **Antigravity CLI** (`agy`) | `antigravity` | Launch, terminal status detection, organization, resume, fork |
+| **OpenCode** | `opencode` | Status detection, MCP, organization, fork |
+| **OpenCode 2** (`opencode2`) | `opencode2` | Status detection, MCP, model/agent selection, launch, resume, fork |
+| **Codex** | `codex` | Status detection, MCP, organization, conductor, fork |
+| **Copilot** | `copilot` | Status detection, organization, launch |
+| **Crush** (charmbracelet/crush) | `crush` | Status detection, organization, launch |
+| **Muse Code** (`muse`) | `muse` | Status detection, organization, launch, resume |
+| **Cursor** (terminal) | `cursor` | Status detection (hook-driven), MCP, organization |
+| **Hermes Agent** | `hermes` | Status detection (hook-driven, `agent-deck hermes-hooks install`), organization, launch |
+| **pi** (`pi-coding-agent`) | `pi` | Status detection (hook-driven), organization, launch, resume, fork |
+| **DeepSeek Harness** (`dsh`) | `deepseek` | Status detection, organization, launch, restart, per-account `DSH_HOME` |
+| **Oh My Pi** (`omp`) | `omp` | Status detection, organization, launch, restart, resume, fork, project skills |
+| **Kimi Code** (`kimi`) | `kimi` | Status detection (hook-driven with pane fallback), organization, launch, native session-ID persistence, restart/resume, model catalog |
+| **Devin CLI** (`devin`) | `devin` | Status detection, organization, launch, native session-ID persistence, restart/resume |
+| **Custom tools** | your `[tools.<name>]` | Configurable via `[tools.*]` in config.toml |
 
 Install [Antigravity CLI](https://antigravity.google/docs/getting-started/), then
 choose `antigravity` in the session picker or run `agent-deck launch -c antigravity .`.
@@ -51,7 +52,9 @@ forks use the session API rather than unsupported V1 TUI flags; MCP writes use
 V2's `mcp.servers` structure. The global OpenCode config is read from and written to
 `$XDG_CONFIG_HOME/opencode/opencode.json` when `XDG_CONFIG_HOME` is set (as OpenCode
 itself does), otherwise `~/.config/opencode/opencode.json`. V2 status uses the shared service rather than
-V1's per-session SSE port, with terminal fallback when service status is unavailable.
+V1's per-session SSE port, with terminal fallback when service status is unavailable. Agent Deck connects to the URL
+`opencode service status` reports; a service listening on all interfaces (`0.0.0.0`, `::`)
+is reached over loopback, and a URL on another machine is refused.
 Service-based forks must run on the target host; this local fork path does not
 call a local service on behalf of SSH or sandbox sessions.
 
@@ -101,6 +104,27 @@ profile takes a resume flag — see [docs/tools/deepseek.md](../../docs/tools/de
 
 Hide tools you don't use from the new-session picker with `[ui].hidden_tools` (applies to TUI and web; `shell` is always available).
 
+### Claude launch wrappers
+
+A one-word absolute Claude wrapper is managed like claude; anything else is run as written.
+
+- **One word:** `-c` names a single executable by absolute path, or by a path
+  starting with `~/` or `$HOME/`, with no spaces, no arguments, no trailing
+  `/` and no other shell syntax (quotes, `$`, backticks, `|`, `;`, `&`, `<`,
+  `>`, globs, braces), and its file name contains `claude`. For example:
+  `agent-deck launch . -c ~/bin/wrap-claude`. Agent Deck runs it in place of
+  `claude` with the normal session id, model, effort, name, identity and
+  launch options, on the first start, every restart, restart fresh and local
+  fork, so the wrapper must forward its arguments to Claude. The session keeps
+  the path exactly as you wrote it. Sandboxed forks do not inherit a host
+  executable. A session with its own `-wrapper` is not managed this way.
+- **Anything else** (a relative path such as `./bin/wrap-claude`, a bare name
+  on `PATH`, a wrapper with arguments such as `-c 'wrap-claude --gateway A'`,
+  an `env`, `timeout` or other launcher prefix, `sh -c '...'`, pipes,
+  variables) runs as written, exactly as in earlier
+  releases. To get the managed launch, put the gateway settings in the wrapper
+  script and pass only its absolute path to `-c`.
+
 ### Vendor terms and logins
 
 **Claude Code.** Agent Deck runs the unmodified `claude` CLI with your own login and never reads, copies or reuses a login token to call Anthropic itself. Plan limits assume ordinary individual use, so for heavy many-session or unattended orchestration use an API key or a Team/Enterprise plan. For long-lived logins in sandboxes or on always-on hosts, create a token with Anthropic's own `claude setup-token` and pass it as `CLAUDE_CODE_OAUTH_TOKEN` through the existing `env_file` setting (a file containing `export CLAUDE_CODE_OAUTH_TOKEN=...`, mode 0600):
@@ -134,11 +158,13 @@ Track token usage and costs across all your AI agent sessions in real-time.
 - **TUI dashboard** — press `$` to view today/week/month costs, top sessions, model breakdown
 - **Web dashboard** — `/costs` page with Chart.js charts, group drill-down, session detail views, SSE live updates
 - **Budget limits** — configurable daily/weekly/monthly/per-group/per-session limits with 80% warning and 100% hard stop (untested)
-- **Historical sync** — `agent-deck costs sync` backfills cost data from existing Claude, Codex and Antigravity transcripts; re-running it imports nothing twice
-- **Recompute costs** — `agent-deck costs recompute` recalculates `cost_microdollars` for every cost event using current pricing data. Pass `--dry-run` to preview.
+- **Token tracking for every transcript** — `agent-deck costs sync [--days N]` (and a background sync every 30 minutes in the TUI/web server, `[costs] sync_interval_minutes`) records input, output, cache read and cache write tokens per message, model, session, project and account from the Claude transcripts of every config dir (`~/.claude`, `~/.claude-<slot>`), deck sessions or not, subagents and workflow agents included. Each API message counts once. Codex and Antigravity deck sessions are read from their own transcripts.
+- **Per project and per account** — `agent-deck costs projects` and `agent-deck costs accounts` (`--days N`, `--json`) show tokens and an estimated cost at API list prices; subscription logins are not billed per token, and `costs accounts` adds each account's 5h/7d limit use when `agent-deck limits` is on. An account is named after the `[profiles.<name>.claude]` slot whose `config_dir` it is (as `stats` and sessions name it), else after its dir (`~/.claude` is `default`, `~/.claude-<slot>` is `<slot>`). Tokens of a model with no known price are flagged, never shown as $0 (`costs summary` prints `unpriced`).
+- **Recompute costs** — `agent-deck costs recompute` recalculates `cost_microdollars` for every cost event using current pricing data. Useful after a pricing-data update to retroactively price events that landed at $0 because the model was missing from the pricer. Pass `--dry-run` to preview.
 - **Reprice $0 events** — `agent-deck costs reprice` (or `costs sync --reprice`) prices only the events stored at $0 because their model was missing from the pricer, and leaves every priced event as recorded.
 - **Export** — CSV/JSON export from web dashboard
 - **Dashboard data from the CLI** — `agent-deck costs daily|sessions|models|groups|budgets --json` returns the same figures and shapes as the web dashboard (`sessions`, `models` and `groups` take `--period today|7d|30d|all`). See the CLI reference for the JSON fields.
+- **Coverage per harness** — which harnesses report tokens, cost, status, links and errors, and how: [harness capture coverage](../reference/obs-harness-coverage.md). A signal a harness cannot report is shown as `n/a`, not `0`
 
 ```toml
 # Optional config ($XDG_CONFIG_HOME/agent-deck/config.toml;

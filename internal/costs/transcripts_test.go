@@ -34,12 +34,6 @@ const codexRollout = `{"timestamp":"2026-12-16T17:28:46Z","type":"session_meta",
 {"timestamp":"2026-12-16T17:32:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3000,"cached_input_tokens":1400,"output_tokens":150},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1000,"output_tokens":50}}}}
 `
 
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-}
-
 func agyTranscriptPath(root, conversation string) string {
 	return filepath.Join(root, "brain", conversation, ".system_generated", "logs", "transcript.jsonl")
 }
@@ -79,7 +73,6 @@ func TestSyncFromTranscripts_AntigravityAndCodexDedupe(t *testing.T) {
 	sessions := []costs.SyncSession{
 		{InstanceID: "deck-agy", Tool: costs.ToolAntigravity, TranscriptPath: agy},
 		{InstanceID: "deck-codex", Tool: costs.ToolCodex, TranscriptPath: codex},
-		{InstanceID: "deck-other", Tool: "gemini", TranscriptPath: codex},
 	}
 
 	res := costs.SyncFromTranscripts(store, pricer, sessions)
