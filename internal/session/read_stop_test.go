@@ -191,3 +191,16 @@ func TestReadStop_UnknownDialogTrustsTheHook(t *testing.T) {
 		t.Fatalf("%+v, settled %v", stop, settled)
 	}
 }
+
+// A quiet Codex turn whose pane cannot be read is still open.
+func TestReadStop_QuietCodexWithAnUnreadablePane(t *testing.T) {
+	f := newStopFixture(t, "codex", "blocked")
+	quiet := time.Now().Add(-10 * codexQuietTurn)
+	if err := os.Chtimes(f.transcript, quiet, quiet); err != nil {
+		t.Fatal(err)
+	}
+	stopPane = func(*Instance) (string, bool) { return "", false }
+	if got := f.read(StatusWaiting); got.Reason != StopNone {
+		t.Fatalf("its rollout says that the turn is open: %+v", got)
+	}
+}

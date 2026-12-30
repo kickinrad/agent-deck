@@ -183,7 +183,7 @@ func codexStillWorks(inst *Instance, path string, now time.Time) bool {
 		return true
 	}
 	raw, ok := stopPane(inst)
-	return ok && !codexContentAtComposer(inst.Tool, tmux.StripANSI(raw)) && !PaneMenuOpen(inst.Tool, raw)
+	return !ok || (!codexContentAtComposer(inst.Tool, tmux.StripANSI(raw)) && !PaneMenuOpen(inst.Tool, raw))
 }
 
 func codexTurnOpen(path string) bool {
