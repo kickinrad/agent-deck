@@ -70,7 +70,7 @@ func TestIssue3053_StopHookReplyDeliveredOnce(t *testing.T) {
 	if err != nil || !blocked || dec.Decision != "block" {
 		t.Fatalf("expected block for urgent reply: dec=%+v blocked=%v err=%v", dec, blocked, err)
 	}
-	for _, want := range []string{"New session messages (normal inbox delivery;", "reply from=sender reviewer: waiting", "Please review the patch."} {
+	for _, want := range []string{"New session messages (normal inbox delivery;", "reply from=sender reviewer: silent", "Please review the patch."} {
 		if !strings.Contains(dec.Reason, want) {
 			t.Errorf("reason missing %q:\n%s", want, dec.Reason)
 		}

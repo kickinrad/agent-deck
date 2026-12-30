@@ -204,10 +204,10 @@ func isWakeTarget(target *Instance, targetKind string) bool {
 
 // wakeParentsHarness reports whether [inbox] wake_parents may wake a parent
 // running tool: a Claude-compatible one (its prompt-time drain injects the
-// records), the codex tool itself or agy (the wake line tells it to drain). A
+// records) or the codex tool itself (the wake line tells it to drain). A
 // shell or an unknown harness could run a typed line as a command.
 func wakeParentsHarness(tool string) bool {
-	return IsClaudeCompatible(tool) || wakeDrainHarness(tool)
+	return IsClaudeCompatible(tool) || isWakeableCodexTool(tool)
 }
 
 // isWakeableCodexTool reports whether tool is the Codex harness this wake

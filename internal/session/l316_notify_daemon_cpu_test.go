@@ -533,6 +533,9 @@ func TestL316_PermissionPromptAfterQuietPanePass_NotDroppedAsSilentSettle(t *tes
 	// PermissionRequest hook fires (waiting, inside blockingHookGrace so no
 	// pane capture runs on the hook fast path).
 	writeHook("waiting", "PermissionRequest", time.Now().Unix())
+	prevPane := stopPane
+	t.Cleanup(func() { stopPane = prevPane })
+	stopPane = func(*Instance) (string, bool) { return "", false } // no frame: the hook alone says it is blocked
 	d.SyncOnce(context.Background())
 	d.Flush()
 

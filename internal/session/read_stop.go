@@ -250,7 +250,18 @@ func blockedOn(inst *Instance, ev stopEvidence) (prompt string, open, sure bool)
 		return prompt, byHook, true
 	}
 	if !PaneMenuOpen(inst.Tool, raw) {
-		return "", false, !byHook || ev.now.Sub(hookReceivedAt(ev.hook)) >= blockingHookGrace
+		if !byHook {
+			return "", false, true
+		}
+		if ev.now.Sub(hookReceivedAt(ev.hook)) < blockingHookGrace {
+			return "", false, false
+		}
+		// The dialog closed, or it is one no detector knows.
+		switch tmux.NewPromptDetector(PromptDetectorTool(inst.Tool)).ClassifySubstate(tmux.StripANSI(raw)) {
+		case tmux.SubstateIdleAtEmptyPrompt, tmux.SubstateRunning:
+			return "", false, true
+		}
+		return prompt, true, true
 	}
 	if prompt == "" {
 		prompt = panePrompt(raw)

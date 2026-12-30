@@ -94,7 +94,7 @@ func TestPR5_SiblingReplyIsCommittedUrgentToSenderAndToParent(t *testing.T) {
 	parentRecs := f.inboxRecords(t)
 	if len(parentRecs) != 1 || parentRecs[0].Trigger != TurnTriggerSend || parentRecs[0].FromID != sib.ID ||
 		parentRecs[0].TargetKind != "parent" || parentRecs[0].Tier != TurnTierUrgent {
-		t.Fatalf("parent must keep exactly its own copy (info: a plain reply): %+v", parentRecs)
+		t.Fatalf("parent must keep exactly its own copy (a plain reply): %+v", parentRecs)
 	}
 	replies, err := ReadInboxEvents(sib.ID)
 	if err != nil {
@@ -111,13 +111,13 @@ func TestPR5_SiblingReplyIsCommittedUrgentToSenderAndToParent(t *testing.T) {
 	if f.woken[sib.ID] != 1 || f.kinds[sib.ID] != "reply" {
 		t.Fatalf("the non-conductor sender must be woken once as a reply target: woken=%v kinds=%v", f.woken, f.kinds)
 	}
-	if f.woken[f.parent.ID] != 0 {
-		t.Fatalf("the parent is not woken for a plain reply: woken=%v", f.woken)
+	if f.woken[f.parent.ID] != 1 {
+		t.Fatalf("the parent is woken once for the stop: woken=%v", f.woken)
 	}
 
 	// The reply drains into the sender's next turn, labelled as a reply.
 	text, _, err := DrainForPrompt(sib.ID)
-	if err != nil || !strings.Contains(text, "- [urgent] reply from="+f.child.ID+" board-zero: waiting\n    The API listens on 8443.") {
+	if err != nil || !strings.Contains(text, "- [urgent] reply from="+f.child.ID+" board-zero: silent\n    The API listens on 8443.") {
 		t.Fatalf("sender prompt drain: err=%v\n%s", err, text)
 	}
 }
@@ -144,8 +144,8 @@ func TestPR5_UnknownOrRemovedSenderCommitsOnlyToParent(t *testing.T) {
 			if InboxHasPending(from) {
 				t.Fatalf("a sender not in the registry must get nothing")
 			}
-			if len(f.woken) != 0 {
-				t.Fatalf("a plain reply wakes nobody: %v", f.woken)
+			if len(f.woken) != 1 || f.woken[f.parent.ID] != 1 {
+				t.Fatalf("the stop wakes the parent alone: %v", f.woken)
 			}
 		})
 	}
@@ -159,8 +159,8 @@ func TestPR5_SenderIsParentCommitsOnce(t *testing.T) {
 	if len(got) != 1 || got[0].TargetKind != "parent" || got[0].FromID != f.parent.ID {
 		t.Fatalf("a send from the parent is ONE record in the parent inbox: %+v", got)
 	}
-	if len(f.woken) != 0 {
-		t.Fatalf("a plain reply to the parent's own send wakes nobody: %v", f.woken)
+	if f.woken[f.parent.ID] != 1 {
+		t.Fatalf("a reply to the parent's own send wakes it once: %v", f.woken)
 	}
 }
 
@@ -343,7 +343,7 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 		t.Fatalf("no-notify identity prompt must ask for an explicit reply:\n%s", got)
 	}
 	// Its completion sentinel is recorded, not delivered.
-	if strings.Contains(got, "Your parent then gets one record") ||
+	if strings.Contains(got, "Your parent hears of every stop") ||
 		!strings.Contains(got, "the completion is still recorded and shows in `agent-deck session children`") {
 		t.Fatalf("no-notify identity prompt must say the completion is recorded, not delivered:\n%s", got)
 	}
@@ -367,7 +367,7 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 	}
 	ClearUserConfigCache()
 	globalOff := inst.BuildIdentityPrompt()
-	if strings.Contains(globalOff, "the sender is notified") || strings.Contains(globalOff, "Your parent then gets one record") ||
+	if strings.Contains(globalOff, "the sender is notified") || strings.Contains(globalOff, "Your parent hears of every stop") ||
 		strings.Contains(globalOff, "that wakes it") || !strings.Contains(globalOff, "the completion is still recorded") {
 		t.Fatalf("transition_events = false must give the muted wording:\n%s", globalOff)
 	}
@@ -377,7 +377,7 @@ func TestPR5_IdentityPromptExplainsEnvelope(t *testing.T) {
 	ClearUserConfigCache()
 	t.Cleanup(ClearUserConfigCache)
 	loud := inst.BuildIdentityPrompt()
-	if !strings.Contains(loud, "Your parent then gets one record") || !strings.Contains(loud, "ASK question|approval|task: ") {
+	if !strings.Contains(loud, "Your parent hears of every stop") || !strings.Contains(loud, "ASK question|approval|task: ") {
 		t.Fatal("notifying session keeps the delivery and ASK sentences")
 	}
 }

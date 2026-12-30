@@ -180,3 +180,14 @@ func TestReadStop_NothingAskedYet(t *testing.T) {
 		t.Fatalf("a session at its first prompt has not stopped: %+v", got)
 	}
 }
+
+// A dialog no detector knows is still a prompt when the hook says so.
+func TestReadStop_UnknownDialogTrustsTheHook(t *testing.T) {
+	f := newStopFixture(t, "claude", "blocked")
+	now := time.Now()
+	hook := &HookStatus{Status: "waiting", Event: "PermissionRequest", PermissionPrompt: "Bash `sand door`", ReceivedAt: now.Add(-time.Minute), UpdatedAt: now}
+	f.pane = "A new kind of dialog\n\n[ Allow ]  [ Deny ]\n"
+	if stop, settled := readStop(f.inst, nil, stopEvidence{status: "waiting", hook: hook, now: now}); stop.Reason != StopBlocked || stop.Text != hook.PermissionPrompt || !settled {
+		t.Fatalf("%+v, settled %v", stop, settled)
+	}
+}

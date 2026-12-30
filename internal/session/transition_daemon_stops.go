@@ -49,7 +49,10 @@ func (d *TransitionDaemon) updateStops(profile string, instances []*Instance, st
 
 // stopForTurn is the stop behind a turn end emitTurn is about to report.
 func (d *TransitionDaemon) stopForTurn(profile string, inst *Instance, byID map[string]*Instance, to string, captured *HookStatus) seenStop {
-	hook := d.statusSnapshot(inst.ID)
+	var hook *HookStatus
+	if !strings.EqualFold(strings.TrimSpace(inst.Tool), "pi") { // Pi has no permission hook, and its pass reads the file once
+		hook = d.statusSnapshot(inst.ID)
+	}
 	if hookBlocks(captured) {
 		// The file can hold a later event by now (an async SessionStart).
 		merged := *captured

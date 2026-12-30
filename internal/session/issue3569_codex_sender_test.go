@@ -60,8 +60,8 @@ func TestIssue3569CodexReplyWakesClaudeSender(t *testing.T) {
 	if got := inboxTurnKey(replies[0]); got != comms.Key(comms.KindTurn, f.child.ID, "codex", f.child.CodexSessionID+":t1") {
 		t.Fatalf("reply did not match its ledger turn: %q", got)
 	}
-	if got := f.inboxRecords(t); len(got) != 1 || got[0].Tier != TurnTierInfo || f.woken[f.parent.ID] != 0 {
-		t.Fatalf("parent should keep one info copy, got %+v, wakes=%v", got, f.woken)
+	if got := f.inboxRecords(t); len(got) != 1 || got[0].Tier != TurnTierUrgent || f.woken[f.parent.ID] != 1 {
+		t.Fatalf("parent should keep one copy and one wake, got %+v, wakes=%v", got, f.woken)
 	}
 	run()
 	emit() // no fresh notify. The previous sender must not receive this turn.
