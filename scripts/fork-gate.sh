@@ -69,7 +69,7 @@ go mod download >>"$LOG" 2>&1 || { echo "STAGE test FAIL (go mod download, see $
 SCRIPT='set -euo pipefail
 apt-get update -qq >/dev/null
 apt-get install -y -qq tmux zoxide >/dev/null
-useradd --create-home --non-unique --uid "$HOST_UID" verify
+useradd --create-home --shell /bin/bash --non-unique --uid "$HOST_UID" verify
 mkdir /work
 tar -C /src --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . | tar -C /work -xf -
 chown -R verify:verify /work

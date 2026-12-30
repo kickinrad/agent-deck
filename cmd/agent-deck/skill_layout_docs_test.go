@@ -61,8 +61,8 @@ func TestRepoShipsOneAgentDeckSkill(t *testing.T) {
 	}
 	// The plugin root is what Claude Code copies on install, and the desktop
 	// app uploads it to every SSH host, so it must be skills/, not the repo.
-	if len(manifest.Plugins) != 1 {
-		t.Fatalf("marketplace.json lists %d plugins, want 1", len(manifest.Plugins))
+	if len(manifest.Plugins) != 2 {
+		t.Fatalf("marketplace.json lists %d plugins, want agent-deck and the fork's deck", len(manifest.Plugins))
 	}
 	for _, p := range manifest.Plugins {
 		if p.Name == "deck" {

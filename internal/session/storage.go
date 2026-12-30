@@ -601,6 +601,18 @@ func NewLiveReadOnlyStorageWithProfile(profile string) (*Storage, error) {
 	return newReadOnlyStorageWithProfile(profile, statedb.OpenReadOnlyLive)
 }
 
+// OpenStorageForRead opens profile's store for a command that only reads it,
+// without writing to it, so the command also works where the data directory
+// is read-only. A store that cannot be opened that way (no store yet, a
+// pending sessions.json, a split root) goes through NewStorageWithProfile,
+// which creates the default profile and names an unknown one.
+func OpenStorageForRead(profile string) (*Storage, error) {
+	if storage, err := NewLiveReadOnlyStorageWithProfile(profile); err == nil {
+		return storage, nil
+	}
+	return NewStorageWithProfile(profile)
+}
+
 func newReadOnlyStorageWithProfile(profile string, open func(string) (*statedb.StateDB, error)) (*Storage, error) {
 	effectiveProfile, err := ResolveProfileForStorage(profile)
 	if err != nil {

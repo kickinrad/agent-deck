@@ -109,7 +109,7 @@ func TestBusyCodexSendNamesQueueAfterAcceptanceLockTimeout(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, ".local", "share"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
-	inst, storage := newIssue2549Instance(t, root, "ch_support_test", "busy-codex")
+	inst, storage := newIssue2549Instance(t, root, cliTestProfile, "busy-codex")
 	if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
 		t.Fatal(err)
 	}
