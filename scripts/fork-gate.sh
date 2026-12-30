@@ -72,7 +72,6 @@ apt-get install -y -qq tmux zoxide >/dev/null
 useradd --create-home --non-unique --uid "$HOST_UID" verify
 # Debian resets PATH in login shells, which hides the stub agents that tests put first on it.
 sed -i "s/PATH=.*/:/" /etc/profile
-mkdir --mode=777 /t
 mkdir /work
 tar -C /src --exclude=./.git --exclude=./.worktrees --exclude=./.claude/worktrees -cf - . | tar -C /work -xf -
 chown -R verify:verify /work
@@ -91,10 +90,12 @@ exec setpriv --reuid="$HOST_UID" --regid="$(id -g verify)" --clear-groups env HO
   part() {
     local pkg=$1 flag=$2 names=$3 slot=$4 name start=$SECONDS
     name=$(basename "$pkg")
-    # Its own temp folder, with a name no longer than /tmp: some tests put a
-    # socket or a bounded command there, and a longer path breaks them.
-    export TMPDIR=/t/$slot
-    mkdir "$TMPDIR"
+    # Its own temp folder, under /tmp since a guard trusts no other place, and
+    # short since some tests put a socket there. One test in session A-C bounds
+    # a command to the length it has with plain /tmp.
+    export TMPDIR=/tmp/$slot
+    [ "$name$names" != sessionA-C ] || TMPDIR=/tmp
+    mkdir -p "$TMPDIR"
     cd "$(go list -f "{{.Dir}}" "$pkg")" || return 1
     if "$BINS/$name.test" -test.timeout=30m "-test.$flag=^Test[$names]" >"$BINS/$name$names.log" 2>&1; then
       echo "ok   $pkg $flag $names $((SECONDS - start))s"
