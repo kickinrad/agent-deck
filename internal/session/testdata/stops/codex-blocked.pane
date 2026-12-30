@@ -1,0 +1,17 @@
+› Paint the shed.
+
+• I sand the door first.
+
+• Running sand --grit 80 door
+
+  Would you like to run the following command?
+
+  Reason: sand the shed door
+
+  $ sand --grit 80 door
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `sand` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

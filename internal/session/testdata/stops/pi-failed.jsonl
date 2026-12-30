@@ -1,0 +1,3 @@
+{"type": "session", "version": 3, "id": "SID", "timestamp": "2026-12-30T10:00:00.000Z", "cwd": "CWD"}
+{"type": "message", "id": "e1", "parentId": null, "timestamp": "2026-12-30T10:00:01.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "Paint the shed."}]}}
+{"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-12-30T10:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "The brush broke.\n\n===AGENTDECK_DONE=== status=fail summary=no brush"}], "stopReason": "stop"}}

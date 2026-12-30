@@ -1,0 +1,17 @@
+────────────────────────────────────────────────────────────
+> Paint the shed.
+
+  I sand the door first.
+
+Command
+────────────────────────────────────────────────────────────
+Requesting permission for:
+   sand --grit 80 door
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'sand'
+  3. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel
