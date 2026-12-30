@@ -623,7 +623,6 @@ export function AppShell() {
       <${MobileTabs}/>
 
       ${showCreateSession && CreateSessionDialogLazy && html`<${CreateSessionDialogLazy}
-        groupPicker=${true}
         onCreated=${(sessionId, _group, remoteName) => {
           if (remoteName) {
             selectSession(remoteSessionKey(remoteName, sessionId))
