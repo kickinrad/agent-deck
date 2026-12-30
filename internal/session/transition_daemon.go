@@ -941,6 +941,16 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		d.enforceIdleTimeouts(profile, storage, probed, statuses)
 	}
 
+	if d.notifier != nil && d.notifier.wake != nil {
+		// Only what this pass probed itself: a row the TUI wrote can be stale.
+		probed := make(map[string]string, len(substates))
+		for id := range substates {
+			probed[id] = statuses[id]
+		}
+		d.notifier.wake.setPassStatuses(probed)
+		defer d.notifier.wake.setPassStatuses(nil)
+	}
+
 	// Self-heal Stage 1 (observe-only): evaluate every instance through the
 	// profile's observe engine, logging what it WOULD do and taking ZERO action.
 	// Runs every poll (including the first) so the dwell/confirm clocks start

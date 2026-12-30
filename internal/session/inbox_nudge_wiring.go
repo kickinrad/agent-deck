@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +47,10 @@ type wakeNudgeWiring struct {
 	// send types the wake and returns its outcome. nil in production, where
 	// dispatch sends in the background and settles the wake when it ends.
 	send func(parent *Instance, profile, message string) error
+	// look checks the parent's pane before a send (paneTakesWake); nil skips it.
+	look func(parent *Instance) bool
+	// passStatuses is what the daemon's current pass read of every session.
+	passStatuses atomic.Pointer[map[string]string]
 	// tries tracks the wakes on their way (inbox_owed_wakes.go).
 	tries wakeTries
 	// legs counts the wake doorbells (pi and typed) this wiring's dispatch has in flight.
@@ -60,6 +65,7 @@ func defaultWakeNudgeWiring() *wakeNudgeWiring {
 		nudger: NewWakeNudger(defaultWakeNudgeDebounce),
 		now:    time.Now,
 		isIdle: parentIsNudgeableIdle,
+		look:   paneTakesWake,
 	}
 }
 
@@ -72,7 +78,17 @@ func (w *wakeNudgeWiring) nudge(parent *Instance, targetKind, profile, message s
 	if w.now != nil {
 		now = w.now()
 	}
-	isIdle := func() bool { return w.isIdle != nil && w.isIdle(parent, targetKind) }
+	wait := time.Duration(0)
+	isIdle := func() bool {
+		if !w.free(parent, targetKind) {
+			return false
+		}
+		if w.look != nil && !w.look(parent) {
+			wait = owedWakeLook
+			return false
+		}
+		return true
+	}
 	send := func() error {
 		waiting := pendingFingerprints(parent.ID)
 		if w.send == nil {
@@ -88,7 +104,7 @@ func (w *wakeNudgeWiring) nudge(parent *Instance, targetKind, profile, message s
 	}
 	sent, err := w.nudger.Nudge(parent.ID, now, isIdle, send)
 	if !sent {
-		w.tries.end(parent.ID, false, 0, time.Now())
+		w.tries.unsent(parent.ID, wait, time.Now())
 	}
 	return sent, err
 }
@@ -107,7 +123,7 @@ func (n *TransitionNotifier) fireWakeNudge(parent *Instance, event TransitionNot
 	defer func() {
 		if r := recover(); r != nil {
 			woke = false
-			w.tries.end(parent.ID, false, unsureWakeRetry, time.Now())
+			w.tries.failed(parent.ID, unsureWakeRetry, time.Now())
 			commsLog.Warn("wake_nudge_panic_recovered",
 				slog.String("parent", parent.ID), slog.Any("panic", r))
 		}

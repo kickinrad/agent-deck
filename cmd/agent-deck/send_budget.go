@@ -63,7 +63,7 @@ func enforceSendBudget(profile, via string, storage *session.Storage, inst *sess
 		out.ErrorWithData(budgetRefusal(inst.Title, r), ErrCodeBudgetExceeded, budgetRefusalData(inst.ID, r))
 		// exitCLI skips main's deferred bus close; flush the frame first.
 		_ = events.CloseDefault()
-		exitCLI(1)
+		exitCLI(untypedExitCode())
 	case costs.BudgetActionWarn:
 		if !quiet {
 			fmt.Fprintf(os.Stderr, "Note: cost budget for '%s': %s\n", inst.Title, r.Describe())

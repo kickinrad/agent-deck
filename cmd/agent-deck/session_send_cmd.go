@@ -411,7 +411,7 @@ func handleSessionSend(profile string, args []string) {
 	// Check if session is running
 	if !inst.Exists() {
 		out.Error(fmt.Sprintf("session '%s' is not running", inst.Title), ErrCodeInvalidOperation)
-		exitCLI(1)
+		exitCLI(untypedExitCode())
 	}
 
 	// PR #1942 review (P1a): refuse a send the target cannot receive. A DeepSeek
@@ -585,7 +585,7 @@ func handleSessionSend(profile string, args []string) {
 			}
 			out.ErrorWithData(refusal, ErrCodeInvalidOperation,
 				codexAcceptanceRefusalData(guardErr))
-			exitCLI(1)
+			exitCLI(untypedExitCode())
 		}
 	}
 
@@ -1718,6 +1718,15 @@ type sendExecTuning struct {
 	residueSender string
 }
 
+// untypedExitCode is the exit status of a send refused before it chose how to
+// reach the target: nothing was typed, so a wake line is still owed.
+func untypedExitCode() int {
+	if machineWakeSend() {
+		return session.WakeRefusedExitCode
+	}
+	return 1
+}
+
 // sendFailureExitCode is the exit status of a failed send. A wake line
 // agent-deck runs (machineWakeSend) that was refused before any key reached
 // the pane exits with session.WakeRefusedExitCode, so the daemon retries only
@@ -1735,7 +1744,7 @@ func sendFailureExitCode(res sendDeliveryResult) int {
 // refusing before the first keystroke batch.
 func sendRefusedUntyped(res sendDeliveryResult) bool {
 	switch res.delivery {
-	case deliveryComposerBlocked, deliveryTargetBusy:
+	case deliveryComposerBlocked, deliveryTargetBusy, deliveryNotReady:
 		return true
 	case deliveryMenuOpen:
 		return res.untyped

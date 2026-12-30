@@ -303,8 +303,13 @@ func wakeDispatch(legs *legTracker, parent *Instance, profile, message string, e
 		if rides {
 			wakeNudgeGoroutineGate()
 			var out wakeOutcome
-			out, err = wakeSendOpt(wakeOpts{legs: legs, resolved: true, socket: true}, parent, profile, message, comms.NewID(time.Now()), inboxDoorbellIDs(parent.ID, message))
-			if err == nil && out.Refused {
+			// foreground: a typed fallback ends before this wake is settled.
+			out, err = wakeSendOpt(wakeOpts{legs: legs, resolved: true, socket: true, foreground: true}, parent, profile, message, comms.NewID(time.Now()), inboxDoorbellIDs(parent.ID, message))
+			switch {
+			case err != nil || !out.Refused:
+			case out.Permanent:
+				err = errWakeRefusedForGood
+			default:
 				err = errWakeRefused
 			}
 		} else {

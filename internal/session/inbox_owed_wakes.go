@@ -9,6 +9,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/send"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // An urgent record owes its parent one wake. The wake can miss: the parent is
@@ -18,19 +21,27 @@ import (
 // was for (<data>/runtime/woken/<parent>.json). A record is never announced
 // twice, by this daemon or the one after it.
 
-// owedWakeBackoff paces the tries at a parent that refuses the typed line. The
+// owedWakeBackoff paces the tries at a parent whose wakes are refused. The
 // last step repeats for as long as the wake is owed.
-var owedWakeBackoff = []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second}
+var owedWakeBackoff = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
 
-// unsureWakeRetry is the wait after a send that may have typed its line.
+// unsureWakeRetry is the shortest wait after a send that may have typed its line.
 const unsureWakeRetry = time.Minute
 
-// errWakeRefused is a wake that reached nothing.
-var errWakeRefused = errors.New("wake refused before anything was typed")
+// owedWakeLook is how long a parent whose pane is occupied is left before the
+// next look at it. A look sends nothing.
+var owedWakeLook = 15 * time.Second
+
+var (
+	// errWakeRefused is a wake that reached nothing.
+	errWakeRefused = errors.New("wake refused before anything was typed")
+	// errWakeRefusedForGood is one that would be refused every time.
+	errWakeRefusedForGood = errors.New("wake refused for good")
+)
 
 type wakeTry struct {
 	inFlight bool
-	refusals int
+	failures int
 	next     time.Time
 }
 
@@ -41,7 +52,7 @@ type wakeTries struct {
 }
 
 // begin claims the parent for one wake, false while another is on its way or
-// the parent refused one moments ago.
+// the parent is left alone for a while.
 func (t *wakeTries) begin(parentID string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -60,32 +71,50 @@ func (t *wakeTries) begin(parentID string, now time.Time) bool {
 	return true
 }
 
-func (t *wakeTries) end(parentID string, refused bool, next time.Duration, now time.Time) {
+// due reports that begin would claim the parent now.
+func (t *wakeTries) due(parentID string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	try := t.by[parentID]
-	if try == nil {
-		return
-	}
-	try.inFlight = false
-	if refused {
-		next = owedWakeBackoff[min(try.refusals, len(owedWakeBackoff)-1)]
-		try.refusals++
-	} else {
-		try.refusals = 0
-	}
-	try.next = now.Add(next)
+	return try == nil || (!try.inFlight && !now.Before(try.next))
 }
 
-// wakeEnded settles one wake. fingerprints are the records that were waiting
-// when it was sent; the turn it starts reads them all.
+// landed forgets the parent's failures.
+func (t *wakeTries) landed(parentID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.by, parentID)
+}
+
+// unsent releases a claim nothing was sent for, for the next try after wait.
+func (t *wakeTries) unsent(parentID string, wait time.Duration, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if try := t.by[parentID]; try != nil {
+		try.inFlight, try.next = false, now.Add(wait)
+	}
+}
+
+// failed releases a claim whose send failed. The wait grows with each failure.
+func (t *wakeTries) failed(parentID string, atLeast time.Duration, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if try := t.by[parentID]; try != nil {
+		wait := owedWakeBackoff[min(try.failures, len(owedWakeBackoff)-1)]
+		try.inFlight, try.next = false, now.Add(max(wait, atLeast))
+		try.failures++
+	}
+}
+
+// wakeEnded settles one wake after its send ran. fingerprints are the records
+// that were waiting when it was sent; the turn it starts reads them all.
 func (w *wakeNudgeWiring) wakeEnded(parent *Instance, fingerprints []string, err error) {
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, errWakeRefusedForGood):
 		markWoken(parent.ID, fingerprints)
-		w.tries.end(parent.ID, false, 0, time.Now())
+		w.tries.landed(parent.ID)
 	case errors.Is(err, errWakeRefused) || wakeRefusedUntyped(err):
-		w.tries.end(parent.ID, true, 0, time.Now())
+		w.tries.failed(parent.ID, 0, time.Now())
 	default:
 		// The line may have been typed. A parent whose own prompt drains its
 		// inbox would hold no such record any more, so one that still does is
@@ -93,8 +122,50 @@ func (w *wakeNudgeWiring) wakeEnded(parent *Instance, fingerprints []string, err
 		if wakeNeedsDrainHint(parent) {
 			markWoken(parent.ID, fingerprints)
 		}
-		w.tries.end(parent.ID, false, unsureWakeRetry, time.Now())
+		w.tries.failed(parent.ID, unsureWakeRetry, time.Now())
 	}
+}
+
+// paneTakesWake looks at the parent's pane once: false while it shows a menu,
+// a running turn or a half-written message. A pane that cannot be read is
+// left to the guards of the send itself.
+func paneTakesWake(parent *Instance) bool {
+	raw, ok := stopPane(parent)
+	if !ok || ridesPiSocket(parent) {
+		return true
+	}
+	if PaneMenuOpen(parent.Tool, raw) || PaneBusy(parent.Tool, raw) {
+		return false
+	}
+	draft := ""
+	switch {
+	case IsClaudeCompatible(parent.Tool):
+		draft, _ = send.ComposerDraft(raw, tmux.StripANSI)
+	case IsCodexCompatible(parent.Tool):
+		draft, _ = send.CodexComposerDraft(raw, tmux.StripANSI)
+	}
+	return draft == ""
+}
+
+// setPassStatuses gives the wakes of one daemon pass the statuses it probed.
+func (w *wakeNudgeWiring) setPassStatuses(statuses map[string]string) {
+	w.passStatuses.Store(&statuses)
+}
+
+// free reports whether the parent can be woken now. The pass that read its
+// status is not asked to probe it again.
+func (w *wakeNudgeWiring) free(parent *Instance, targetKind string) bool {
+	if known := w.passStatuses.Load(); known != nil {
+		if status, ok := (*known)[parent.ID]; ok {
+			return isWakeTarget(parent, targetKind) && atItsPrompt(status)
+		}
+	}
+	return w.isIdle != nil && w.isIdle(parent, targetKind)
+}
+
+func atItsPrompt(status string) bool {
+	st := normalizeStatusString(status)
+	return st == string(StatusIdle) || st == string(StatusWaiting)
 }
 
 // retryOwedWakes wakes every parent that is free now and holds a record no
@@ -104,7 +175,7 @@ func (d *TransitionDaemon) retryOwedWakes(profile string, byID map[string]*Insta
 		return
 	}
 	for id, parent := range byID {
-		if st := normalizeStatusString(statuses[id]); st != string(StatusIdle) && st != string(StatusWaiting) {
+		if !atItsPrompt(statuses[id]) || !d.notifier.wake.tries.due(id, time.Now()) {
 			continue
 		}
 		if event, owed := owedWake(parent); owed {
