@@ -80,7 +80,37 @@ exec setpriv --reuid="$HOST_UID" --regid="$(id -g verify)" --clear-groups env HO
   set -euo pipefail
   # A test package may exist only behind build tags; go test rejects those.
   list=$(go list -e -f "{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}" $PKGS)
-  [ -z "$list" ] || go test -p 4 -timeout 30m $list
+  # These two hold thousands of tests that mostly wait, and no longer fit one
+  # time limit. Each runs in parts by test name. The last part skips what the
+  # others ran, so it also takes every name that no pattern lists.
+  big=$(grep -E "/(cmd/agent-deck|internal/session)\$" <<<"$list" || true)
+  rest=$(grep -vE "/(cmd/agent-deck|internal/session)\$" <<<"$list" || true)
+  BINS=$(mktemp -d)
+  export BINS
+  part() {
+    local pkg=$1 flag=$2 names=$3 name start=$SECONDS
+    name=$(basename "$pkg")
+    TMPDIR=$(mktemp -d /tmp/gate.XXXX)
+    export TMPDIR
+    cd "$(go list -f "{{.Dir}}" "$pkg")" || return 1
+    if "$BINS/$name.test" -test.timeout=30m "-test.$flag=^Test[$names]" >"$BINS/$name$names.log" 2>&1; then
+      echo "ok   $pkg $flag $names $((SECONDS - start))s"
+    else
+      cat "$BINS/$name$names.log"
+      echo "FAIL $pkg $flag $names $((SECONDS - start))s"
+      return 1
+    fi
+  }
+  export -f part
+  rc=0
+  for pkg in $big; do
+    go test -c -o "$BINS/$(basename "$pkg").test" "$pkg"
+  done
+  for pkg in $big; do
+    for names in "run A-C" "run D-H" "run I-I" "run J-P" "run Q-R" "skip A-R"; do echo "$pkg $names"; done
+  done | xargs -r -P 6 -L 1 bash -c "part \"\$@\"" _ || rc=1
+  [ -z "$rest" ] || go test -p 4 -timeout 30m $rest || rc=1
+  exit "$rc"
 '\'''
 
 if "$DOCKER_BIN" run --rm "${CAPS[@]}" \
