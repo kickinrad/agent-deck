@@ -57,6 +57,7 @@ func SweepInboxesForChildSession(childSessionID string) (int, error) {
 	// remote talkback cursor would otherwise name for the whole horizon).
 	_ = os.Remove(DeadLetterPathFor(childSessionID)) // dead-lettered records
 	RemoveTurnJournal(childSessionID)                // issue #2469 per-child turn journal
+	RemoveStop(childSessionID)                       // why it last stopped
 	ForgetConsumedTurnsForChild(childSessionID)      // consumed-turn ledgers (this id as a CHILD)
 	ResetStopBlockBudget(childSessionID)             // Stop-hook block budget (if it was a parent)
 	sweepParentSideArtifacts(childSessionID)         // audit B5: this id's OWN parent-side files
