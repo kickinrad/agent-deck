@@ -329,6 +329,10 @@ type hookStatusFile struct {
 	// attach-return, which only leaves such a turn unknown, as before.
 	PromptFromID  string `json:"prompt_from_id,omitempty"`
 	PromptTurnSeq uint64 `json:"prompt_turn_seq,omitempty"`
+	// PermissionPrompt names what an open PermissionRequest asks for
+	// (permissionRequestSummary), carried through the Notification that
+	// follows it. Every other event drops it.
+	PermissionPrompt string `json:"permission_prompt,omitempty"`
 	// Settles is the writer's capability bit (a v4+ extension: it sends
 	// agent_settled keyed by run; v3 sends agent_settled without the bit) and
 	// PiRunID the run token the extension minted at agent_start, both from the
@@ -768,7 +772,11 @@ func handleHookHandlerReceivedAt(receivedAt time.Time) {
 	if claudeTurnEdge(payload) == "prompt" {
 		promptFrom = session.PromptSender(rawString(payload.Prompt))
 	}
-	writeHookStatusFull(instanceID, status, sessionID, payload.HookEventName, payload.Source, payload.Cwd, hookPayloadPlatform(payload), payload.ClientType, scan, receivedAt, pi, promptFrom)
+	permissionPrompt := ""
+	if normalizeHookEventKey(payload.HookEventName) == "permissionrequest" {
+		permissionPrompt = permissionRequestSummary(payload)
+	}
+	writeHookStatusFull(instanceID, status, sessionID, payload.HookEventName, payload.Source, payload.Cwd, hookPayloadPlatform(payload), payload.ClientType, scan, receivedAt, pi, promptFrom, permissionPrompt)
 	if isKimiHookPayload(payload) {
 		return
 	}
@@ -1011,7 +1019,7 @@ func rawBool(raw json.RawMessage) bool {
 // events from binding, pi carries the pi extension's run fields, and
 // promptFrom is the sender of a tagged Claude prompt (UserPromptSubmit
 // only; "" otherwise).
-func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, platform, clientType string, scan doneScanResult, receivedAt time.Time, pi piRunInfo, promptFrom string) {
+func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, platform, clientType string, scan doneScanResult, receivedAt time.Time, pi piRunInfo, promptFrom, permissionPrompt string) {
 	if instanceID == "" || status == "" {
 		return
 	}
@@ -1044,7 +1052,8 @@ func writeHookStatusFull(instanceID, status, sessionID, event, source, cwd, plat
 		PiRunID:         pi.RunID,
 		piSource:        pi.Source,
 
-		PromptFromID: strings.TrimSpace(promptFrom),
+		PromptFromID:     strings.TrimSpace(promptFrom),
+		PermissionPrompt: permissionPrompt,
 	}
 	if os.Getenv("AGENTDECK_TOOL") == "hermes" && session.HermesHookRecordsOwnSession(event, platform, sessionID) {
 		statusFile.hermesOwnedSessionID = sessionID
@@ -1304,6 +1313,9 @@ func writeHookStatusFileLocked(instanceID string, statusFile hookStatusFile, mut
 		}
 	} else {
 		statusFile.PromptFromID, statusFile.PromptTurnSeq = previous.PromptFromID, previous.PromptTurnSeq
+	}
+	if normalizeHookEventKey(statusFile.Event) == "notification" {
+		statusFile.PermissionPrompt = previous.PermissionPrompt
 	}
 	var hermesCwdRoots []string
 	if generation != "" {

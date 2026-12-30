@@ -86,6 +86,9 @@ type RowsOptions struct {
 	AgentID       string
 	Kinds         []string
 	SkipEmptyBody bool
+	// MaxBytes stops a Tail read from looking further back than this many
+	// bytes, even with fewer rows than asked for. 0 is no bound.
+	MaxBytes int64
 }
 
 // ValidateRowsOptions rejects combinations that cannot describe one page.
@@ -528,7 +531,7 @@ func readOlderRows(ctx context.Context, src RowsSource, f *os.File, size int64, 
 			return tl, &ResyncError{"row_boundary_missing"}
 		}
 		rows = FilterRows(rows, opts)
-		if boundaryFound && (len(rows) >= n || start == 0) {
+		if boundaryFound && (len(rows) >= n || start == 0 || (opts.MaxBytes > 0 && window >= opts.MaxBytes)) {
 			if len(rows) > n {
 				rows = rows[len(rows)-n:]
 			}

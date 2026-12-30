@@ -2019,6 +2019,7 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		PriorWaitingNS           int64         `json:"prior_waiting_ns"`
 		ExitDisposition          string        `json:"exit_disposition"`
 		LaunchToken              string        `json:"launch_token"`
+		PermissionPrompt         string        `json:"permission_prompt"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil
@@ -2037,6 +2038,7 @@ func readHookStatusFile(instanceID string) *HookStatus {
 		Status:                   HookRecordStatus(raw.Status, raw.ExitDisposition),
 		SessionID:                raw.SessionID,
 		Event:                    raw.Event,
+		PermissionPrompt:         raw.PermissionPrompt,
 		Source:                   raw.Source,
 		UpdatedAt:                updatedAt,
 		DoneStatus:               raw.DoneStatus,

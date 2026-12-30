@@ -72,7 +72,7 @@ func writeHookStatusReceivedAt(instanceID, status, sessionID, event, cwd string,
 // writeHookStatusReceivedAtPlatform also records the payload's platform
 // (Hermes extra.platform), used to keep delegate events from binding.
 func writeHookStatusReceivedAtPlatform(instanceID, status, sessionID, event, cwd, platform string, scan doneScanResult, receivedAt time.Time) {
-	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, platform, "", scan, receivedAt, piRunInfo{}, "")
+	writeHookStatusFull(instanceID, status, sessionID, event, "", cwd, platform, "", scan, receivedAt, piRunInfo{}, "", "")
 }
 
 // Moved from cmd/agent-deck/inbox_cmd.go.

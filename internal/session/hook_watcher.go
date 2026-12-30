@@ -258,6 +258,7 @@ type HookStatus struct {
 	Status                   string    // running, idle, waiting, dead, exited
 	SessionID                string    // Native session ID reported by the hook
 	Event                    string    // Hook event name
+	PermissionPrompt         string    // What an open permission prompt asks for
 	Source                   string    // Native SessionStart source (e.g. clear)
 	UpdatedAt                time.Time // When this status was received
 	CodexStartedGeneration   string
@@ -704,6 +705,7 @@ func (w *StatusFileWatcher) scanDirEntriesInto(out map[string]*HookStatus, dir s
 			PriorWaitingNS           int64         `json:"prior_waiting_ns"`
 			ExitDisposition          string        `json:"exit_disposition"`
 			LaunchToken              string        `json:"launch_token"`
+			PermissionPrompt         string        `json:"permission_prompt"`
 		}
 		if uerr := json.Unmarshal(data, &raw); uerr != nil {
 			continue
@@ -715,6 +717,7 @@ func (w *StatusFileWatcher) scanDirEntriesInto(out map[string]*HookStatus, dir s
 			Status:                   HookRecordStatus(raw.Status, raw.ExitDisposition),
 			SessionID:                raw.SessionID,
 			Event:                    raw.Event,
+			PermissionPrompt:         raw.PermissionPrompt,
 			Source:                   raw.Source,
 			UpdatedAt:                time.Unix(raw.Timestamp, 0),
 			DoneStatus:               raw.DoneStatus,
@@ -914,6 +917,7 @@ func (w *StatusFileWatcher) processFile(filePath string) {
 		PriorWaitingNS           int64         `json:"prior_waiting_ns"`
 		ExitDisposition          string        `json:"exit_disposition"`
 		LaunchToken              string        `json:"launch_token"`
+		PermissionPrompt         string        `json:"permission_prompt"`
 	}
 	if err := json.Unmarshal(data, &status); err != nil {
 		hookLog.Warn("hook_file_corrupt",
@@ -932,6 +936,7 @@ func (w *StatusFileWatcher) processFile(filePath string) {
 		Status:                   HookRecordStatus(status.Status, status.ExitDisposition),
 		SessionID:                status.SessionID,
 		Event:                    status.Event,
+		PermissionPrompt:         status.PermissionPrompt,
 		Source:                   status.Source,
 		UpdatedAt:                time.Unix(status.Timestamp, 0),
 		DoneStatus:               status.DoneStatus,
