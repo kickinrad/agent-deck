@@ -64,7 +64,8 @@ func (h *Home) refreshAgentsPanel() {
 		if inst == nil {
 			continue
 		}
-		states[inst.ID] = agents.SessionState{Status: string(h.sessionStatus(inst)), Present: true}
+		states[inst.ID] = agents.SessionState{Status: string(h.sessionStatus(inst)), Present: true,
+			NeedsOwner: session.LoadStop(inst.ID).NeedsOwner(inst.ReportTargetID())}
 	}
 
 	view := agents.BuildView(agents.BuildOptions{

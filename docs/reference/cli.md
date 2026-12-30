@@ -2615,8 +2615,9 @@ Examples:
 ```text
 Usage: agent-deck needs-me [--json] [--timeout 3s]
 
-Sessions waiting for you, longest first: every local profile plus every configured
-remote, asked in parallel. An unreachable host is listed under errors, never a failure.
+Sessions that ask you something or are blocked on a prompt, and report to no other
+session. Longest first, from every local profile and every configured remote, asked
+in parallel. An unreachable host is listed under errors, never a failure.
 Plain text prints one line per session. Read-only.
 A remote is asked for its configured profile only; local: every profile.
   -json

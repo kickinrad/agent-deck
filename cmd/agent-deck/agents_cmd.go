@@ -552,7 +552,8 @@ func loadSessionStates(profile string) map[string]agents.SessionState {
 		return states
 	}
 	for _, inst := range instances {
-		states[inst.ID] = agents.SessionState{Status: string(inst.Status), Present: true}
+		states[inst.ID] = agents.SessionState{Status: string(inst.Status), Present: true,
+			NeedsOwner: session.LoadStop(inst.ID).NeedsOwner(inst.ReportTargetID())}
 	}
 	return states
 }

@@ -3552,6 +3552,13 @@ type RemoteSessionInfo struct {
 	// "" when not waiting, not recorded, or the remote is too old to send it.
 	WaitingSince string `json:"waiting_since,omitempty"`
 
+	// Stop and ReportTargetID are the remote's `list --json` stop and
+	// report_target_id: why the session stopped, and the session on the
+	// remote its stops go to ("": the owner). Both absent from a remote too
+	// old to send them, which then lists nothing as needing the owner.
+	Stop           *Stop  `json:"stop,omitempty"`
+	ReportTargetID string `json:"report_target_id,omitempty"`
+
 	// Viewers are the terminals attached to the session on the remote (its
 	// `list --json` viewers field): the "who else is viewing" indicator for
 	// a remote row. nil means the remote did not say (an agent-deck older

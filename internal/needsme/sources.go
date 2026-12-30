@@ -141,8 +141,8 @@ func remoteRows(infos []session.RemoteSessionInfo, profile string) []Row {
 	rows := make([]Row, 0, len(infos))
 	for _, i := range infos {
 		rows = append(rows, Row{ID: i.ID, Title: i.Title, Group: i.Group, Profile: profile,
-			Status: i.Status, Substate: i.Substate, SubstateDetail: i.SubstateDetail,
-			LastActivityAt: i.LastActivityAt, WaitingSince: i.WaitingSince, CreatedAt: i.CreatedAt, Archived: i.Archived,
+			Status: i.Status, Substate: i.Substate, Stop: i.Stop, ReportTargetID: i.ReportTargetID,
+			LastActivityAt: i.LastActivityAt, CreatedAt: i.CreatedAt, Archived: i.Archived,
 			ConductorName: i.ConductorName, Tool: i.Tool})
 	}
 	return rows

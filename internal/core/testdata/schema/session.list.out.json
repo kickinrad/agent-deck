@@ -157,6 +157,10 @@
         "profile": {
           "type": "string"
         },
+        "report_target_id": {
+          "description": "id of the session this one's stops are reported to; absent when they go to the owner",
+          "type": "string"
+        },
         "resolved_codex_home": {
           "type": "string"
         },
@@ -172,6 +176,10 @@
         "status_source": {
           "description": "cached for an absent historical row whose stored status was used; live after a status refresh; stale when the refresh could not capture the pane (batched capture timed out): status is the last observation or the default, substate last known or absent",
           "type": "string"
+        },
+        "stop": {
+          "$ref": "#/$defs/session.Stop",
+          "description": "why the session stopped, as the notify daemon stored it: reason (asking, blocked, done, failed, silent), open asks, words, time; absent while it works or when nothing was stored"
         },
         "substate": {
           "description": "live",
@@ -244,6 +252,29 @@
       ],
       "additionalProperties": false
     },
+    "session.Ask": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "options",
+        "text"
+      ],
+      "additionalProperties": false
+    },
     "session.IntendedSwitchJSON": {
       "type": "object",
       "properties": {
@@ -269,6 +300,34 @@
         "expires_at",
         "model",
         "reason"
+      ],
+      "additionalProperties": false
+    },
+    "session.Stop": {
+      "type": "object",
+      "properties": {
+        "asks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/session.Ask"
+          }
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "asks",
+        "at",
+        "reason",
+        "text"
       ],
       "additionalProperties": false
     },

@@ -104,7 +104,7 @@ func TestProfileSourcesListOnlyTheCurrentProfile(t *testing.T) {
 // the voice desk can keep every conductor out of find, switch and next.
 func TestConductorNameReachesRowsAndSessions(t *testing.T) {
 	var row Row
-	if err := json.Unmarshal([]byte(`{"id":"c1","title":"night-boss","status":"waiting","conductor_name":"ops"}`), &row); err != nil {
+	if err := json.Unmarshal([]byte(`{"id":"c1","title":"night-boss","status":"waiting","conductor_name":"ops","stop":{"reason":"asking"}}`), &row); err != nil {
 		t.Fatal(err)
 	}
 	if row.ConductorName != "ops" {

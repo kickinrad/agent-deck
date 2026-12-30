@@ -81,7 +81,7 @@ A `.schema` dump from a freshly initialised database contains these objects:
 | `cost_events` | table | v3 | Anthropic API cost ledger per session |
 | `watchers` | table | v5 | Background watcher definitions (Gmail, Telegram, …) |
 | `watcher_events` | table | v5 | Per-watcher event log with dedup + routing |
-| `status_changes` | table | additive (no version bump) | When each session's status last changed and to what (needs-me `waiting_since`) |
+| `status_changes` | table | additive (no version bump) | When each session's status last changed and to what (`list --json` `waiting_since`) |
 | `session_substates` | table | additive (no version bump) | Last substate a status pass recorded per session (`list --cached --json`) |
 | `sqlite_sequence` | table | auto | Created by SQLite for the `AUTOINCREMENT` on `watcher_events.id` |
 | `idx_cost_events_session` | index | v3 | Lookup cost events by session |
@@ -481,7 +481,7 @@ Go mapping: `statedb.WatcherEventRow`.
 ### `status_changes`
 
 When each session's status last changed, and to what. A fresh process
-(`list --json`, and through it `needs-me`) reads it to tell how long a
+(`list --json`) reads it to tell how long a
 session has been waiting; the tmux tracker's own time is in memory and only
 known to the process that watched the change. Defined in
 `internal/statedb/status_changes.go`, created by `migrateStatusChanges`

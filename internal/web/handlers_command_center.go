@@ -278,8 +278,7 @@ func (s *Server) loadCommandCenterSnapshot(tracker ccStatusTracker) (*CommandCen
 	if err != nil {
 		return nil, err
 	}
-	refreshSnapshotHookStatuses(menu, s.hookStatusLoader)
-	applySnapshotAnnotations(menu, s.annotationLoader)
+	s.overlaySnapshot(menu)
 	return buildCommandCenterSnapshot(menu, s.cfg.Profile, conductorArtifactDir(), tracker), nil
 }
 

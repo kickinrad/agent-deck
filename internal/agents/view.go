@@ -174,6 +174,9 @@ type View struct {
 type SessionState struct {
 	Status  string
 	Present bool
+	// NeedsOwner: the session asks something or is blocked, and reports to
+	// no other session (session.Stop.NeedsOwner).
+	NeedsOwner bool
 }
 
 // BuildOptions carries everything BuildView needs. The caller supplies live
@@ -392,7 +395,7 @@ func buildRow(def *Definition, opts BuildOptions, now time.Time, localMachine st
 		if !ok || !state.Present {
 			row.State = RunNoRuntime
 		} else {
-			row.State = mapSessionStatus(state.Status)
+			row.State = mapSessionState(state)
 		}
 	}
 
@@ -531,17 +534,18 @@ func buildTriggerRow(t Trigger, now time.Time) TriggerRow {
 	return row
 }
 
-func mapSessionStatus(status string) RunState {
+func mapSessionState(state SessionState) RunState {
+	if state.NeedsOwner {
+		return RunNeedsYou
+	}
 	// These are agent-deck's own session.Status values. A status this
 	// function does not recognize becomes RunUnknown rather than being
 	// bucketed into a plausible neighbour.
-	switch strings.ToLower(strings.TrimSpace(status)) {
+	switch strings.ToLower(strings.TrimSpace(state.Status)) {
 	case "running", "starting":
 		return RunWorking
-	case "idle", "queued":
+	case "idle", "queued", "waiting":
 		return RunIdle
-	case "waiting":
-		return RunNeedsYou
 	case "error":
 		return RunError
 	case "stopped":

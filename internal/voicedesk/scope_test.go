@@ -18,7 +18,7 @@ func scopeConfigs() map[string]Config {
 
 func addOtter(h *harness, status string) {
 	h.addSession(Session{ID: idOtter, Title: "otter-notes", Group: "team/alex", Profile: "otherprof", Status: status,
-		Reason: "asks a question", WaitingSeconds: 99999, LastActivity: t0})
+		Reason: "asks a question", NeedsOwner: true, WaitingSeconds: 99999, LastActivity: t0})
 }
 
 func switchedTo(r Result) string {

@@ -169,6 +169,8 @@ type Server struct {
 	// annotationLoader returns recall hints/tags per instance for a
 	// profile (snapshot_annotations.go). Injectable for tests; nil disables.
 	annotationLoader annotationLoader
+	// stopLoader reads a session's stored stop (snapshot_stops.go).
+	stopLoader       func(id string) *session.Stop
 	annotationReader *stateDBAnnotationReader
 
 	// assistant serves /mcp, /api/assistant/v1/ and the /connect form
@@ -226,6 +228,7 @@ func NewServer(cfg Config) *Server {
 		menuSubscribers:       make(map[chan struct{}]struct{}),
 		mutationLimiter:       mutationLimiter,
 		hookStatusLoader:      defaultLoadHookStatuses,
+		stopLoader:            session.LoadStop,
 		sessionActivityLoader: defaultLoadSessionActivity,
 		annotationReader:      &stateDBAnnotationReader{},
 		authThrottle:          newAuthThrottle(),

@@ -104,6 +104,13 @@ type MenuSession struct {
 	GroupPath       string `json:"groupPath"`
 	ProjectPath     string `json:"projectPath"`
 	ParentSessionID string `json:"parentSessionId,omitempty"`
+	// ReportTargetID is the session this one's stops go to
+	// (Instance.ReportTargetID). Absent: they go to the owner.
+	ReportTargetID string `json:"reportTargetId,omitempty"`
+	// Stop is why the session stopped and what it asks (session.LoadStop),
+	// absent while it works. Filled by the GET handlers, not
+	// BuildMenuSnapshot; see snapshot_stops.go.
+	Stop *session.Stop `json:"stop,omitempty"`
 	// ForkedFrom is the id of the session this one was forked from (#3639,
 	// Instance.ForkedFrom): a label, not a tree parent. Absent when not a
 	// fork.
@@ -255,6 +262,7 @@ func ToMenuSession(inst *session.Instance) *MenuSession {
 		GroupPath:          inst.GroupPath,
 		ProjectPath:        f.ProjectPath,
 		ParentSessionID:    inst.ParentSessionID,
+		ReportTargetID:     inst.ReportTargetID(),
 		ForkedFrom:         inst.ForkedFrom,
 		Order:              inst.Order,
 		TmuxSession:        tmuxName,

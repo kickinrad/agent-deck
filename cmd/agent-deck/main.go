@@ -3701,26 +3701,28 @@ func buildListJSONRows(profileName string, instances, all []*session.Instance, c
 
 func buildListJSONRowsWithVoice(profileName string, instances, all, profileRows []*session.Instance, cached map[*session.Instance]bool, stamps map[string]statedb.StatusStamp, voiceState *voicestate.State) ([]byte, error) {
 	type sessionJSON struct {
-		ID                string `json:"id"`
-		ParentSessionID   string `json:"parent_session_id,omitempty"`
-		ReportsTo         string `json:"reports_to,omitempty"`
-		ForkedFrom        string `json:"forked_from,omitempty"` // #3639: the session this one was forked from
-		ParentProjectPath string `json:"parent_project_path,omitempty"`
-		Title             string `json:"title"`
-		Path              string `json:"path"`
-		Group             string `json:"group"`
-		Tool              string `json:"tool"`
-		Account           string `json:"account"`
-		Command           string `json:"command,omitempty"`
-		ModelID           string `json:"model_id,omitempty"`
-		Model             string `json:"model,omitempty"`
-		ModelVersion      string `json:"model_version,omitempty"`
-		Status            string `json:"status"`
-		StatusSource      string `json:"status_source,omitempty"`
-		Substate          string `json:"substate,omitempty"` // Honest Status v2: additive refinement
-		ExitCode          *int   `json:"exit_code,omitempty"`
-		SubstateDetail    string `json:"substate_detail,omitempty"` // free text for the substate (codex usage-limit retry time; usage-limit window, model-limit model, account-blocked reason)
-		TmuxSession       string `json:"tmux_session,omitempty"`
+		ID                string        `json:"id"`
+		ParentSessionID   string        `json:"parent_session_id,omitempty"`
+		ReportsTo         string        `json:"reports_to,omitempty"`
+		ReportTargetID    string        `json:"report_target_id,omitempty"` // whom its stops go to; absent: the owner
+		Stop              *session.Stop `json:"stop,omitempty"`             // why it stopped, as stored
+		ForkedFrom        string        `json:"forked_from,omitempty"`      // #3639: the session this one was forked from
+		ParentProjectPath string        `json:"parent_project_path,omitempty"`
+		Title             string        `json:"title"`
+		Path              string        `json:"path"`
+		Group             string        `json:"group"`
+		Tool              string        `json:"tool"`
+		Account           string        `json:"account"`
+		Command           string        `json:"command,omitempty"`
+		ModelID           string        `json:"model_id,omitempty"`
+		Model             string        `json:"model,omitempty"`
+		ModelVersion      string        `json:"model_version,omitempty"`
+		Status            string        `json:"status"`
+		StatusSource      string        `json:"status_source,omitempty"`
+		Substate          string        `json:"substate,omitempty"` // Honest Status v2: additive refinement
+		ExitCode          *int          `json:"exit_code,omitempty"`
+		SubstateDetail    string        `json:"substate_detail,omitempty"` // free text for the substate (codex usage-limit retry time; usage-limit window, model-limit model, account-blocked reason)
+		TmuxSession       string        `json:"tmux_session,omitempty"`
 		// TmuxSocketName and TmuxBinary: see addTmuxRouteJSON.
 		TmuxSocketName    string    `json:"tmux_socket_name,omitempty"`
 		TmuxBinary        string    `json:"tmux_binary,omitempty"`
@@ -3809,6 +3811,8 @@ func buildListJSONRowsWithVoice(profileName string, instances, all, profileRows 
 			ID:                inst.ID,
 			ParentSessionID:   inst.ParentSessionID,
 			ReportsTo:         inst.ReportsTo,
+			ReportTargetID:    inst.ReportTargetID(),
+			Stop:              session.LoadStop(inst.ID),
 			ForkedFrom:        inst.ForkedFrom,
 			ParentProjectPath: parentProjectPath,
 			Title:             inst.Title,

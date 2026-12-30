@@ -123,6 +123,8 @@ Every observable session field shown in the TUI must appear in the web API JSON 
 | `is_conductor` | (Not shown in TUI) | `MenuSession.isConductor` | ✅ Present; conductor metadata. Tree topology also surfaced at `GET /api/sessions/{id}/children` (kind derived UI-side from title/groupPath in `dataModel.js`) |
 | `conductor_name` | Conducting-parent picker (new/fork dialog) | `MenuSession.conductorName` | ✅ Present; resolved conductor name (`Instance.ResolveConductorName`), stable across a decorated or renamed title. Empty for non-conductor sessions |
 | `forked_from` | Fork cue (⑂, "fork of <origin>" in the preview) | `MenuSession.forkedFrom` | ✅ Present; id of the session this one was forked from (#3639), a label, not a tree parent. Absent when not a fork |
+| `stop` | — (web only) | `MenuSession.stop` | ✅ Present; why the session stopped, as the notify daemon stored it: `reason` (asking, blocked, done, failed, silent), `asks` (`kind`, `text`, `options`), `text`, `at`. Absent while it works |
+| `reports_to` | — (web only) | `MenuSession.reportTargetId` | ✅ Present; id of the session its stops go to (`Instance.ReportTargetID`). Absent when they go to the owner |
 | **PROCESS STATE** |
 | `tmux_session` | Internal reference | `MenuSession.tmuxSession` | ✅ Present (tmux session name) |
 | `tmux_socket_name` | (Internal) | `MenuSession.tmuxSocketName` | ✅ Present; issue #687 |

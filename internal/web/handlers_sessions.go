@@ -37,8 +37,7 @@ func (s *Server) handleSessionsCollection(w http.ResponseWriter, r *http.Request
 		// Reapply hook fast-path Status mapping so the web matches the CLI
 		// even when the TUI's inotify-driven snapshot has fallen out of date.
 		// See snapshot_hook_refresh.go for the rationale.
-		refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
-		applySnapshotAnnotations(snapshot, s.annotationLoader)
+		s.overlaySnapshot(snapshot)
 		resp := sessionsListResponse{
 			Sessions: make([]*MenuSession, 0),
 			Groups:   make([]*MenuGroup, 0),
@@ -571,8 +570,7 @@ func (s *Server) handleArchivedSessions(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to load archived sessions")
 		return
 	}
-	refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
-	applySnapshotAnnotations(snapshot, s.annotationLoader)
+	s.overlaySnapshot(snapshot)
 	resp := archivedSessionsResponse{
 		Sessions: make([]*MenuSession, 0),
 		Profile:  snapshot.Profile,

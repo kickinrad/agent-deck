@@ -22,6 +22,7 @@ type Session struct {
 	LastActivity   time.Time `json:"last_activity,omitempty"`
 	ParentID       string    `json:"parent_id,omitempty"`
 	Archived       bool      `json:"archived,omitempty"`
+	NeedsOwner     bool      `json:"needs_owner,omitempty"` // asks or is blocked, and reports to nobody else
 	WaitingSeconds int64     `json:"waiting_seconds,omitempty"`
 	// Conductor: the deck says this session is a conductor (list --json
 	// conductor_name, from its conductor flag, so a renamed one keeps it).

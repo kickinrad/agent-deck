@@ -52,6 +52,8 @@ type ProfileSessions struct {
 type SessionRow struct {
 	ID                string         `json:"id"`
 	ParentSessionID   string         `json:"parent_session_id,omitempty"`
+	ReportTargetID    string         `json:"report_target_id,omitempty" doc:"id of the session this one's stops are reported to; absent when they go to the owner"`
+	Stop              *session.Stop  `json:"stop,omitempty" doc:"why the session stopped, as the notify daemon stored it: reason (asking, blocked, done, failed, silent), open asks, words, time; absent while it works or when nothing was stored"`
 	ForkedFrom        string         `json:"forked_from,omitempty" doc:"id of the session this one was forked from (resolve its title by id; it may since have been renamed or deleted); absent when not a fork"`
 	ParentProjectPath string         `json:"parent_project_path,omitempty"`
 	Title             string         `json:"title"`
@@ -202,6 +204,8 @@ func staticSessionRow(inst *session.Instance, instances []*session.Instance, pro
 	return SessionRow{
 		ID:                inst.ID,
 		ParentSessionID:   inst.ParentSessionID,
+		ReportTargetID:    inst.ReportTargetID(),
+		Stop:              session.LoadStop(inst.ID),
 		ForkedFrom:        inst.ForkedFrom,
 		ParentProjectPath: parentProjectPath(inst, instances),
 		Title:             inst.Title,

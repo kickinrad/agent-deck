@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
 var t0 = time.Date(2026, 11, 17, 23, 0, 0, 0, time.UTC)
@@ -19,33 +21,69 @@ func ok(rows ...Row) func(context.Context) ([]Row, error) {
 
 func ago(d time.Duration) string { return t0.Add(-d).Format(time.RFC3339) }
 
+// asking is a stored stop with one open ask, d old. A zero time is unknown.
+func asking(d time.Duration) *session.Stop {
+	return &session.Stop{Reason: session.StopAsking, At: t0.Add(-d), Asks: []session.Ask{{Kind: session.AskQuestion, Text: "Which room?"}}}
+}
+
 func TestReason(t *testing.T) {
-	cases := []struct{ sub, detail, want string }{
-		{"interactive-menu", "", "asks a question"},
-		{"idle-at-empty-prompt", "", "finished, waiting for your next message"},
-		{"", "", "waiting for you"},
-		{"auth-401", "", "needs you to log in"},
-		{"usage-limit", "resets 9pm", "hit a usage limit (resets 9pm)"},
-		{"account-blocked", "", "account blocked"},
-		{"something-new", "", "waiting for you"},
-		{"model-limit", "bad\x1b[31m\ntext", "hit a model limit (bad[31m text)"},
+	ask := func(words ...string) *session.Stop {
+		s := &session.Stop{Reason: session.StopAsking}
+		for _, w := range words {
+			s.Asks = append(s.Asks, session.Ask{Text: w})
+		}
+		return s
+	}
+	cases := []struct {
+		stop *session.Stop
+		want string
+	}{
+		{ask("Which room?"), "asks: Which room?"},
+		{ask("Which room?", "Which wall?", "When?"), "asks: Which room? (and 2 more)"},
+		{ask(), "asks a question"},
+		{&session.Stop{Reason: session.StopBlocked, Text: "Bash `make demo`"}, "is blocked: Bash `make demo`"},
+		{&session.Stop{Reason: session.StopBlocked}, "is blocked"},
+		{ask("bad\x1b[31m\ntext"), "asks: bad[31m text"},
+		{ask(strings.Repeat("家", 100)), "asks: " + strings.Repeat("家", 59) + "…"},
 	}
 	for _, c := range cases {
-		if got := Reason(c.sub, c.detail); got != c.want {
-			t.Errorf("Reason(%q,%q) = %q, want %q", c.sub, c.detail, got, c.want)
+		if got := Reason(c.stop); got != c.want {
+			t.Errorf("Reason(%+v) = %q, want %q", c.stop, got, c.want)
 		}
 	}
 }
 
-func TestCollectFiltersSortsAndAnnotates(t *testing.T) {
+// The list is the sessions that ask or are blocked and report to nobody, not
+// the ones whose status is waiting.
+func TestCollectListsOnlyStopsForTheOwner(t *testing.T) {
+	stop := func(r session.StopReason) *session.Stop { return &session.Stop{Reason: r, At: t0.Add(-time.Minute)} }
+	child := asking(time.Minute)
+	res := Collect(context.Background(), Options{Now: fixed, Sources: []Source{{Fetch: ok(
+		Row{ID: "asks-on", Title: "a", Status: "running", Stop: asking(2 * time.Minute)},
+		Row{ID: "blocked", Title: "b", Status: "waiting", Stop: stop(session.StopBlocked)},
+		Row{ID: "child", Title: "c", Status: "waiting", Stop: child, ReportTargetID: "p1"},
+		Row{ID: "done", Title: "d", Status: "waiting", Stop: stop(session.StopDone)},
+		Row{ID: "failed", Title: "e", Status: "error", Stop: stop(session.StopFailed)},
+		Row{ID: "silent", Title: "f", Status: "waiting", Stop: stop(session.StopSilent)},
+		Row{ID: "old-host", Title: "g", Status: "waiting"},
+		Row{ID: "archived", Title: "h", Status: "waiting", Stop: child, Archived: true},
+	)}}})
+	var ids []string
+	for _, s := range res.Sessions {
+		ids = append(ids, s.ID)
+	}
+	if got := strings.Join(ids, ","); got != "asks-on,blocked" {
+		t.Fatalf("listed %s, want asks-on,blocked", got)
+	}
+}
+
+func TestCollectSortsAndAnnotates(t *testing.T) {
 	local := Source{Profile: "default", Fetch: ok(
-		Row{ID: "a", Title: "alpha", Group: "team/alex", Profile: "default", Status: "waiting", Substate: "interactive-menu", WaitingSince: ago(2 * time.Minute)},
-		Row{ID: "b", Title: "busy", Status: "running"},
-		Row{ID: "c", Title: "old", Status: "waiting", Archived: true},
-		Row{ID: "d", Title: "unknown-since", Status: "waiting"},
+		Row{ID: "a", Title: "alpha", Group: "team/alex", Profile: "default", Status: "waiting", Stop: asking(2 * time.Minute)},
+		Row{ID: "d", Title: "unknown-since", Status: "waiting", Stop: &session.Stop{Reason: session.StopBlocked}},
 	)}
 	remote := Source{Host: "box1", Fetch: ok(
-		Row{ID: "r", Title: "remote-one", Status: "waiting", WaitingSince: ago(10 * time.Minute), Substate: "idle-at-empty-prompt"},
+		Row{ID: "r", Title: "remote-one", Status: "running", Stop: asking(10 * time.Minute)},
 	)}
 	res := Collect(context.Background(), Options{Sources: []Source{local, remote}, Now: fixed})
 	if res.Count != 3 || len(res.Sessions) != 3 {
@@ -55,12 +93,11 @@ func TestCollectFiltersSortsAndAnnotates(t *testing.T) {
 		t.Fatalf("order = %v %v %v", res.Sessions[0].ID, res.Sessions[1].ID, res.Sessions[2].ID)
 	}
 	r := res.Sessions[0]
-	if r.Host != "box1" || r.WaitingSeconds != 600 || r.Since != ago(10*time.Minute) || r.Status != "waiting" ||
-		r.Reason != "finished, waiting for your next message" {
+	if r.Host != "box1" || r.WaitingSeconds != 600 || r.Since != ago(10*time.Minute) || r.Status != "running" || r.Reason != "asks: Which room?" {
 		t.Errorf("remote row = %+v", r)
 	}
 	a := res.Sessions[1]
-	if a.Host != "" || a.Profile != "default" || a.Group != "team/alex" || a.Reason != "asks a question" || a.WaitingSeconds != 120 {
+	if a.Host != "" || a.Profile != "default" || a.Group != "team/alex" || a.WaitingSeconds != 120 {
 		t.Errorf("local row = %+v", a)
 	}
 	if d := res.Sessions[2]; d.Since != "" || d.WaitingSeconds != 0 {
@@ -72,7 +109,7 @@ func TestCollectFiltersSortsAndAnnotates(t *testing.T) {
 }
 
 func TestCollectErrorsAreEntriesNotFailures(t *testing.T) {
-	good := Source{Fetch: ok(Row{ID: "a", Title: "a", Status: "waiting", WaitingSince: ago(time.Minute)})}
+	good := Source{Fetch: ok(Row{ID: "a", Title: "a", Stop: asking(time.Minute)})}
 	bad := Source{Host: "box1", Fetch: func(context.Context) ([]Row, error) {
 		return nil, errors.New("ssh command failed: exit status 255: ssh: connect to host 10.1.2.3 port 22: Connection refused")
 	}}
@@ -90,7 +127,7 @@ func TestCollectPerHostTimeout(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}}
-	fast := Source{Fetch: ok(Row{ID: "a", Title: "a", Status: "waiting"})}
+	fast := Source{Fetch: ok(Row{ID: "a", Title: "a", Stop: asking(0)})}
 	start := time.Now()
 	res := Collect(context.Background(), Options{Sources: []Source{slow, fast}, Timeout: 80 * time.Millisecond, Now: fixed})
 	if time.Since(start) > 2*time.Second {
@@ -120,7 +157,7 @@ func TestCollectNoSourcesAndDedup(t *testing.T) {
 	if res.Count != 0 || res.Sessions == nil || res.Errors == nil {
 		t.Fatalf("empty = %#v", res)
 	}
-	row := Row{ID: "x", Title: "x", Status: "waiting", Profile: "p"}
+	row := Row{ID: "x", Title: "x", Stop: asking(0), Profile: "p"}
 	res = Collect(context.Background(), Options{Sources: []Source{{Profile: "p", Fetch: ok(row, row)}}, Now: fixed})
 	if res.Count != 1 {
 		t.Errorf("duplicate row counted twice: %d", res.Count)
@@ -143,21 +180,6 @@ func TestLine(t *testing.T) {
 	s.WaitingSeconds = 7300
 	if got, want := Line(s), "b: waiting for you, waiting 2h"; got != want {
 		t.Errorf("got %q want %q", got, want)
-	}
-}
-
-func TestCollectIgnoresLastActivityForSince(t *testing.T) {
-	// last_activity_at can be the creation time; it must never become "since".
-	src := Source{Fetch: ok(
-		Row{ID: "a", Title: "a", Status: "waiting", LastActivityAt: ago(5 * time.Hour), CreatedAt: ago(9 * time.Hour)},
-		Row{ID: "b", Title: "b", Status: "waiting", WaitingSince: ago(time.Minute)},
-	)}
-	res := Collect(context.Background(), Options{Sources: []Source{src}, Now: fixed})
-	if res.Sessions[0].ID != "b" || res.Sessions[0].WaitingSeconds != 60 {
-		t.Fatalf("order = %+v", res.Sessions)
-	}
-	if a := res.Sessions[1]; a.Since != "" || a.WaitingSeconds != 0 {
-		t.Errorf("a = %+v", a)
 	}
 }
 

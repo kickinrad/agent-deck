@@ -59,9 +59,9 @@ func TestPhase2IntentTable(t *testing.T) {
 		{"invoice ki baat kahan hui thi", IntentSearch, LangHI, "", "", "", "Two conversations: billing notes, release notes.", true},
 		{"where did we talk about kubernetes", IntentSearch, LangEN, "", "", "", "Nothing found about kubernetes.", true},
 
-		{"what are deck conductor's workers doing", IntentWorkers, LangEN, idConductor, "", "", "Two workers: voice test working, phone build waiting for you.", true},
-		{"what are the workers of deck conductor doing", IntentWorkers, LangEN, idConductor, "", "", "Two workers: voice test working, phone build waiting for you.", true},
-		{"deck conductor ke workers kya kar rahe hain", IntentWorkers, LangHI, idConductor, "", "", "Two workers: voice test working, phone build waiting for you.", true},
+		{"what are deck conductor's workers doing", IntentWorkers, LangEN, idConductor, "", "", "Two workers: voice test working, phone build waiting.", true},
+		{"what are the workers of deck conductor doing", IntentWorkers, LangEN, idConductor, "", "", "Two workers: voice test working, phone build waiting.", true},
+		{"deck conductor ke workers kya kar rahe hain", IntentWorkers, LangHI, idConductor, "", "", "Two workers: voice test working, phone build waiting.", true},
 		{"what are the workers of conductor boxone doing", IntentWorkers, LangEN, idBoxCond, "", "", "Workers of conductor boxone on boxone are not reachable by voice yet.", true},
 		{"what are voice test's workers doing", IntentWorkers, LangEN, idVoiceTest, "", "", "voice test has no workers.", true},
 

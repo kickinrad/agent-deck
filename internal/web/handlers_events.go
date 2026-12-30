@@ -41,8 +41,7 @@ func (s *Server) handleMenuEvents(w http.ResponseWriter, r *http.Request) {
 	// #963: SSE must apply the same hook overlay the REST handlers do,
 	// otherwise sessions stuck at error in the snapshot but waiting per
 	// the hook file surface as error on the web while CLI shows waiting.
-	refreshSnapshotHookStatuses(snapshot, s.hookStatusLoader)
-	applySnapshotAnnotations(snapshot, s.annotationLoader)
+	s.overlaySnapshot(snapshot)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -76,8 +75,7 @@ func (s *Server) handleMenuEvents(w http.ResponseWriter, r *http.Request) {
 		// the fingerprint reflects what the client will actually see
 		// (otherwise the fingerprint matches pre-overlay state and the
 		// stream goes silent while the visible state still changes).
-		refreshSnapshotHookStatuses(nextSnapshot, s.hookStatusLoader)
-		applySnapshotAnnotations(nextSnapshot, s.annotationLoader)
+		s.overlaySnapshot(nextSnapshot)
 
 		nextFingerprint := menuSnapshotFingerprint(nextSnapshot)
 		if nextFingerprint == lastFingerprint {

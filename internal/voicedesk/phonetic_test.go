@@ -51,7 +51,7 @@ func TestPhoneticNames(t *testing.T) {
 		{"किचन टाइमर को बोलो कि दस मिनट बाद बजाओ", IntentTell, idKitchen, "yes", "Send to kitchen timer on boxone: "},
 		{"vedar vaali seshan dhoondho", IntentFind, idWeather, "yes", "Found weather station."},
 		{"वेदर वाली सेशन ढूंढो", IntentFind, idWeather, "yes", "Found weather station."},
-		{"vedar steshan kya kar raha hai", IntentStatus, idWeather, "", "weather station is waiting for you"},
+		{"vedar steshan kya kar raha hai", IntentStatus, idWeather, "", "weather station is waiting"},
 	}
 	for _, r := range rows {
 		t.Run(r.sentence, func(t *testing.T) {

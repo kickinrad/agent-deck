@@ -27,15 +27,17 @@ Reads the voice daemon's state file (`$CLAUDE_VOICE_STATE_DIR`, else `~/.claude/
 
 ## needs-me
 
-Sessions whose status is `waiting`, longest first, across every local profile and every configured remote (`[remotes.*]`), asked in parallel. Each host gets `--timeout` (default 3 s); an unreachable or slow host is an entry in `errors`, never a failure. Read-only.
+Sessions that wait for you, longest first, across every local profile and every configured remote (`[remotes.*]`), asked in parallel. Each host gets `--timeout` (default 3 s); an unreachable or slow host is an entry in `errors`, never a failure. Read-only.
 
 ```json
 {"count":1,"sessions":[{"id":"…","title":"…","group":"…","profile":"default","host":"","status":"waiting",
-  "substate":"interactive-menu","reason":"asks a question","since":"2026-11-17T22:58:00Z","waiting_seconds":123}],
+  "substate":"interactive-menu","reason":"asks: Which room?","since":"2026-11-17T22:58:00Z","waiting_seconds":123}],
  "errors":[{"host":"box1","error":"timeout"}]}
 ```
 
-`reason` is one line from the substate (and its detail for limits). `since` and `waiting_seconds` come from `waiting_since` in each host's `list --json` (both list paths emit it: the default one and the legacy one under `AGENT_DECK_CORE_REGISTRY=0`, so a remote reports it too). It is the time the session's status changed to `waiting`, recorded in that profile's `state.db` (table `status_changes`, kept by triggers on every status write, so it holds the time of whichever agent-deck process wrote the change, such as the TUI or the notify daemon; see docs/internal/state-db-schema.md). A session that was already waiting when this version first opened its `state.db` has no recorded change. For it, `waiting_since` is the best time available: its last activity (the last work seen in its pane or hooks, else when it was last opened, else its creation time). That is an estimate, possibly earlier than the real start, but such a session did start waiting before every recorded one, so it sorts among the longest waiting instead of last. Last activity is used only for these sessions: for others it can be the creation time and would order them wrongly. A waiting session whose stored status is still another one (the stored status lags the live check), or with a `waiting_since` in the future (a skewed remote clock), has `since: ""` and `waiting_seconds: 0` and sorts after the others; ties go by title, then id. A remote that runs an older agent-deck sends no `waiting_since`, so its sessions sort last.
+A session is on the list when its stored stop is `asking` (an `ASK` line is open) or `blocked` (a permission prompt or a menu is on its screen) and it reports to no other session: a child's stop goes to its parent. A finished session is not on the list. An open ask counts while the session works on, so `status` can be `running`. The notify daemon stores the stop; each host's `list --json` gives it as `stop` and `report_target_id`. A remote with an older agent-deck sends neither, so none of its sessions are listed.
+
+`reason` is one line in the session's own words: `asks: <first open ask>` (`(and N more)` when more are open) or `is blocked: <prompt>`. `since` and `waiting_seconds` count from the stop's time. A time in the future (a skewed remote clock) or none gives `since: ""` and `waiting_seconds: 0`, sorted last; ties go by title, then id.
 
 `conductor_name` is set only for a conductor session (the same key `list --json` emits, from the conductor flag, so a renamed conductor keeps it). The voice desk never finds, switches to or picks a conductor.
 

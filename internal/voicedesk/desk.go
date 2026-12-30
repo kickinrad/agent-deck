@@ -519,7 +519,7 @@ func (d *Desk) act(ctx context.Context, req Request, p Pending, lang string) (Re
 		refuse(&r, why, say)
 		return r, nil
 	}
-	s.Title, s.Status, s.Substate, s.Tool = fresh.Title, fresh.Status, fresh.Substate, fresh.Tool
+	s.Title, s.Status, s.Substate, s.Tool, s.NeedsOwner = fresh.Title, fresh.Status, fresh.Substate, fresh.Tool, fresh.NeedsOwner
 	if fresh.Profile != "" {
 		s.Profile = fresh.Profile
 	}
@@ -584,7 +584,7 @@ func (d *Desk) recheckFresh(ctx context.Context, s Session, sending bool) (Sessi
 	if sending {
 		switch {
 		case x.Status == "stopped" || x.Status == "error":
-			return x, RefusedUnsafe, name + isStatus(x.Status) + nothing
+			return x, RefusedUnsafe, name + isStatus(x) + nothing
 		case atMenu(x):
 			return x, RefusedUnsafe, sayAtMenu(name)
 		}
@@ -847,7 +847,7 @@ func (d *Desk) withTarget(ctx context.Context, req Request, p Parsed, s Session,
 	name := spokenTitle(s.Title, s.Host)
 	switch p.Intent {
 	case IntentStatus:
-		line := name + isStatus(s.Status)
+		line := name + isStatus(s)
 		if a := ago(s.LastActivity, d.now()); a != "" {
 			if s.Status == "running" {
 				line += ", " + a + " in"
@@ -856,7 +856,7 @@ func (d *Desk) withTarget(ctx context.Context, req Request, p Parsed, s Session,
 			}
 		}
 		line += "."
-		item := ShowItem{ID: s.ID, Title: s.Title, Host: s.Host, Status: s.Status, Line: statusWords(s.Status)}
+		item := ShowItem{ID: s.ID, Title: s.Title, Host: s.Host, Status: s.Status, Line: statusWords(s)}
 		if reply, err := d.Deck.LastReply(ctx, s); err == nil && strings.TrimSpace(reply) != "" {
 			if HasSecret(reply) {
 				line += " " + saySecretReply
@@ -924,7 +924,7 @@ func (d *Desk) tell(ctx context.Context, req Request, r Result, p Parsed, s Sess
 	}
 	switch s.Status {
 	case "stopped", "error":
-		refuse(&r, RefusedUnsafe, name+isStatus(s.Status)+", nothing sent.")
+		refuse(&r, RefusedUnsafe, name+isStatus(s)+", nothing sent.")
 		return r, nil
 	}
 	if atMenu(s) {
@@ -946,7 +946,7 @@ func (d *Desk) tell(ctx context.Context, req Request, r Result, p Parsed, s Sess
 			return r, nil
 		}
 		// send to the session as it is now: its tool decides the guard
-		s.Title, s.Status, s.Substate, s.Tool = fresh.Title, fresh.Status, fresh.Substate, fresh.Tool
+		s.Title, s.Status, s.Substate, s.Tool, s.NeedsOwner = fresh.Title, fresh.Status, fresh.Substate, fresh.Tool, fresh.NeedsOwner
 		if fresh.Profile != "" {
 			s.Profile = fresh.Profile
 		}
@@ -998,7 +998,7 @@ func hostsOf(all []Session) []string {
 func items(ss []Session, now time.Time) []ShowItem {
 	out := make([]ShowItem, 0, len(ss))
 	for _, s := range ss {
-		line := statusWords(s.Status)
+		line := statusWords(s)
 		if s.Reason != "" {
 			line = s.Reason
 		}
@@ -1052,11 +1052,14 @@ func (d *Desk) needsMe(r *Result, rows []Session, errs []HostError) {
 	r.Say = spokenList(names) + unreachable(errs)
 }
 
-// sessionOrder: waiting first, then working, failed, idle, the rest; then
+// sessionOrder: those that need the owner first, then waiting, then working, failed, idle, the rest; then
 // by title.
 func sessionOrder(ss []Session) {
 	rank := map[string]int{"waiting": 0, "running": 1, "error": 2, "idle": 3, "starting": 4, "stopped": 5}
 	sort.SliceStable(ss, func(i, j int) bool {
+		if ss[i].NeedsOwner != ss[j].NeedsOwner {
+			return ss[i].NeedsOwner
+		}
 		ri, ok := rank[ss[i].Status]
 		if !ok {
 			ri = 6
@@ -1092,14 +1095,14 @@ func (d *Desk) overview(r *Result, mine []Session, errs []HostError) {
 	var running, waiting, idle int
 	var failed []string
 	for _, s := range mine {
-		switch s.Status {
-		case "running":
-			running++
-		case "waiting":
+		switch {
+		case s.NeedsOwner:
 			waiting++
-		case "error":
+		case s.Status == "running":
+			running++
+		case s.Status == "error":
 			failed = append(failed, spokenTitle(s.Title, s.Host))
-		case "idle":
+		case s.Status == "idle", s.Status == "waiting":
 			idle++
 		}
 	}

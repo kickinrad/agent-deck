@@ -144,46 +144,45 @@ func TestListJSONCmd_DefaultPathCarriesWaitingSince(t *testing.T) {
 	}
 }
 
-// needs-me through the real binary and the default `list --json`: waiting
-// sessions come back longest-waiting first (not in title order), with since
-// and waiting_seconds filled. A session waiting since before status_changes
-// existed (no stamp) is placed by its last activity, not sorted last.
-func TestNeedsMeCmd_LongestWaitingFirst(t *testing.T) {
-	home, want := seedWaitingSessions(t, []waitingSeed{
-		{id: "ws-alpha", title: "alpha", stampAgo: 2 * time.Minute, activityAgo: 2 * time.Minute},
-		{id: "ws-bravo", title: "bravo", stampAgo: 10 * time.Minute, activityAgo: 10 * time.Minute},
-		{id: "ws-charlie", title: "charlie", activityAgo: 30 * time.Minute},
+// needs-me through the real binary and both `list --json` writers: the
+// sessions whose stored stop needs the owner come back longest-waiting first
+// (not in title order), with since and waiting_seconds from the stop. A
+// session that only finished, and a child that asks its parent, stay out.
+func TestNeedsMeCmd_StopsForTheOwnerLongestFirst(t *testing.T) {
+	home, _ := seedWaitingSessions(t, []waitingSeed{
+		{id: "ws-alpha", title: "alpha"}, {id: "ws-bravo", title: "bravo"}, {id: "ws-charlie", title: "charlie"},
 	})
-	stdout, stderr, code := runAgentDeck(t, home, "needs-me", "--json")
-	if code != 0 {
-		t.Fatalf("needs-me --json: exit %d\n%s\n%s", code, stdout, stderr)
-	}
-	var res struct {
-		Sessions []struct {
-			ID             string `json:"id"`
-			Since          string `json:"since"`
-			WaitingSeconds int64  `json:"waiting_seconds"`
-		} `json:"sessions"`
-		Errors []any `json:"errors"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &res); err != nil {
-		t.Fatalf("needs-me --json output: %v\n%s", err, stdout)
-	}
-	var order []string
-	for _, s := range res.Sessions {
-		order = append(order, s.ID)
-	}
-	if fmt.Sprint(order) != fmt.Sprint([]string{"ws-charlie", "ws-bravo", "ws-alpha"}) {
-		t.Fatalf("needs-me order = %v, want [ws-charlie ws-bravo ws-alpha] (longest waiting first)\n%s", order, stdout)
-	}
-	for _, s := range res.Sessions {
-		if s.Since == "" || s.WaitingSeconds <= 0 {
-			t.Fatalf("%s since=%q waiting_seconds=%d, want both set\n%s", s.ID, s.Since, s.WaitingSeconds, stdout)
+	t.Setenv("HOME", home)
+	ago := map[string]time.Duration{"ws-alpha": 2 * time.Minute, "ws-bravo": 10 * time.Minute, "ws-charlie": time.Hour}
+	for id, d := range ago {
+		stop := session.Stop{Reason: session.StopAsking, At: time.Now().Add(-d), Asks: []session.Ask{{Kind: session.AskQuestion, Text: "Which room?"}}}
+		if id == "ws-charlie" {
+			stop = session.Stop{Reason: session.StopDone, At: stop.At}
 		}
-		if at, ok := want[s.ID]; ok {
-			wantSecs := int64(time.Since(at).Seconds())
-			if d := s.WaitingSeconds - wantSecs; d < -5 || d > 5 {
-				t.Fatalf("%s waiting_seconds = %d, want about %d", s.ID, s.WaitingSeconds, wantSecs)
+		if err := session.StoreStop(id, "k", stop); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, env := range [][]string{nil, {envCoreRegistry + "=0"}} {
+		stdout, stderr, code := runAgentDeckEnv(t, home, "", env, "needs-me", "--json")
+		if code != 0 {
+			t.Fatalf("needs-me --json: exit %d\n%s\n%s", code, stdout, stderr)
+		}
+		var res struct {
+			Sessions []struct {
+				ID, Since, Reason string
+				WaitingSeconds    int64 `json:"waiting_seconds"`
+			} `json:"sessions"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &res); err != nil {
+			t.Fatalf("needs-me --json output: %v\n%s", err, stdout)
+		}
+		if len(res.Sessions) != 2 || res.Sessions[0].ID != "ws-bravo" || res.Sessions[1].ID != "ws-alpha" {
+			t.Fatalf("%v: needs-me = %+v, want ws-bravo then ws-alpha\n%s", env, res.Sessions, stderr)
+		}
+		for _, s := range res.Sessions {
+			if d := s.WaitingSeconds - int64(ago[s.ID].Seconds()); s.Since == "" || s.Reason != "asks: Which room?" || d < 0 || d > 30 {
+				t.Errorf("%v: %+v", env, s)
 			}
 		}
 	}
