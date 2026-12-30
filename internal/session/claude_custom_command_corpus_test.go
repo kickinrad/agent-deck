@@ -152,6 +152,7 @@ command = "proxy"
 			cmd = strings.ReplaceAll(cmd, dir, "<DIR>")
 			cmd = strings.ReplaceAll(cmd, home, "<HOME>")
 			cmd = strings.ReplaceAll(cmd, "_GROUP="+DefaultGroupPath+";", "_GROUP=<GROUP>;")
+			cmd = strings.ReplaceAll(cmd, "- group: "+DefaultGroupPath, "- group: <GROUP>")
 			cmd = strings.ReplaceAll(cmd, ownID, "<OWN>")
 			cmd = strings.ReplaceAll(cmd, parentID, "<PARENT>")
 			cmd = uuid.ReplaceAllString(cmd, "<NEW>")
