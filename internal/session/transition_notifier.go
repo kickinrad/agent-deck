@@ -602,7 +602,11 @@ func (n *TransitionNotifier) isDuplicate(event TransitionNotificationEvent) bool
 	// a run it saw start after the child's last decided turn, so a record
 	// without a signal before it is an earlier turn, never this one.
 	// A verified Codex send also proves the first reply after a signal-less boot.
+	// So does a signal that names the words, the turn or the prompt itself: a
+	// record without one, such as an empty first report, said none of them.
 	distinctRun := strings.HasPrefix(event.LastOutputHash, "pi-run:") || strings.HasPrefix(event.LastOutputHash, "codex-run:") ||
+		strings.HasPrefix(event.LastOutputHash, wordsSignalPrefix) || strings.HasPrefix(event.LastOutputHash, blockedSignalPrefix) ||
+		strings.HasPrefix(event.LastOutputHash, "turn:") ||
 		(eventAnswersSend(event) && strings.HasPrefix(event.LastOutputHash, "codex-"))
 	if (event.LastOutputHash == "" || record.OutputHash == "") && !(record.OutputHash == "" && distinctRun) &&
 		record.From == event.FromStatus && record.To == event.ToStatus && elapsed <= shortWindowDedupSeconds {

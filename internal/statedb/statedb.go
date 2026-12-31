@@ -2557,6 +2557,24 @@ func (s *StateDB) AliveInstanceCount() (int, error) {
 	return count, err
 }
 
+// AliveInstances names the TUI processes with fresh heartbeats, in order.
+func (s *StateDB) AliveInstances() ([]string, error) {
+	rows, err := s.db.Query("SELECT pid, started FROM instance_heartbeats WHERE heartbeat >= ? ORDER BY pid", time.Now().Add(-30*time.Second).Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pid, started int64
+		if err := rows.Scan(&pid, &started); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("%d:%d", pid, started))
+	}
+	return out, rows.Err()
+}
+
 // --- Primary Election ---
 
 // ElectPrimary attempts to make this instance the primary.

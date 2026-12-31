@@ -399,3 +399,48 @@ func TestStops_UnsureStartIsHeldThenReported(t *testing.T) {
 		})
 	}
 }
+
+// The live sequence: blocked, then "No" at the prompt.
+func TestStops_BlockedThenRefusedLive(t *testing.T) {
+	r := newStopRun(t, "claude")
+	turnSub := turnCachedSubstate
+	t.Cleanup(func() { turnCachedSubstate = turnSub })
+	turnCachedSubstate = func(*Instance) Substate { return SubstateIdleAtEmptyPrompt }
+	r.rec.write(t, recordedStop(t, "claude-refused-live.jsonl"))
+	r.pass(t, "waiting")
+	r.pass(t, "idle")
+	r.want(t, "after the refusal", 1, StopSilent, "A prompt was refused: Write `/work/shed/plan.txt`")
+}
+
+// Seen live: a first report with no words was followed within 90 seconds by a
+// reply, a permission prompt and a refusal, and none of them reached the parent.
+func TestStops_AnEmptyReportHidesNothingAfterIt(t *testing.T) {
+	turnSub := turnCachedSubstate
+	t.Cleanup(func() { turnCachedSubstate = turnSub })
+	for _, c := range []struct {
+		tool, file string
+		reason     StopReason
+		words      string
+	}{
+		{"claude", "silent", StopSilent, "One coat is on."},
+		{"antigravity", "silent", StopSilent, "One coat is on."},
+		{"antigravity", "blocked", StopBlocked, "Requesting permission for:"},
+		{"antigravity", "canceled-live", StopSilent, "Interrupted before it finished"},
+	} {
+		t.Run(c.tool+"/"+c.file, func(t *testing.T) {
+			r := newStopRun(t, c.tool)
+			event := TransitionNotificationEvent{ChildSessionID: r.child.ID, ChildTitle: r.child.Title, Profile: "default", FromStatus: "running", ToStatus: "waiting", Timestamp: time.Now()}
+			if got := r.d.notifier.NotifyTransition(event); got.DeliveryResult != transitionDeliveryCommitted {
+				t.Fatalf("the empty report was not sent: %+v", got)
+			}
+			turnCachedSubstate = func(*Instance) Substate { return SubstateIdleAtEmptyPrompt }
+			r.rec.write(t, recordedStop(t, c.tool+"-"+c.file+".jsonl"))
+			r.rec.pane = agyRest
+			if c.file == "blocked" {
+				r.rec.pane = recordedStop(t, "antigravity-blocked.pane")
+			}
+			r.pass(t, "waiting")
+			r.want(t, "after an empty report", 2, c.reason, c.words)
+		})
+	}
+}

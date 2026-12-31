@@ -233,6 +233,30 @@ func TestReadStop_RefusedPrompt(t *testing.T) {
 	}
 }
 
+// The recorded ends of live refusals. Claude writes rows of its own after one,
+// and agy cancels the step or fails it.
+func TestReadStop_RefusedPromptLive(t *testing.T) {
+	for _, c := range []struct{ tool, file, want string }{
+		{"claude", "refused-live", "A prompt was refused: Write `/work/shed/plan.txt`"},
+		{"antigravity", "refused-live", "A prompt was refused: touch /work/shed/plan.txt"},
+		{"antigravity", "canceled-live", "Interrupted before it finished: `touch /work/shed/plan.txt`"},
+	} {
+		t.Run(c.tool+"/"+c.file, func(t *testing.T) {
+			f := newStopFixture(t, c.tool, c.file)
+			f.pane = agyRest
+			f.inst.Status = StatusWaiting
+			now := time.Now()
+			if err := os.Chtimes(f.transcript, now, now); err != nil { // refused just now
+				t.Fatal(err)
+			}
+			stop, settled := readStop(f.inst, nil, stopEvidence{status: "waiting", now: now})
+			if stop.Reason != StopSilent || stop.Text != c.want || !settled {
+				t.Fatalf("got  %+v, settled %v\nwant %q", stop, settled, c.want)
+			}
+		})
+	}
+}
+
 // agy's status can be read as idle while its log shows an open turn: the
 // prompt it then draws must be looked for again.
 func TestReadStop_AgyStillWorks(t *testing.T) {
@@ -256,5 +280,43 @@ func TestReadStop_DoneWithAnOpenAskNeedsTheOwner(t *testing.T) {
 	}
 	if stop.Asks = nil; stop.NeedsOwner("") {
 		t.Fatal("a finished session with no open ask needs nobody")
+	}
+}
+
+// Seen live: a parent's answer came over Claude's messaging socket and the
+// ask stayed open. Claude records such a message as isMeta, from a peer.
+func TestReadStop_PeerAnswerClosesTheAsk(t *testing.T) {
+	for _, c := range []struct {
+		name, from, to string
+		want           StopReason
+	}{
+		{"its parent answers", "", "", StopSilent},
+		{"another session writes", "[agent-deck from:p1]", "[agent-deck from:x9]", StopAsking},
+		{"a skill is loaded", `"kind": "peer"`, `"kind": "skill"`, StopAsking},
+		{"a wake line arrives", "[agent-deck from:p1]", "[INBOX] urgent · x (x9): silent", StopAsking},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newStopFixture(t, "claude", "silent")
+			f.inst.ParentSessionID, f.pane = "p1", agyRest
+			body := recordedStop(t, "claude-peer-answer.jsonl")
+			if c.from != "" && !strings.Contains(body, c.from) {
+				t.Fatalf("the record has no %q", c.from)
+			}
+			f.write(t, strings.Replace(body, c.from, c.to, 1))
+			f.inst.Status = StatusWaiting
+			if stop, _ := readStop(f.inst, nil, stopEvidence{status: "waiting", now: time.Now()}); stop.Reason != c.want || stop.Text != "Oil it is." {
+				t.Fatalf("got %+v, want %s", stop, c.want)
+			}
+		})
+	}
+}
+
+// Seen live: agy's screen while it works also says "esc to cancel".
+func TestPaneMenuOpen_AgyAtWork(t *testing.T) {
+	if PaneMenuOpen("antigravity", recordedStop(t, "antigravity-working.pane")) {
+		t.Fatal("a working agy was read as an open menu")
+	}
+	if !PaneMenuOpen("antigravity", recordedStop(t, "antigravity-blocked.pane")) {
+		t.Fatal("its permission prompt must still be one")
 	}
 }

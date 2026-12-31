@@ -66,6 +66,9 @@ type hookTransitionCandidate struct {
 }
 
 type TransitionDaemon struct {
+	// unpolled, per profile: see transition_daemon_beside_tui.go.
+	unpolled map[string]unpolledSessions
+
 	notifier *TransitionNotifier
 
 	// deskNotifier alerts the OPERATOR (not a parent session) when a session
@@ -827,11 +830,8 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 	// substates holds the cached substate of instances this pass probed
 	// itself; anything else is unknown to the journal, never "none".
 	substates := map[string]string{}
+	mine := instances // the sessions this daemon probes itself
 	if tuiAlive {
-		// The TUI owns the verdicts while it is alive; a prior carried from an
-		// earlier no-TUI pass would be hours old by the time the TUI exits.
-		delete(d.livePrior, profile)
-		delete(d.prevProbes, profile)
 		// The TUI enforces idle timeouts too (#1143). Drop this daemon's pane
 		// baselines so a TUI that closes later never leaves a stale one.
 		delete(d.idleTimeouts, profile)
@@ -847,9 +847,17 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 				statuses[inst.ID] = normalizeStatusString(string(inst.Status))
 			}
 		}
+		// The TUI owns the verdicts of the sessions it polls.
+		mine = d.unpolledBesideTUI(profile, db, instances, statuses, time.Now())
+	}
+	if len(mine) == 0 {
+		// A prior carried from an earlier no-TUI pass would be hours old by
+		// the time the TUI exits.
+		delete(d.livePrior, profile)
+		delete(d.prevProbes, profile)
 	} else {
-		// No live TUI: the daemon is the only thing refreshing status, so it
-		// must probe each instance via tmux itself. This loop is the freeze
+		// No live TUI polls these: the daemon is the only thing refreshing
+		// their status, so it must probe each via tmux itself. This loop is the freeze
 		// surface — Run is single-threaded (SyncOnce → syncProfile →
 		// UpdateStatus per instance), so any probe that blocks here mutes the
 		// whole daemon for every profile until launchctl kickstart. Bound each
@@ -865,12 +873,12 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 		}
 		prevProbes := d.prevProbes[profile]
 		priors := d.livePrior[profile]
-		nextPriors := make(map[string]liveStatusPrior, len(instances))
-		nextProbes := make(map[string]daemonPrevProbe, len(instances))
+		nextPriors := make(map[string]liveStatusPrior, len(mine))
+		nextProbes := make(map[string]daemonPrevProbe, len(mine))
 		// probed holds the instances this pass sampled itself. A timed-out
 		// probe may still hold its instance's lock, so it is left out.
 		var probed []*Instance
-		for _, inst := range instances {
+		for _, inst := range mine {
 			previousStatus := normalizeStatusString(string(inst.Status))
 			if passBudgetSpent || time.Since(passStart) > syncPassBudget {
 				if !passBudgetSpent {
@@ -937,8 +945,10 @@ func (d *TransitionDaemon) syncProfile(profile string) time.Duration {
 			d.prevProbes = map[string]map[string]daemonPrevProbe{}
 		}
 		d.prevProbes[profile] = nextProbes
-		// Issue #3271: with no TUI, nothing else enforces idle timeouts.
-		d.enforceIdleTimeouts(profile, storage, probed, statuses)
+		if !tuiAlive {
+			// Issue #3271: with no TUI, nothing else enforces idle timeouts.
+			d.enforceIdleTimeouts(profile, storage, probed, statuses)
+		}
 	}
 
 	if d.notifier != nil && d.notifier.wake != nil {
