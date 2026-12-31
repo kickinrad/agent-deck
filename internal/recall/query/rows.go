@@ -534,7 +534,7 @@ func (p *rowParser) claudeUser(rec map[string]json.RawMessage, ts, uuid string) 
 		return []RowFrame{rowFrame(Row{ID: uuid, Kind: "system", TS: ts, Title: "Compaction summary", Body: timelineText(content), RawType: "user"})}
 	}
 	if len(content) > 0 && content[0] == '"' {
-		return p.claudeUserText(uuid, ts, timelineString(content), meta, 0)
+		return notePeer(rec, p.claudeUserText(uuid, ts, timelineString(content), meta, 0))
 	}
 	var out []RowFrame
 	var texts []string
@@ -554,8 +554,29 @@ func (p *rowParser) claudeUser(rec map[string]json.RawMessage, ts, uuid string) 
 	if len(texts) > 0 || images > 0 {
 		out = append(p.claudeUserText(uuid, ts, strings.Join(texts, "\n"), meta, images), out...)
 	}
-	return out
+	return notePeer(rec, out)
 }
+
+// notePeer marks the row of a message that another session sent over Claude's
+// messaging socket. It shows as a system row, like a skill or a notice, but
+// somebody wrote it to this session: see Row.FromPeer.
+func notePeer(rec map[string]json.RawMessage, frames []RowFrame) []RowFrame {
+	if timelineString(timelineObject(rec["origin"])["kind"]) != "peer" {
+		return frames
+	}
+	for _, f := range frames {
+		if f.Row != nil && f.Row.Kind == "system" {
+			if f.Row.Meta == nil {
+				f.Row.Meta = map[string]any{}
+			}
+			f.Row.Meta["origin"] = "peer"
+		}
+	}
+	return frames
+}
+
+// FromPeer reports a message another session sent over Claude's socket.
+func (r *Row) FromPeer() bool { return r.Kind == "system" && r.Meta["origin"] == "peer" }
 
 func (p *rowParser) claudeUserText(uuid, ts, text string, meta bool, images int) []RowFrame {
 	row := textRow(uuid, ts, text, meta)

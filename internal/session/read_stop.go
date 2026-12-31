@@ -17,7 +17,7 @@ import (
 
 const (
 	// stopTailRows and stopTailBytes bound how far back an open ask is looked for.
-	stopTailRows  = 60
+	stopTailRows  = 120
 	stopTailBytes = 4 << 20
 	// quietTurn is how long a turn that has not ended may write
 	// nothing before the pane decides whether it still works. Until then the
@@ -121,8 +121,9 @@ type stopWords struct {
 	at       time.Time
 	done     DoneSignal
 	hasDone  bool
-	refusal  string // the prompt whose refusal ended the turn
-	agyOpen  bool   // agy: its log ends inside a turn
+	refusal  string    // the prompt whose refusal ended the turn
+	agyOpen  bool      // agy: its log ends inside a turn
+	endAt    time.Time // of the last row
 }
 
 func (w stopWords) asks(inst *Instance, working bool) []Ask {
@@ -141,14 +142,18 @@ func readStopWords(inst *Instance, peers []*Instance) (w stopWords) {
 	}
 	w.readable, w.path = true, src.Path
 	tl, err := query.ReadRows(context.Background(), src, query.RowsOptions{
-		Tail: stopTailRows, MaxBytes: stopTailBytes, Kinds: []string{"user", "assistant"}, SkipEmptyBody: true,
+		Tail: stopTailRows, MaxBytes: stopTailBytes, Kinds: []string{"user", "assistant", "system"}, SkipEmptyBody: true,
 	})
 	if err != nil {
 		commsLog.Warn("stop_rows_unreadable", slog.String("instance", inst.ID), slog.String("error", err.Error()))
 	}
-	for _, row := range tl.Turns {
+	for i := range tl.Turns {
+		row := &tl.Turns[i]
+		if row.Kind == "system" && !row.FromPeer() {
+			continue
+		}
 		at, _ := time.Parse(time.RFC3339Nano, row.TS)
-		w.rows = append(w.rows, askRow{User: row.Kind == "user", Body: row.Body, At: at})
+		w.rows = append(w.rows, askRow{User: row.Kind != "assistant", Body: row.Body, At: at})
 	}
 	w.readEnd(src)
 	if w.refusal != "" {
@@ -158,6 +163,7 @@ func readStopWords(inst *Instance, peers []*Instance) (w stopWords) {
 		}
 		w.lastReply()
 		w.text = strings.TrimSpace(w.refusal + "\n\n" + w.text) // first, for the wake line
+		w.at = w.endAt
 		w.agyOpen = w.agyOpen && !w.hasDone
 		return w
 	}
@@ -185,17 +191,20 @@ func (w *stopWords) lastReply() {
 	}
 }
 
-var agyDenial = regexp.MustCompile(`user denied permission for ([^\n]+)`)
+var agyDenial = regexp.MustCompile(`user denied permission (?:for |to run command:\s*)([^\n]+)`)
 
 // readEnd reads the last rows of every kind, for how the turn ended.
 func (w *stopWords) readEnd(src query.RowsSource) {
-	tl, err := query.ReadRows(context.Background(), src, query.RowsOptions{Tail: 6, MaxBytes: 1 << 20})
+	tl, err := query.ReadRows(context.Background(), src, query.RowsOptions{Tail: 20, MaxBytes: 1 << 20})
 	if err != nil || len(tl.Turns) == 0 {
 		return
 	}
 	rows, interrupted := tl.Turns, false
 	for n := len(rows); n > 0; n-- {
 		row := rows[n-1]
+		if row.Kind == "other" {
+			continue // the CLI's own bookkeeping, written after the turn too
+		}
 		if row.Kind == "turn_end" || (row.Kind == "user" && strings.HasPrefix(strings.TrimSpace(row.Body), "[Request interrupted")) {
 			interrupted = interrupted || row.Kind == "user" || row.Meta["status"] == "interrupted"
 			continue
@@ -211,10 +220,17 @@ func (w *stopWords) readEnd(src query.RowsSource) {
 			w.refusal = "A prompt was refused: " + what
 		case failed && agyDenial.MatchString(row.Body):
 			w.refusal = "A prompt was refused: " + strings.TrimSpace(agyDenial.FindStringSubmatch(row.Body)[1])
+		case row.Meta["status"] == "CANCELED" && src.Harness == "antigravity":
+			// agy names the command in the call, one row up.
+			w.refusal = "Interrupted before it finished"
+			if n > 1 && rows[n-2].Detail != "" {
+				w.refusal += ": `" + strings.Join(strings.Fields(rows[n-2].Detail), " ") + "`"
+			}
 		case src.Harness == "codex" && interrupted && !finished && row.Detail != "":
 			// Codex writes one event for a refused prompt and for Escape.
 			w.refusal = "Interrupted before it finished: `" + strings.Join(strings.Fields(row.Detail), " ") + "`"
 		}
+		w.endAt, _ = time.Parse(time.RFC3339Nano, row.TS)
 		return
 	}
 }
@@ -225,24 +241,29 @@ func (w *stopWords) readEnd(src query.RowsSource) {
 func turnStillOpen(inst *Instance, w stopWords, now time.Time) bool {
 	switch {
 	case IsAntigravityCompatible(inst.Tool):
-		return w.agyOpen && paneMayWork(inst, w.path, now, func(raw string) bool {
+		// agy may go on after a refusal; its screen says so at once.
+		quiet := quietTurn
+		if w.refusal != "" {
+			quiet = 0
+		}
+		return w.agyOpen && paneMayWork(inst, w.path, now, quiet, func(raw string) bool {
 			return !tmux.NewPromptDetector("antigravity").HasPrompt(tmux.StripANSI(raw))
 		})
 	case IsCodexCompatible(inst.Tool):
-		return w.path != "" && codexTurnOpen(w.path) && paneMayWork(inst, w.path, now, func(raw string) bool {
+		return w.path != "" && codexTurnOpen(w.path) && paneMayWork(inst, w.path, now, quietTurn, func(raw string) bool {
 			return !codexContentAtComposer(inst.Tool, tmux.StripANSI(raw)) && !PaneMenuOpen(inst.Tool, raw)
 		})
 	}
 	return false
 }
 
-// paneMayWork decides whether an open turn still runs: while its log is fresh,
-// or until the pane shows that it does not.
-func paneMayWork(inst *Instance, path string, now time.Time, working func(raw string) bool) bool {
+// paneMayWork decides whether an open turn still runs: while its log is younger
+// than quiet, or until the pane shows that it does not.
+func paneMayWork(inst *Instance, path string, now time.Time, quiet time.Duration, working func(raw string) bool) bool {
 	if stopPaneDead(inst) {
 		return false
 	}
-	if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < quietTurn {
+	if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < quiet {
 		return true
 	}
 	raw, ok := stopPane(inst)

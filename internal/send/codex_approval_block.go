@@ -45,13 +45,20 @@ var codexApprovalToolRows = map[string]string{
 // when the command has more lines.
 var codexPendingCallRow = regexp.MustCompile(`^    ▸ (?:[0-9]+ tool calls · )?Running (\S.*)$`)
 
+// codexHistoryRow is the first row of a history cell that can stand above a
+// pending call: the agent's words ("• "), or the user's message ("› ") when it
+// said none. Both are in the real 0.174 and 0.180 captures. A menu's cursor
+// row also starts with "› ", so codexPendingCallProven refuses "› 1. ...".
+var codexHistoryRow = regexp.MustCompile(`^[•›] `)
+
 // codexPendingCallProven reports whether lines[anchor] is the pending call of
 // the box between header and menuStart. Unlike "• Running" it is indented, so
 // a command taller than the pane, or a reply, can hold a copy. It counts only
 // when:
-//   - a history cell, which starts in column 0, is on screen above it. A box
-//     has no such row, so any box below that cell shows from its first row,
-//   - the rows between that cell and the call hold no part of a box: the
+//   - the nearest row in column 0 above it is the start of a history cell. A
+//     box has no such row, so any box below that cell shows from its first
+//     row. Any other row there may be an overlay's, and proves nothing,
+//   - neither that row nor the rows down to the call hold part of a box: the
 //     request is then the first box below the cell,
 //   - the call names the command that the box asks for, or how it starts.
 func codexPendingCallProven(lines []string, anchor, header, menuStart int) bool {
@@ -63,14 +70,17 @@ func codexPendingCallProven(lines []string, anchor, header, menuStart int) bool 
 	for cell >= 0 && (strings.TrimSpace(lines[cell]) == "" || strings.HasPrefix(lines[cell], " ")) {
 		cell--
 	}
-	if cell < 0 {
+	if cell < 0 || !codexHistoryRow.MatchString(lines[cell]) || codexApprovalOptionPattern.MatchString(lines[cell]) {
 		return false
 	}
 	paragraphs := codexApprovalParagraphs(lines[cell:anchor])
 	if codexApprovalOtherBox(strings.Join(paragraphs, " ")) {
 		return false
 	}
-	for _, line := range lines[cell+1 : anchor] {
+	for i, line := range lines[cell:anchor] {
+		if i == 0 {
+			line = codexHistoryRow.ReplaceAllString(line, "") // the cell's first row, without its glyph
+		}
 		row := strings.ToLower(strings.TrimSpace(line))
 		if codexApprovalForeignRow.MatchString(strings.TrimSpace(line)) {
 			return false
@@ -83,15 +93,26 @@ func codexPendingCallProven(lines []string, anchor, header, menuStart int) bool 
 			}
 		}
 	}
-	command := ""
+	// A row that ends in a hyphen may be one word with the next: Codex breaks
+	// a long command there.
+	command, unbroken := "", ""
 	for i, line := range lines[header:menuStart] {
 		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "$ "); ok {
-			command = strings.Join(strings.Fields(rest+" "+strings.Join(lines[header+i+1:menuStart], " ")), " ")
+			command, unbroken = rest, rest
+			for _, more := range lines[header+i+1 : menuStart] {
+				more = strings.TrimSpace(more)
+				command += " " + more
+				if !strings.HasSuffix(unbroken, "-") {
+					unbroken += " "
+				}
+				unbroken += more
+			}
 			break
 		}
 	}
-	named := strings.Join(strings.Fields(strings.TrimSuffix(match[1], "…")), " ")
-	return named != "" && strings.HasPrefix(command, named)
+	words := func(text string) string { return strings.Join(strings.Fields(text), " ") }
+	named := words(strings.TrimSuffix(match[1], "…"))
+	return named != "" && (strings.HasPrefix(words(command), named) || strings.HasPrefix(words(unbroken), named))
 }
 
 // codexApprovalHeaderStarts are the openings of a Codex box header. Any row

@@ -110,6 +110,71 @@ func TestCodexPendingCall_CopiesAreRefused(t *testing.T) {
 	}
 }
 
+// Only a history row of Codex ends the search for a box above the call. Another
+// row in column 0, such as an overlay's, proves nothing, and the rows above it
+// may be the request that a yes would answer.
+func TestCodexPendingCall_OnlyAHistoryRowEndsTheSearch(t *testing.T) {
+	capture := codexCallCapture(t, "codex-approval-0.180-lines.ansi")
+	menu := capture[strings.Index(capture, "› 1."):]
+	twoChoices := "› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+	above := "• I'll run it.\n\n  Would you like to send input to the existing terminal?\n\n  Input:\n  wipe --all\n\n"
+	copied := "    ▸ Running echo safe\n\n  " + codexApprovalHeader + "\n\n  $ echo safe\n\n"
+	for name, row := range map[string]string{
+		"clipped box":            "[… 60 lines] ctrl + t view all",
+		"clipped box in a cell":  "• [… 60 lines] ctrl + t view all",
+		"question progress":      "Question 1/1",
+		"question in a cell":     "› Question 1/1",
+		"form progress":          "Field 1/2 (1 required unanswered)",
+		"border":                 "────────────────────",
+		"box border":             "╭──────────╮",
+		"box side":               "│ wipe --all │",
+		"warning":                "⚠ Heads up",
+		"error":                  "■ Conversation interrupted",
+		"plain text":             "wipe --all",
+		"command row":            "$ wipe --all",
+		"command row in a cell":  "• $ wipe --all",
+		"label in a cell":        "• Reason: clean up",
+		"title in a cell":        "• Would you like to run the following",
+		"glyph without a space":  "•wipe --all",
+		"cursor of another menu": "› 1. Yes, send it",
+		"later cursor row":       "› 12. Later",
+	} {
+		for kind, live := range map[string]string{"three choices": menu, "two choices": twoChoices} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				// Some rows leave no live menu for the parser at all, which is as safe.
+				pane := above + row + "\n\n" + copied + live
+				prompt, err := InspectCodexApprovalPrompt(&fakeCodexApprovalTarget{captures: []string{pane}})
+				if err != nil || (prompt != nil && (prompt.Answerable || prompt.Question != "")) {
+					t.Fatalf("prompt = %+v, err = %v; want not answerable", prompt, err)
+				}
+			})
+		}
+	}
+	// The real rows that do stand there: the agent's words, and the user's message when it says none.
+	call := strings.Index(capture, "    ▸ ")
+	words := strings.LastIndex(capture[:call], "\n•") + 1
+	for name, pane := range map[string]string{"agent's words": capture, "user's message": capture[:words] + capture[call:]} {
+		if prompt := inspectCodexPane(t, pane); !prompt.Answerable {
+			t.Errorf("%s: prompt = %+v; want answerable", name, prompt)
+		}
+	}
+}
+
+// Codex breaks a long command at a hyphen, and the call's row does not.
+func TestCodexPendingCall_CommandThatWrapsAtAHyphen(t *testing.T) {
+	capture := codexCallCapture(t, "codex-approval-0.174.ansi")
+	call, menu := strings.Index(capture, "    ▸ "), capture[strings.Index(capture, "› 1."):]
+	box := func(named, rows string) string {
+		return capture[:call] + "    ▸ Running " + named + "\n\n  " + codexApprovalHeader + "\n\n  $ " + rows + "\n\n" + menu
+	}
+	if prompt := inspectCodexPane(t, box("git checkout feature/long-branc", "git checkout feature/long-\n  branch-name")); !prompt.Answerable {
+		t.Fatalf("prompt = %+v; want answerable", prompt)
+	}
+	if prompt := inspectCodexPane(t, box("git checkout feature/other", "git checkout feature/long-\n  branch-name")); prompt.Answerable {
+		t.Fatalf("prompt = %+v; want not answerable", prompt)
+	}
+}
+
 // Two menus on one screen have no live one, so nothing is offered at all.
 func TestCodexPendingCall_ReplyWithBoxAndMenu(t *testing.T) {
 	capture := codexCallCapture(t, "codex-approval-0.174.ansi")

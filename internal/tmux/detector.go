@@ -178,6 +178,11 @@ func antigravityFrameTail(content string) string {
 	return content[start:]
 }
 
+// AntigravityWorking reports agy's composer over a busy footer.
+func AntigravityWorking(content string) bool {
+	return (antigravityBusy.MatchString(content) || antigravityQueued.MatchString(content)) && !antigravityMenuAfterFooter(content)
+}
+
 // antigravityMenuAfterFooter rejects a matched ready footer when a menu row
 // follows it. Inline redraw can leave an old composer and its footer visible
 // above a sign-in, workspace-trust or first-run menu, and those rows fit in

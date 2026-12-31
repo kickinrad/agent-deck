@@ -46,6 +46,9 @@ func InteractiveMenuOpen(tool, content string) bool {
 // its composer check (send.ComposerCodeDialog).
 func PaneMenuOpen(tool, raw string) bool {
 	content := tmux.StripANSI(raw)
+	if PromptDetectorTool(tool) == "antigravity" && tmux.AntigravityWorking(content) {
+		return false // its footer says "esc to cancel" while it works, too
+	}
 	return InteractiveMenuOpen(tool, content) || send.DialogOpen(content)
 }
 
