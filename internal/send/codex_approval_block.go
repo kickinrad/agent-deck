@@ -31,8 +31,67 @@ var codexApprovalHeaders = map[string]bool{
 // cheap extra check, not the main guard: the command box's own rows and menu
 // (codexCommandBoxRows, codexCommandMenu) are. The edits box has no known
 // tool row and is never answerable on the web.
+//
+// Codex 0.174 and later draw the pending call differently: see
+// codexPendingCallRow.
 var codexApprovalToolRows = map[string]string{
 	"Would you like to run the following command?": "• Running ",
+}
+
+// codexPendingCallRow is the pending call as Codex 0.174 and later draw it,
+// one row under the agent's words: "    ▸ Running touch x", or "    ▸ 2 tool
+// calls · Running touch x" for the newest of several (real 0.174 and 0.180
+// captures in testdata). The call is cut at the pane's edge, and ends in " …"
+// when the command has more lines.
+var codexPendingCallRow = regexp.MustCompile(`^    ▸ (?:[0-9]+ tool calls · )?Running (\S.*)$`)
+
+// codexPendingCallProven reports whether lines[anchor] is the pending call of
+// the box between header and menuStart. Unlike "• Running" it is indented, so
+// a command taller than the pane, or a reply, can hold a copy. It counts only
+// when:
+//   - a history cell, which starts in column 0, is on screen above it. A box
+//     has no such row, so any box below that cell shows from its first row,
+//   - the rows between that cell and the call hold no part of a box: the
+//     request is then the first box below the cell,
+//   - the call names the command that the box asks for, or how it starts.
+func codexPendingCallProven(lines []string, anchor, header, menuStart int) bool {
+	match := codexPendingCallRow.FindStringSubmatch(lines[anchor])
+	if match == nil {
+		return false
+	}
+	cell := anchor - 1
+	for cell >= 0 && (strings.TrimSpace(lines[cell]) == "" || strings.HasPrefix(lines[cell], " ")) {
+		cell--
+	}
+	if cell < 0 {
+		return false
+	}
+	paragraphs := codexApprovalParagraphs(lines[cell:anchor])
+	if codexApprovalOtherBox(strings.Join(paragraphs, " ")) {
+		return false
+	}
+	for _, line := range lines[cell+1 : anchor] {
+		row := strings.ToLower(strings.TrimSpace(line))
+		if codexApprovalForeignRow.MatchString(strings.TrimSpace(line)) {
+			return false
+		}
+		for _, starts := range [][]string{codexApprovalHeaderStarts, codexCommandBoxLabels, {"$ "}} {
+			for _, start := range starts {
+				if strings.HasPrefix(row, start) {
+					return false
+				}
+			}
+		}
+	}
+	command := ""
+	for i, line := range lines[header:menuStart] {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "$ "); ok {
+			command = strings.Join(strings.Fields(rest+" "+strings.Join(lines[header+i+1:menuStart], " ")), " ")
+			break
+		}
+	}
+	named := strings.Join(strings.Fields(strings.TrimSuffix(match[1], "…")), " ")
+	return named != "" && strings.HasPrefix(command, named)
 }
 
 // codexApprovalHeaderStarts are the openings of a Codex box header. Any row
@@ -184,7 +243,9 @@ func codexCommandBoxRows(paragraphs []string) bool {
 //     them: the header is the first row of the box under its own tool call.
 //     A body line of another box has that box's header and body rows above
 //     it, a request taller than the pane has only body rows above it, and an
-//     agent reply ("• Sure.") is not a tool row, so all of these fail here,
+//     agent reply ("• Sure.") is not a tool row, so all of these fail here.
+//     The indented row of Codex 0.174 and later proves less, so it has checks
+//     of its own (codexPendingCallProven),
 //   - every non-blank line from the header to the menu is indented,
 //   - the menu is the command box's own (codexCommandMenu) and the rows
 //     between the title and the menu are the command box's own
@@ -215,7 +276,10 @@ func codexApprovalRequest(lines []string, menuStart int, options []codexApproval
 		anchor--
 	}
 	toolRow, listed := codexApprovalToolRows[strings.TrimSpace(lines[header])]
-	if anchor < 0 || !listed || !strings.HasPrefix(lines[anchor], toolRow) {
+	if anchor < 0 || !listed {
+		return "", "", false
+	}
+	if !strings.HasPrefix(lines[anchor], toolRow) && !codexPendingCallProven(lines, anchor, header, menuStart) {
 		return "", "", false
 	}
 	for _, line := range lines[header:menuStart] {
