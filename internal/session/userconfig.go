@@ -93,10 +93,6 @@ type UserConfig struct {
 	// Theme sets the color scheme: "dark" (default), "light", or "system"
 	Theme string `toml:"theme,omitempty"`
 
-	// Palette sets the TUI's colours: "tokyo-night" (default) or "tokyo-mono".
-	// Theme still picks the dark or light variant.
-	Palette string `toml:"palette,omitempty"`
-
 	// ThemeColors overrides palette colors per resolved theme, e.g.
 	// [theme_colors.dark] text = "#f0f0f0". Keys: bg, surface, border, text,
 	// text_dim, accent, purple, cyan, green, yellow, orange, red, comment.
@@ -6147,29 +6143,6 @@ func GetTheme() string {
 	default:
 		return "dark"
 	}
-}
-
-// Palette names accepted by the palette config key.
-const (
-	PaletteTokyoNight = "tokyo-night"
-	PaletteTokyoMono  = "tokyo-mono"
-)
-
-// GetPalette returns the configured TUI palette, defaulting to Tokyo Night.
-func GetPalette() string {
-	config, err := LoadUserConfig()
-	if err != nil || config == nil {
-		return PaletteTokyoNight
-	}
-	return config.GetPalette()
-}
-
-// GetPalette returns c's palette, defaulting to Tokyo Night.
-func (c *UserConfig) GetPalette() string {
-	if c.Palette == PaletteTokyoMono {
-		return PaletteTokyoMono
-	}
-	return PaletteTokyoNight
 }
 
 // ThemeColorOverrides returns the [theme_colors.<theme>] table for a resolved

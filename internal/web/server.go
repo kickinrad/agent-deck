@@ -122,14 +122,10 @@ type Server struct {
 	// statsSource builds the `agent-deck stats` record for GET /api/stats;
 	// nil turns the route's answer into 503.
 	statsSource StatsSource
-	// sessionActivityLoader returns optional recall activity counts for a
-	// session (turns, tool_calls, errors, interrupts, compacts). Defaults to
-	// defaultLoadSessionActivity; injectable for tests.
-	sessionActivityLoader func(sessionID string) *sessionActivity
-	mutator               SessionMutator
-	skills                SkillsService
-	mcpMgr                MCPManager
-	remoteFleet           RemoteFleetLoader
+	mutator     SessionMutator
+	skills      SkillsService
+	mcpMgr      MCPManager
+	remoteFleet RemoteFleetLoader
 	// remoteTimelineRunner opens a remote's runner for the remote timeline
 	// route; nil means the configured SSH runner. Tests inject a fake.
 	remoteTimelineRunner func(name string) (remoteTimelineRunner, error)
@@ -222,18 +218,17 @@ func NewServer(cfg Config) *Server {
 		mutationLimiter = rate.NewLimiter(rate.Inf, 0)
 	}
 	s := &Server{
-		cfg:                   cfg,
-		menuData:              menuData,
-		remoteFleet:           cfg.RemoteFleet,
-		menuSubscribers:       make(map[chan struct{}]struct{}),
-		mutationLimiter:       mutationLimiter,
-		hookStatusLoader:      defaultLoadHookStatuses,
-		stopLoader:            session.LoadStop,
-		sessionActivityLoader: defaultLoadSessionActivity,
-		annotationReader:      &stateDBAnnotationReader{},
-		authThrottle:          newAuthThrottle(),
-		systemStats:           &systemStatsCache{},
-		accountUsage:          defaultAccountUsageLoader(),
+		cfg:              cfg,
+		menuData:         menuData,
+		remoteFleet:      cfg.RemoteFleet,
+		menuSubscribers:  make(map[chan struct{}]struct{}),
+		mutationLimiter:  mutationLimiter,
+		hookStatusLoader: defaultLoadHookStatuses,
+		stopLoader:       session.LoadStop,
+		annotationReader: &stateDBAnnotationReader{},
+		authThrottle:     newAuthThrottle(),
+		systemStats:      &systemStatsCache{},
+		accountUsage:     defaultAccountUsageLoader(),
 
 		updateInfoLoader:    update.CachedUpdateInfo,
 		remoteVersionLoader: session.LoadRemoteVersions,

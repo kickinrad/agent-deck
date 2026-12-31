@@ -78,6 +78,7 @@ func TestOpenAsks(t *testing.T) {
 		{"two messages in a row wait for one reply", []askRow{said("ASK task: Plug it in"), told("Hi"), told("Also this")}, "", false, plug},
 		{"automated messages close nothing", []askRow{said("ASK task: Plug it in"), told("[INBOX] 1 new"), said("Nothing for you."), told("<task-notification>done"), said("Built.")}, "", false, plug},
 		{"a parent's answer by name closes it", []askRow{two, told("[agent-deck from:p1]\nRe \"Which room?\": Porch")}, "p1", false, plug},
+		{"and one that Claude's own socket carried", []askRow{two, told("Another Claude session sent a message:\n[agent-deck from:p1]\nRe \"Which room?\": Porch\n\nThis came from another Claude session.")}, "p1", false, plug},
 		{"a parent's message counts like the owner's", []askRow{two, told("[agent-deck from:p1]\nPorch"), said("Done.")}, "p1", false, []string{}},
 		{"nor does one stored as a paste", []askRow{two, told("<pasted_content id=\"1\">\n[agent-deck from:p2]\nPorch\n</pasted_content>"), said("Done.")}, "", false, both},
 		{"nor an automated one stored as a paste", []askRow{two, told("<pasted_content id=\"1\">\n[INBOX] 1 new\n</pasted_content>"), said("Done.")}, "", false, both},

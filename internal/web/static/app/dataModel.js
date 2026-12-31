@@ -8,13 +8,12 @@
 // so the design renders without inventing data. Components that need richer
 // data (e.g. RightRail Usage card) fall back to "no data" placeholders.
 import { computed, effect } from '@preact/signals'
-import { sessionsSignal, sessionCostsSignal, sessionMetricsSignal, selectedIdSignal, selectedGroupSignal, selectGroup, createSessionDialogSignal, groupNameDialogSignal, archivedSessionsSignal, mutationsEnabledSignal, remoteFleetSignal, remoteControlEnabledSignal } from './state.js'
+import { sessionsSignal, sessionCostsSignal, selectedIdSignal, selectedGroupSignal, selectGroup, createSessionDialogSignal, groupNameDialogSignal, archivedSessionsSignal, mutationsEnabledSignal, remoteFleetSignal, remoteControlEnabledSignal } from './state.js'
 import { sidebarFilterSignal, groupExpandedSignal, statusFiltersSignal, remoteClosedSignal } from './uiState.js'
 import { apiFetch } from './api.js'
 import { remoteSessionKey } from './phoneList.js'
 
-// Keep the legacy presentation convention; delegation capability comes from
-// actual parent links and does not promote ordinary sessions to a special kind.
+// kind heuristic from session metadata (no API field today).
 // `tool` is `claude|codex|gemini|shell|webhook|...`; treat anything not in
 // the agent set as a watcher. Conductor is detected by group convention.
 function deriveKind(s) {
@@ -62,10 +61,8 @@ export function projectSession(item) {
     status: s.status || 'idle',
     branch: s.branch || '—',
     path: s.projectPath || '',
-    cost: 0,            // hydrated separately via sessionMetricsSignal / sessionCostsSignal
-    tokens: 0,          // hydrated separately via sessionMetricsSignal
-    cacheHitRate: 0,    // hydrated separately via sessionMetricsSignal
-    events: 0,          // hydrated separately via sessionMetricsSignal
+    cost: 0,            // hydrated separately via sessionCostsSignal
+    tokens: 0,          // not exposed by API
     mcps: [],           // not exposed by API (TUI-only feature; pane shows stub)
     skills: [],         // not exposed by API (TUI-only feature; pane shows stub)
     children: [],       // not exposed by API
@@ -223,7 +220,6 @@ function orderGroupsHierarchically(groups) {
 export const menuModelSignal = computed(() => {
   const items = sessionsSignal.value || []
   const costs = sessionCostsSignal.value || {}
-  const metrics = sessionMetricsSignal.value || {}
   const groups = []
   const sessions = []
   for (const it of items) {
@@ -232,16 +228,8 @@ export const menuModelSignal = computed(() => {
       groups.push(projectGroup(it))
     } else if (it.type === 'session') {
       const s = projectSession(it)
-      const m = metrics[s.id]
-      if (m && typeof m === 'object') {
-        if (typeof m.cost_usd === 'number') s.cost = m.cost_usd
-        else if (typeof costs[s.id] === 'number') s.cost = costs[s.id]
-        if (typeof m.tokens === 'number') s.tokens = m.tokens
-        if (typeof m.cache_hit_rate === 'number') s.cacheHitRate = m.cache_hit_rate
-        if (typeof m.events === 'number') s.events = m.events
-      } else if (typeof costs[s.id] === 'number') {
-        s.cost = costs[s.id]
-      }
+      const c = costs[s.id]
+      if (typeof c === 'number') s.cost = c
       sessions.push(s)
     }
   }

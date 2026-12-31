@@ -144,9 +144,13 @@ type askRow struct {
 var automatedPrompts = []string{
 	"[INBOX", "[ORDER ", "[SYSTEM NOTIFICATION", "[HEARTBEAT", "[Request interrupted",
 	"<agent-message", "<task-notification>", "<system-reminder>", "<teammate-message", "<local-command", "<command-name>", "<command-message>",
-	"Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation",
+	"Stop hook feedback:", "This session is being continued from a previous conversation",
 	"Base directory for this skill:", "Caveat:",
 }
+
+// socketSendHeader is the line Claude puts above a message that came over its
+// messaging socket (send_transport = "auto").
+const socketSendHeader = "Another Claude session sent a message:\n"
 
 // askReply is what a user row says to the session's asks: its words when the
 // one the asks go to wrote it, else "". That is the owner, or the session it
@@ -156,12 +160,17 @@ func askReply(row askRow, reportsTo string) string {
 	if !ok {
 		text = strings.TrimSpace(row.Body)
 	}
+	text, bySocket := strings.CutPrefix(text, socketSendHeader)
+	text = strings.TrimSpace(text)
 	if isSend, from := parseSendEnvelope(text); isSend {
 		if from == "" || from != reportsTo {
 			return ""
 		}
 		_, words, _ := strings.Cut(text, "]")
 		return strings.TrimSpace(words)
+	}
+	if bySocket {
+		return "" // it names no sender
 	}
 	for _, start := range automatedPrompts {
 		if strings.HasPrefix(text, start) {

@@ -100,6 +100,7 @@ func TestReadStop(t *testing.T) {
 			{"asking", StatusWaiting, Stop{Reason: StopAsking, Asks: paint, Text: "The door is sanded."}},
 			{"working", StatusRunning, Stop{Reason: StopAsking, Asks: open, Text: "On it.\n\nASK task: Open the shed"}},
 			{"done", StatusWaiting, Stop{Reason: StopDone, Asks: []Ask{}, Text: "The shed is painted.\n\n===AGENTDECK_DONE=== status=ok summary=shed painted"}},
+			{"done-asking", StatusWaiting, Stop{Reason: StopDone, Asks: paint, Text: "The shed is painted.\n\n===AGENTDECK_DONE=== status=ok summary=shed painted"}},
 			{"failed", StatusIdle, Stop{Reason: StopFailed, Asks: []Ask{}, Text: "The brush broke.\n\n===AGENTDECK_DONE=== status=fail summary=no brush"}},
 			{"silent", StatusIdle, Stop{Reason: StopSilent, Asks: []Ask{}, Text: "One coat is on. Shall I do a second?"}},
 			{"silent", StatusError, Stop{Reason: StopFailed, Asks: []Ask{}, Text: "One coat is on. Shall I do a second?"}},
@@ -195,12 +196,65 @@ func TestReadStop_UnknownDialogTrustsTheHook(t *testing.T) {
 // A quiet Codex turn whose pane cannot be read is still open.
 func TestReadStop_QuietCodexWithAnUnreadablePane(t *testing.T) {
 	f := newStopFixture(t, "codex", "blocked")
-	quiet := time.Now().Add(-10 * codexQuietTurn)
+	quiet := time.Now().Add(-10 * quietTurn)
 	if err := os.Chtimes(f.transcript, quiet, quiet); err != nil {
 		t.Fatal(err)
 	}
 	stopPane = func(*Instance) (string, bool) { return "", false }
 	if got := f.read(StatusWaiting); got.Reason != StopNone {
 		t.Fatalf("its rollout says that the turn is open: %+v", got)
+	}
+}
+
+// agyRest is agy's composer with nothing running.
+const agyRest = "────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\n? for shortcuts\n"
+
+// Seen live: a refused prompt ended the turn, and the child was silent with no
+// words.
+func TestReadStop_RefusedPrompt(t *testing.T) {
+	for tool, want := range map[string]string{
+		"claude":      "A prompt was refused: Bash `sand --grit 80 door`\n\nI sand the door first.",
+		"codex":       "Interrupted before it finished: `sand --grit 80 door`\n\nI sand the door first.",
+		"antigravity": "A prompt was refused: command(sand --grit 80 door)\n\nI sand the door first.",
+	} {
+		t.Run(tool, func(t *testing.T) {
+			f := newStopFixture(t, tool, "refused")
+			f.pane = agyRest
+			quiet := time.Now().Add(-2 * quietTurn)
+			if err := os.Chtimes(f.transcript, quiet, quiet); err != nil {
+				t.Fatal(err)
+			}
+			f.inst.Status = StatusWaiting
+			stop, settled := readStop(f.inst, nil, stopEvidence{status: "waiting", now: time.Now()})
+			if stop.Reason != StopSilent || stop.Text != want || !settled {
+				t.Fatalf("got  %+v, settled %v\nwant %q", stop, settled, want)
+			}
+		})
+	}
+}
+
+// agy's status can be read as idle while its log shows an open turn: the
+// prompt it then draws must be looked for again.
+func TestReadStop_AgyStillWorks(t *testing.T) {
+	f := newStopFixture(t, "antigravity", "blocked")
+	f.pane = agyRest
+	ev := stopEvidence{status: "idle", now: time.Now()}
+	if stop, settled := readStop(f.inst, nil, ev); stop.Reason != StopNone || settled {
+		t.Fatalf("with a tool call open: %+v, settled %v", stop, settled)
+	}
+	f.pane = recordedStop(t, "antigravity-blocked.pane")
+	if stop, _ := readStop(f.inst, nil, ev); stop.Reason != StopBlocked {
+		t.Fatalf("with its prompt drawn: %+v", stop)
+	}
+}
+
+// A finished session can still have an ask open: it stays on the owner's list.
+func TestReadStop_DoneWithAnOpenAskNeedsTheOwner(t *testing.T) {
+	stop := Stop{Reason: StopDone, Asks: []Ask{{Kind: "question", Text: "Which paint?"}}}
+	if !stop.NeedsOwner("") || stop.NeedsOwner("p1") {
+		t.Fatal("an open ask must need the owner, and only when there is no parent")
+	}
+	if stop.Asks = nil; stop.NeedsOwner("") {
+		t.Fatal("a finished session with no open ask needs nobody")
 	}
 }

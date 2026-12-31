@@ -2,6 +2,7 @@ package session
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,7 +107,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	stop := seen.Stop
 	facts, classified := instanceTurnFacts(inst)
 	readableTranscript := classified
-	if classified && facts.Pending && stop.Reason != StopBlocked {
+	if classified && facts.Pending && stop.Reason != StopBlocked && !stop.refused {
 		return event, false
 	}
 	var piv piTurnVerdict
@@ -138,6 +139,10 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		event.LastOutputHash = piv.Signal // from the one snapshot; "" is the fallback
 	} else {
 		event.LastOutputHash = transitionEventOutputHash(inst)
+	}
+	if stop.refused && IsClaudeCompatible(inst.Tool) {
+		// No reply names this turn, and the file grows on without one.
+		classified, event.LastOutputHash = false, stop.wordsSignal()
 	}
 	statsParent := statsParentForIn(inst, byID)
 	selfConductor := isSelfSuppressedConductor(inst)
@@ -189,7 +194,11 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		return event, true
 	}
 
-	if compaction || blankTurn || seen.allTold() {
+	start := judgeQuietStart(inst, seen, to, event.LastOutputHash, captured)
+	if start == startUnsure {
+		return event, false
+	}
+	if compaction || blankTurn || seen.allTold() || start == startUnused {
 		_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
 		event.DeliveryResult = transitionDeliveryDropped
 		return event, true
@@ -224,7 +233,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		// elapsed above; a later reply changes the transcript signal and is
 		// classified on the next poll. Keep unknown panes, missing transcripts
 		// and errors on the legacy attention path.
-		if readableTranscript && IsClaudeCompatible(inst.Tool) &&
+		if readableTranscript && !stop.refused && IsClaudeCompatible(inst.Tool) &&
 			event.Substate == string(SubstateIdleAtEmptyPrompt) &&
 			(to == string(StatusIdle) || to == string(StatusWaiting)) {
 			_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
@@ -450,6 +459,67 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		d.commsInboxOnlyEdge(inst, from, to, event.Timestamp)
 	}
 	return result, true
+}
+
+type quietStart int
+
+const (
+	startOver   quietStart = iota // it had a turn, or may have had one: report the stop
+	startUnsure                   // it just started and nothing says yet: ask again next pass
+	startUnused                   // its log is there and holds no turn: it has not stopped
+)
+
+// judgeQuietStart tells a Codex or agy session at its first prompt from one
+// whose turn ended without words we can find. A lost report is worse than a
+// needless one, so any sign of a finished turn wins, and doubt only holds the
+// report until the boot timeout. Claude and Pi have rules of their own.
+func judgeQuietStart(inst *Instance, seen seenStop, to, signal string, captured *HookStatus) quietStart {
+	codex := IsCodexCompatible(inst.Tool)
+	if (!codex && !IsAntigravityCompatible(inst.Tool)) || seen.Stop.Reason != StopNone || signal != "" || attentionClass(to) == "error" {
+		return startOver
+	}
+	inst.mu.RLock()
+	started, bound := inst.LastStartedAt, inst.CodexSessionID != ""
+	if started.IsZero() {
+		started = inst.CreatedAt
+	}
+	inst.mu.RUnlock()
+	turns := readHookTurnSeq(inst.ID)
+	if turns > 1 || turnEndedSince(inst.ID, started, captured) {
+		return startOver
+	}
+	switch {
+	case seen.path != "" && turns == 0:
+		return startUnused
+	case codex && bound && seen.path == "":
+		return startOver // a hook or a rollout named its conversation
+	case time.Since(started) < restartBootTimeout():
+		return startUnsure
+	}
+	return startOver
+}
+
+// turnEndedSince reports a hook, or a turn still in the comms spool, that says
+// more than "started" or "was asked".
+func turnEndedSince(id string, started time.Time, captured *HookStatus) bool {
+	started = started.Truncate(time.Second) // the hook file's clock
+	begins := func(event string) bool {
+		switch strings.ToLower(strings.TrimSpace(event)) {
+		case "sessionstart", "sessionend", "userpromptsubmit":
+			return true
+		}
+		return false
+	}
+	if captured != nil && !captured.UpdatedAt.Before(started) && !begins(captured.Event) {
+		return true
+	}
+	for _, ev := range restartHookHistory(id) {
+		if !ev.At.Before(started) && !begins(ev.Event) {
+			return true
+		}
+	}
+	spooled, err := ReadCommsSpool(id)
+	return err != nil || slices.ContainsFunc(spooled, func(e CommsSpoolEntry) bool { return e.Edge == CommsEdgeTurnEnd })
 }
 
 // notifyUnclassified commits the stop of a tool whose turns have no transcript

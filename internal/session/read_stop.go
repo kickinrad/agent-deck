@@ -19,10 +19,10 @@ const (
 	// stopTailRows and stopTailBytes bound how far back an open ask is looked for.
 	stopTailRows  = 60
 	stopTailBytes = 4 << 20
-	// codexQuietTurn is how long a Codex turn that has not ended may write
+	// quietTurn is how long a turn that has not ended may write
 	// nothing before the pane decides whether it still works. Until then the
 	// rollout is trusted over a pane that was read as idle or in error.
-	codexQuietTurn = time.Minute
+	quietTurn      = time.Minute
 	maxPromptRunes = 1000
 )
 
@@ -68,7 +68,7 @@ func readStop(inst *Instance, peers []*Instance, ev stopEvidence) (stop Stop, se
 		} else if !sure {
 			settled = false
 		}
-		if words.pending || (IsCodexCompatible(inst.Tool) && codexStillWorks(inst, words.path, ev.now)) {
+		if words.pending || turnStillOpen(inst, words, ev.now) {
 			atRest, settled = false, false
 		}
 		text = words.text
@@ -82,7 +82,12 @@ func readStop(inst *Instance, peers []*Instance, ev stopEvidence) (stop Stop, se
 	if atRest && words.hasDone {
 		stop.done = &words.done
 	}
+	stop.refused = atRest && words.refusal != ""
 	switch {
+	case atRest && words.hasDone && words.done.Status == "ok":
+		stop.Reason = StopDone // an older ask that is still open goes with it
+	case atRest && words.hasDone:
+		stop.Reason = StopFailed
 	case len(open) > 0:
 		stop.Reason, stop.At = StopAsking, open[0].At
 		if text == "" {
@@ -90,9 +95,7 @@ func readStop(inst *Instance, peers []*Instance, ev stopEvidence) (stop Stop, se
 		}
 	case !atRest:
 		return Stop{}, settled
-	case words.hasDone && words.done.Status == "ok":
-		stop.Reason = StopDone
-	case words.hasDone, status == string(StatusError):
+	case status == string(StatusError):
 		stop.Reason = StopFailed
 		if text == "" {
 			stop.Text = paneErrorText(string(turnCachedSubstate(inst)))
@@ -118,6 +121,8 @@ type stopWords struct {
 	at       time.Time
 	done     DoneSignal
 	hasDone  bool
+	refusal  string // the prompt whose refusal ended the turn
+	agyOpen  bool   // agy: its log ends inside a turn
 }
 
 func (w stopWords) asks(inst *Instance, working bool) []Ask {
@@ -145,6 +150,17 @@ func readStopWords(inst *Instance, peers []*Instance) (w stopWords) {
 		at, _ := time.Parse(time.RFC3339Nano, row.TS)
 		w.rows = append(w.rows, askRow{User: row.Kind == "user", Body: row.Body, At: at})
 	}
+	w.readEnd(src)
+	if w.refusal != "" {
+		// Claude writes the refusal as a prompt of the user's.
+		for n := len(w.rows); n > 0 && strings.HasPrefix(w.rows[n-1].Body, "[Request interrupted"); n-- {
+			w.rows = w.rows[:n-1]
+		}
+		w.lastReply()
+		w.text = strings.TrimSpace(w.refusal + "\n\n" + w.text) // first, for the wake line
+		w.agyOpen = w.agyOpen && !w.hasDone
+		return w
+	}
 	if IsClaudeCompatible(inst.Tool) {
 		// The turn classifier tells a prompt from a tool result, a
 		// compaction and a reply that is not written yet.
@@ -169,21 +185,68 @@ func (w *stopWords) lastReply() {
 	}
 }
 
-// codexStillWorks reports a Codex turn that began and has not ended in the
-// session's own rollout. It overrules a status read from the pane, which has
-// called a working child idle, then in error.
-func codexStillWorks(inst *Instance, path string, now time.Time) bool {
-	if path == "" || !codexTurnOpen(path) {
-		return false
+var agyDenial = regexp.MustCompile(`user denied permission for ([^\n]+)`)
+
+// readEnd reads the last rows of every kind, for how the turn ended.
+func (w *stopWords) readEnd(src query.RowsSource) {
+	tl, err := query.ReadRows(context.Background(), src, query.RowsOptions{Tail: 6, MaxBytes: 1 << 20})
+	if err != nil || len(tl.Turns) == 0 {
+		return
 	}
+	rows, interrupted := tl.Turns, false
+	for n := len(rows); n > 0; n-- {
+		row := rows[n-1]
+		if row.Kind == "turn_end" || (row.Kind == "user" && strings.HasPrefix(strings.TrimSpace(row.Body), "[Request interrupted")) {
+			interrupted = interrupted || row.Kind == "user" || row.Meta["status"] == "interrupted"
+			continue
+		}
+		if src.Harness == "antigravity" {
+			w.agyOpen = row.Kind != "assistant" && row.Kind != "system" && row.Kind != "compaction"
+		}
+		failed, finished := row.IsError != nil && *row.IsError, row.Finished == nil || *row.Finished
+		name, _ := row.Meta["tool_name"].(string)
+		what := strings.TrimSpace(name + " `" + strings.Join(strings.Fields(row.Detail), " ") + "`")
+		switch {
+		case failed && strings.Contains(row.Body, "doesn't want to proceed with this tool use"):
+			w.refusal = "A prompt was refused: " + what
+		case failed && agyDenial.MatchString(row.Body):
+			w.refusal = "A prompt was refused: " + strings.TrimSpace(agyDenial.FindStringSubmatch(row.Body)[1])
+		case src.Harness == "codex" && interrupted && !finished && row.Detail != "":
+			// Codex writes one event for a refused prompt and for Escape.
+			w.refusal = "Interrupted before it finished: `" + strings.Join(strings.Fields(row.Detail), " ") + "`"
+		}
+		return
+	}
+}
+
+// turnStillOpen reports a turn that began and has not ended in the session's
+// own log. It overrules a status read from the pane, which has called a
+// working child idle, then in error.
+func turnStillOpen(inst *Instance, w stopWords, now time.Time) bool {
+	switch {
+	case IsAntigravityCompatible(inst.Tool):
+		return w.agyOpen && paneMayWork(inst, w.path, now, func(raw string) bool {
+			return !tmux.NewPromptDetector("antigravity").HasPrompt(tmux.StripANSI(raw))
+		})
+	case IsCodexCompatible(inst.Tool):
+		return w.path != "" && codexTurnOpen(w.path) && paneMayWork(inst, w.path, now, func(raw string) bool {
+			return !codexContentAtComposer(inst.Tool, tmux.StripANSI(raw)) && !PaneMenuOpen(inst.Tool, raw)
+		})
+	}
+	return false
+}
+
+// paneMayWork decides whether an open turn still runs: while its log is fresh,
+// or until the pane shows that it does not.
+func paneMayWork(inst *Instance, path string, now time.Time, working func(raw string) bool) bool {
 	if stopPaneDead(inst) {
 		return false
 	}
-	if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < codexQuietTurn {
+	if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < quietTurn {
 		return true
 	}
 	raw, ok := stopPane(inst)
-	return !ok || (!codexContentAtComposer(inst.Tool, tmux.StripANSI(raw)) && !PaneMenuOpen(inst.Tool, raw))
+	return !ok || working(raw)
 }
 
 func codexTurnOpen(path string) bool {

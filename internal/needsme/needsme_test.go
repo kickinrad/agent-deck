@@ -213,3 +213,11 @@ func TestLineForErrors(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestReasonOfAFinishedSessionIsItsOpenAsk(t *testing.T) {
+	stop := asking(time.Minute)
+	stop.Reason, stop.Text = session.StopDone, "All done."
+	if got := Reason(stop); got != "asks: Which room?" {
+		t.Fatalf("Reason = %q", got)
+	}
+}

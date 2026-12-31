@@ -281,3 +281,121 @@ func TestStops_HeldLockDoesNotStallThePass(t *testing.T) {
 	r.pass(t, "waiting")
 	r.want(t, "when it is free", 1, StopSilent, "One coat is on.")
 }
+
+// Seen live: a child that had no turn yet was reported silent, with no words.
+func TestStops_NoTurnYetIsNotReported(t *testing.T) {
+	for _, tool := range []string{"codex", "antigravity"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			id, agyID := r.child.CodexSessionID, r.child.AntigravitySessionID
+			r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+			for _, status := range []string{"running", "idle", "idle"} {
+				r.pass(t, status)
+			}
+			r.d.emitTurn("default", r.child, r.byID, "running", "idle", time.Now(), true)
+			r.want(t, "at its first prompt", 0, "", "")
+			r.child.CodexSessionID, r.child.AntigravitySessionID = id, agyID
+			full := recordedStop(t, tool+"-silent.jsonl")
+			if tool == "codex" { // its log exists before its first turn does
+				head := strings.SplitAfterN(full, "\n", 3)
+				r.rec.write(t, head[0]+head[1])
+				r.pass(t, "idle")
+				r.want(t, "with an empty log", 0, "", "")
+			}
+			r.rec.write(t, full)
+			r.pass(t, "running")
+			r.pass(t, "idle")
+			r.want(t, "after its first turn", 1, StopSilent, "One coat is on.")
+		})
+	}
+}
+
+// Seen live: a child with an older ask open never told its parent it was done.
+func TestStops_DoneWithAnOpenAsk(t *testing.T) {
+	for _, tool := range stopTools {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			r.rec.write(t, recordedStop(t, tool+"-done-asking.jsonl"))
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			got := r.inboxRecords(t)
+			if len(got) != 1 || got[0].Reason != StopDone || got[0].Kind != transitionKindFinished || len(got[0].Asks) != 1 || !strings.Contains(r.wakes[0], "done (ok)") {
+				t.Fatalf("records %+v\nwakes %q", got, r.wakes)
+			}
+			if text := FormatInboxRecords(got, "x"); !strings.Contains(text, "open: ASK question: Which paint?") {
+				t.Fatalf("the open ask is not listed:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestStops_RefusedPromptIsReportedOnce(t *testing.T) {
+	r := newStopRun(t, "claude")
+	r.rec.write(t, recordedStop(t, "claude-refused.jsonl"))
+	turnSub := turnCachedSubstate
+	t.Cleanup(func() { turnCachedSubstate = turnSub })
+	turnCachedSubstate = func(*Instance) Substate { return SubstateIdleAtEmptyPrompt }
+	r.pass(t, "waiting")
+	r.want(t, "after the refusal", 1, StopSilent, "A prompt was refused: Bash `sand --grit 80 door`\n\nI sand the door first.")
+	r.rec.write(t, recordedStop(t, "claude-refused.jsonl")+"{\"type\":\"cost-state\"}\n")
+	r.pass(t, "waiting")
+	r.want(t, "after more bookkeeping lines", 1, StopSilent, "A prompt was refused")
+}
+
+// A turn that ended is reported even when neither its conversation nor its
+// log can be found.
+func TestStops_TurnWithNoLogIsStillReported(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	for _, c := range []struct {
+		name    string
+		started time.Time
+		sign    func(t *testing.T, r *stopRun)
+	}{
+		{"it started long ago", old, func(*testing.T, *stopRun) {}},
+		{"its hook says so", time.Now(), func(_ *testing.T, r *stopRun) {
+			r.hooks[r.child.ID] = &HookStatus{Status: "waiting", Event: "Stop", UpdatedAt: time.Now()}
+		}},
+		{"its turn count says so", time.Now(), func(t *testing.T, r *stopRun) {
+			r.turnSeq(t, 2)
+		}},
+		{"the comms spool says so", time.Now(), func(t *testing.T, r *stopRun) {
+			spoolTurn(t, CommsSpoolEntry{Harness: "antigravity", Event: "Stop", Edge: CommsEdgeTurnEnd, Instance: r.child.ID, Text: "Hello."})
+		}},
+	} {
+		for _, tool := range []string{"codex", "antigravity"} {
+			t.Run(tool+"/"+c.name, func(t *testing.T) {
+				r := newStopRun(t, tool)
+				r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+				r.child.LastStartedAt = c.started
+				r.pass(t, "running")
+				c.sign(t, r)
+				r.pass(t, "waiting")
+				if got := r.inboxRecords(t); len(got) != 1 || len(r.wakes) != 1 {
+					t.Fatalf("%d records and %d wakes, want 1 of each", len(got), len(r.wakes))
+				}
+			})
+		}
+	}
+}
+
+// Nothing says whether a child that just started has had a turn: its report
+// waits for the boot timeout and is then sent, not lost.
+func TestStops_UnsureStartIsHeldThenReported(t *testing.T) {
+	for _, tool := range []string{"codex", "antigravity"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+			r.child.LastStartedAt = time.Now()
+			r.pass(t, "running")
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			r.want(t, "just started", 0, "", "")
+			r.child.LastStartedAt = time.Now().Add(-2 * restartBootTimeout())
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			if got := r.inboxRecords(t); len(got) != 1 {
+				t.Fatalf("after the boot timeout: %d records, want 1", len(got))
+			}
+		})
+	}
+}

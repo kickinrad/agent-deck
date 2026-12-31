@@ -410,7 +410,6 @@ What each key does, defaults and examples: the [config reference](../../skills/a
 | `opencode.default_model` | `string` | is the model to use for new OpenCode sessions Format: "provider/model" (e.g., "anthropic/claude-sonnet-4-5-20250929") If empty, OpenCode uses its own default |
 | `opencode.disable_sse_status` | `bool` | turns off SSE-based status tracking (issue #1614). By default agent-deck launches OpenCode with an explicit --port so its /event SSE stream can drive real-time status (green while busy, yellow when waiting) instead of tmux content sniffing. Set true if your OpenCode version predates the top-level --… |
 | `opencode.env_file` | `string` | is a .env file specific to OpenCode sessions Sourced AFTER global [shell].env_files Path can be absolute, ~ for home, $HOME/${VAR} for env vars, or relative to session working directory |
-| `palette` | `string` | sets the TUI's colours: "tokyo-night" (default) or "tokyo-mono". Theme still picks the dark or light variant. |
 | `performance` | `PerformanceSettings` | holds opt-in resource tuning for multi-instance setups. |
 | `performance.claim_polling` | `*bool` | enables per-session ownership claims in state.db: each session is actively polled by exactly one instance; others render its status from the DB. Default false (every instance polls everything, today's behavior). [performance] claim_polling = true |
 | `performance.status_interval_seconds` | `int` |  |

@@ -1126,7 +1126,6 @@ func main() {
 
 	// Initialize theme from config (resolves "system" to actual dark/light)
 	theme := session.ResolveTheme()
-	ui.SetPalette(session.GetPalette())
 	ui.InitTheme(theme)
 
 	// Check for updates and prompt user before launching TUI. Headless web

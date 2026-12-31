@@ -35,11 +35,13 @@ type Stop struct {
 
 	// done is the done line, read before the words were cut to be stored.
 	done *DoneSignal
+	// refused: the turn ended with a refused prompt, which Text names.
+	refused bool
 }
 
 // NeedsAnswer reports a session that somebody has to answer.
 func (s *Stop) NeedsAnswer() bool {
-	return s != nil && (s.Reason == StopAsking || s.Reason == StopBlocked)
+	return s != nil && (s.Reason == StopAsking || s.Reason == StopBlocked || len(s.Asks) > 0)
 }
 
 // NeedsOwner reports a session the owner has to answer: it needs an answer

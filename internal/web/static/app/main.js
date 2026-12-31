@@ -15,7 +15,6 @@ import {
 } from './state.js'
 import { addToast } from './Toast.js'
 import { initPush } from './push.js'
-import { startSessionCostHydration } from './sessionCosts.js'
 import { startSessionVisitAck } from './sessionVisitAck.js'
 import { shouldRecycleSSESource, isHiddenHideStale } from './sseWake.js'
 
@@ -401,8 +400,6 @@ if (root) {
   root.style.cssText = 'position:fixed;inset:0;z-index:10;'
   applyRouteSelection()
   loadMenu()
-  // Lives for the page; there is no teardown to hand the stop function to.
-  startSessionCostHydration()
   registerServiceWorker()
   initPush()
   startSessionVisitAck()
