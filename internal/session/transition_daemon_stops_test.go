@@ -341,3 +341,61 @@ func TestStops_RefusedPromptIsReportedOnce(t *testing.T) {
 	r.pass(t, "waiting")
 	r.want(t, "after more bookkeeping lines", 1, StopSilent, "A prompt was refused")
 }
+
+// A turn that ended is reported even when neither its conversation nor its
+// log can be found.
+func TestStops_TurnWithNoLogIsStillReported(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	for _, c := range []struct {
+		name    string
+		started time.Time
+		sign    func(t *testing.T, r *stopRun)
+	}{
+		{"it started long ago", old, func(*testing.T, *stopRun) {}},
+		{"its hook says so", time.Now(), func(_ *testing.T, r *stopRun) {
+			r.hooks[r.child.ID] = &HookStatus{Status: "waiting", Event: "Stop", UpdatedAt: time.Now()}
+		}},
+		{"its turn count says so", time.Now(), func(t *testing.T, r *stopRun) {
+			r.turnSeq(t, 2)
+		}},
+		{"the comms spool says so", time.Now(), func(t *testing.T, r *stopRun) {
+			spoolTurn(t, CommsSpoolEntry{Harness: "antigravity", Event: "Stop", Edge: CommsEdgeTurnEnd, Instance: r.child.ID, Text: "Hello."})
+		}},
+	} {
+		for _, tool := range []string{"codex", "antigravity"} {
+			t.Run(tool+"/"+c.name, func(t *testing.T) {
+				r := newStopRun(t, tool)
+				r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+				r.child.LastStartedAt = c.started
+				r.pass(t, "running")
+				c.sign(t, r)
+				r.pass(t, "waiting")
+				if got := r.inboxRecords(t); len(got) != 1 || len(r.wakes) != 1 {
+					t.Fatalf("%d records and %d wakes, want 1 of each", len(got), len(r.wakes))
+				}
+			})
+		}
+	}
+}
+
+// Nothing says whether a child that just started has had a turn: its report
+// waits for the boot timeout and is then sent, not lost.
+func TestStops_UnsureStartIsHeldThenReported(t *testing.T) {
+	for _, tool := range []string{"codex", "antigravity"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+			r.child.LastStartedAt = time.Now()
+			r.pass(t, "running")
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			r.want(t, "just started", 0, "", "")
+			r.child.LastStartedAt = time.Now().Add(-2 * restartBootTimeout())
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			if got := r.inboxRecords(t); len(got) != 1 {
+				t.Fatalf("after the boot timeout: %d records, want 1", len(got))
+			}
+		})
+	}
+}
