@@ -101,7 +101,7 @@ type Result struct {
 // session's own words. It reads as a clause about the session ("it asks ...").
 func Reason(stop *session.Stop) string {
 	verb, words, more := "is blocked", stop.Text, 0
-	if stop.Reason == session.StopAsking {
+	if stop.Reason != session.StopBlocked { // asking, or finished with an ask open
 		verb, words = "asks a question", ""
 		if len(stop.Asks) > 0 {
 			verb, words, more = "asks", stop.Asks[0].Text, len(stop.Asks)-1

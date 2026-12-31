@@ -106,7 +106,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 	stop := seen.Stop
 	facts, classified := instanceTurnFacts(inst)
 	readableTranscript := classified
-	if classified && facts.Pending && stop.Reason != StopBlocked {
+	if classified && facts.Pending && stop.Reason != StopBlocked && !stop.refused {
 		return event, false
 	}
 	var piv piTurnVerdict
@@ -138,6 +138,10 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		event.LastOutputHash = piv.Signal // from the one snapshot; "" is the fallback
 	} else {
 		event.LastOutputHash = transitionEventOutputHash(inst)
+	}
+	if stop.refused && IsClaudeCompatible(inst.Tool) {
+		// No reply names this turn, and the file grows on without one.
+		classified, event.LastOutputHash = false, stop.wordsSignal()
 	}
 	statsParent := statsParentForIn(inst, byID)
 	selfConductor := isSelfSuppressedConductor(inst)
@@ -189,7 +193,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		return event, true
 	}
 
-	if compaction || blankTurn || seen.allTold() {
+	if compaction || blankTurn || seen.allTold() || hadNoTurn(inst, seen, to, event.LastOutputHash) {
 		_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
 		event.DeliveryResult = transitionDeliveryDropped
 		return event, true
@@ -224,7 +228,7 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		// elapsed above; a later reply changes the transcript signal and is
 		// classified on the next poll. Keep unknown panes, missing transcripts
 		// and errors on the legacy attention path.
-		if readableTranscript && IsClaudeCompatible(inst.Tool) &&
+		if readableTranscript && !stop.refused && IsClaudeCompatible(inst.Tool) &&
 			event.Substate == string(SubstateIdleAtEmptyPrompt) &&
 			(to == string(StatusIdle) || to == string(StatusWaiting)) {
 			_ = BumpInboxStats(statsParent, func(s *InboxStats) { s.NoiseSuppressed++ })
@@ -450,6 +454,22 @@ func (d *TransitionDaemon) emitTurnInner(profile string, inst *Instance, byID ma
 		d.commsInboxOnlyEdge(inst, from, to, event.Timestamp)
 	}
 	return result, true
+}
+
+// hadNoTurn reports a Codex or agy session at its first prompt: it holds no
+// conversation yet, or one whose log has no turn, and no hook ever named one.
+// It has not stopped. Claude and Pi have rules of their own for a start.
+func hadNoTurn(inst *Instance, seen seenStop, to, signal string) bool {
+	if seen.Stop.Reason != StopNone || signal != "" || attentionClass(to) == "error" {
+		return false
+	}
+	switch {
+	case IsCodexCompatible(inst.Tool):
+		return inst.CodexSessionID == "" || seen.path != ""
+	case IsAntigravityCompatible(inst.Tool):
+		return true
+	}
+	return false
 }
 
 // notifyUnclassified commits the stop of a tool whose turns have no transcript

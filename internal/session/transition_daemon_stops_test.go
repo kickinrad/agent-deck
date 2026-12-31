@@ -281,3 +281,63 @@ func TestStops_HeldLockDoesNotStallThePass(t *testing.T) {
 	r.pass(t, "waiting")
 	r.want(t, "when it is free", 1, StopSilent, "One coat is on.")
 }
+
+// Seen live: a child that had no turn yet was reported silent, with no words.
+func TestStops_NoTurnYetIsNotReported(t *testing.T) {
+	for _, tool := range []string{"codex", "antigravity"} {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			id, agyID := r.child.CodexSessionID, r.child.AntigravitySessionID
+			r.child.CodexSessionID, r.child.AntigravitySessionID = "", ""
+			for _, status := range []string{"running", "idle", "idle"} {
+				r.pass(t, status)
+			}
+			r.d.emitTurn("default", r.child, r.byID, "running", "idle", time.Now(), true)
+			r.want(t, "at its first prompt", 0, "", "")
+			r.child.CodexSessionID, r.child.AntigravitySessionID = id, agyID
+			full := recordedStop(t, tool+"-silent.jsonl")
+			if tool == "codex" { // its log exists before its first turn does
+				head := strings.SplitAfterN(full, "\n", 3)
+				r.rec.write(t, head[0]+head[1])
+				r.pass(t, "idle")
+				r.want(t, "with an empty log", 0, "", "")
+			}
+			r.rec.write(t, full)
+			r.pass(t, "running")
+			r.pass(t, "idle")
+			r.want(t, "after its first turn", 1, StopSilent, "One coat is on.")
+		})
+	}
+}
+
+// Seen live: a child with an older ask open never told its parent it was done.
+func TestStops_DoneWithAnOpenAsk(t *testing.T) {
+	for _, tool := range stopTools {
+		t.Run(tool, func(t *testing.T) {
+			r := newStopRun(t, tool)
+			r.rec.write(t, recordedStop(t, tool+"-done-asking.jsonl"))
+			r.pass(t, "waiting")
+			r.pass(t, "waiting")
+			got := r.inboxRecords(t)
+			if len(got) != 1 || got[0].Reason != StopDone || got[0].Kind != transitionKindFinished || len(got[0].Asks) != 1 || !strings.Contains(r.wakes[0], "done (ok)") {
+				t.Fatalf("records %+v\nwakes %q", got, r.wakes)
+			}
+			if text := FormatInboxRecords(got, "x"); !strings.Contains(text, "open: ASK question: Which paint?") {
+				t.Fatalf("the open ask is not listed:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestStops_RefusedPromptIsReportedOnce(t *testing.T) {
+	r := newStopRun(t, "claude")
+	r.rec.write(t, recordedStop(t, "claude-refused.jsonl"))
+	turnSub := turnCachedSubstate
+	t.Cleanup(func() { turnCachedSubstate = turnSub })
+	turnCachedSubstate = func(*Instance) Substate { return SubstateIdleAtEmptyPrompt }
+	r.pass(t, "waiting")
+	r.want(t, "after the refusal", 1, StopSilent, "A prompt was refused: Bash `sand --grit 80 door`\n\nI sand the door first.")
+	r.rec.write(t, recordedStop(t, "claude-refused.jsonl")+"{\"type\":\"cost-state\"}\n")
+	r.pass(t, "waiting")
+	r.want(t, "after more bookkeeping lines", 1, StopSilent, "A prompt was refused")
+}

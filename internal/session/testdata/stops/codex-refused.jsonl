@@ -1,0 +1,7 @@
+{"timestamp": "2026-12-30T10:00:00.000Z", "type": "session_meta", "payload": {"id": "SID", "cwd": "CWD", "originator": "codex_cli_rs", "cli_version": "0.177.1", "source": "cli"}}
+{"timestamp": "2026-12-30T10:00:00.000Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n</environment_context>"}]}}
+{"timestamp": "2026-12-30T10:00:01.000Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}
+{"timestamp": "2026-12-30T10:00:02.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg_2", "role": "user", "content": [{"type": "input_text", "text": "Paint the shed."}]}}
+{"timestamp": "2026-12-30T10:00:03.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg_3", "role": "assistant", "content": [{"type": "output_text", "text": "I sand the door first."}]}}
+{"timestamp": "2026-12-30T10:00:04.000Z", "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "arguments": "{\"cmd\": \"sand --grit 80 door\"}", "call_id": "call_4"}}
+{"timestamp": "2026-12-30T10:00:09.000Z", "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "t1", "reason": "interrupted"}}

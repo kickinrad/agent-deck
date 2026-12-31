@@ -125,6 +125,12 @@ func (d *TransitionDaemon) rememberStop(profile, id string, prev, next seenStop)
 // findTranscript keeps the transcript found last time while the session holds
 // the same conversation: finding it can walk directories and processes.
 func (s *seenStop) findTranscript(inst *Instance, peers []*Instance, now time.Time) {
+	if IsAntigravityCompatible(inst.Tool) && inst.effectiveAntigravitySessionID() == "" && now.Sub(s.pathAt) >= antigravityScanMinInterval {
+		// Only a status probe binds an agy conversation, and beside a TUI
+		// this daemon makes none.
+		inst.UpdateAntigravitySession()
+		s.pathAt = now
+	}
 	native := inst.ClaudeSessionID + "|" + inst.CodexSessionID + "|" + inst.AntigravitySessionID + "|" + inst.PiSessionID
 	if native == s.native {
 		if s.path != "" {
@@ -182,7 +188,7 @@ func (s seenStop) untold() []string {
 // noteAsksTold records that the parent has the session's open asks.
 func (d *TransitionDaemon) noteAsksTold(profile, id string) {
 	prev, ok := d.stops[profile][id]
-	if !ok || prev.Stop.Reason != StopAsking {
+	if !ok || len(prev.Stop.Asks) == 0 {
 		return
 	}
 	next := prev
