@@ -31,111 +31,13 @@ func TestCacheHitRate(t *testing.T) {
 			}
 			m := costs.SessionMetrics{
 				InputTokens:      tt.input,
-				OutputTokens:     300,
 				CacheReadTokens:  tt.cacheRead,
 				CacheWriteTokens: tt.cacheWrite,
 			}
 			if math.Abs(m.CacheHitRate()-tt.want) > 1e-9 {
 				t.Errorf("SessionMetrics.CacheHitRate() = %v, want %v", m.CacheHitRate(), tt.want)
 			}
-			wantTotal := tt.input + 300 + tt.cacheRead + tt.cacheWrite
-			if m.TotalTokens() != wantTotal {
-				t.Errorf("SessionMetrics.TotalTokens() = %d, want %d", m.TotalTokens(), wantTotal)
-			}
 		})
-	}
-}
-
-func TestStore_BatchSessionMetrics_SingleQueryAndCacheHitRate(t *testing.T) {
-	s := testStore(t)
-
-	empty, err := s.BatchSessionMetrics([]string{"", "   "})
-	if err != nil {
-		t.Fatalf("BatchSessionMetrics(empty): %v", err)
-	}
-	if len(empty) != 0 {
-		t.Fatalf("BatchSessionMetrics(empty) len = %d, want 0", len(empty))
-	}
-
-	t1 := time.Date(2025, 11, 10, 10, 0, 0, 0, time.UTC)
-	t2 := time.Date(2025, 11, 10, 11, 30, 0, 0, time.UTC)
-
-	events := []costs.CostEvent{
-		{
-			ID: "e1", SessionID: "s1", Timestamp: t1, Model: "claude-sonnet-4-6",
-			InputTokens: 100, OutputTokens: 50, CacheReadTokens: 300, CacheWriteTokens: 100,
-			CostMicrodollars: 10000,
-		},
-		{
-			ID: "e2", SessionID: "s1", Timestamp: t2, Model: "claude-sonnet-4-6",
-			InputTokens: 100, OutputTokens: 70, CacheReadTokens: 300, CacheWriteTokens: 100,
-			CostMicrodollars: 15000,
-		},
-		{
-			ID: "e3", SessionID: "s2", Timestamp: t1, Model: "gemini-2.5-pro",
-			InputTokens: 500, OutputTokens: 200, CacheReadTokens: 0, CacheWriteTokens: 0,
-			CostMicrodollars: 5000,
-		},
-		{
-			ID: "e-other", SessionID: "s-other", Timestamp: t1, Model: "gemini-2.5-pro",
-			InputTokens: 999, OutputTokens: 999, CostMicrodollars: 99999,
-		},
-	}
-	for _, ev := range events {
-		if err := s.WriteCostEvent(ev); err != nil {
-			t.Fatalf("WriteCostEvent(%s): %v", ev.ID, err)
-		}
-	}
-
-	// Insert one event with SQLite's default datetime format to verify fallback parsing.
-	if _, err := s.DB().Exec(`
-		INSERT INTO cost_events (id, session_id, timestamp, model, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, cost_microdollars)
-		VALUES ('e4', 's3', '2025-11-10 12:00:00', 'claude-sonnet-4-6', 100, 50, 100, 0, 4000)`); err != nil {
-		t.Fatalf("insert sqlite-format event: %v", err)
-	}
-
-	got, err := s.BatchSessionMetrics([]string{" s1 ", "s1", "s2", "s3", "missing", ""})
-	if err != nil {
-		t.Fatalf("BatchSessionMetrics: %v", err)
-	}
-	if len(got) != 3 {
-		t.Fatalf("len(got) = %d, want 3", len(got))
-	}
-	if _, ok := got["missing"]; ok {
-		t.Errorf("expected session with no events to be omitted")
-	}
-	if _, ok := got["s-other"]; ok {
-		t.Errorf("expected unrequested session s-other to be omitted")
-	}
-
-	m1 := got["s1"]
-	if m1.SessionID != "s1" || m1.CostMicrodollars != 25000 || m1.EventCount != 2 {
-		t.Errorf("s1 summary = %+v, want cost=25000 count=2", m1)
-	}
-	if m1.InputTokens != 200 || m1.OutputTokens != 120 || m1.CacheReadTokens != 600 || m1.CacheWriteTokens != 200 {
-		t.Errorf("s1 tokens = in:%d out:%d cr:%d cw:%d, want 200/120/600/200",
-			m1.InputTokens, m1.OutputTokens, m1.CacheReadTokens, m1.CacheWriteTokens)
-	}
-	if m1.TotalTokens() != 1120 {
-		t.Errorf("s1 TotalTokens = %d, want 1120", m1.TotalTokens())
-	}
-	if math.Abs(m1.CacheHitRate()-0.6) > 1e-9 {
-		t.Errorf("s1 CacheHitRate = %v, want 0.6", m1.CacheHitRate())
-	}
-	if !m1.FirstEventAt.Equal(t1) || !m1.LastEventAt.Equal(t2) {
-		t.Errorf("s1 span = [%v, %v], want [%v, %v]", m1.FirstEventAt, m1.LastEventAt, t1, t2)
-	}
-
-	m2 := got["s2"]
-	if m2.CostMicrodollars != 5000 || m2.CacheHitRate() != 0 {
-		t.Errorf("s2 = %+v, want cost=5000 hitRate=0", m2)
-	}
-
-	m3 := got["s3"]
-	wantT3 := time.Date(2025, 11, 10, 12, 0, 0, 0, time.UTC)
-	if !m3.FirstEventAt.Equal(wantT3) || !m3.LastEventAt.Equal(wantT3) {
-		t.Errorf("s3 span = [%v, %v], want %v", m3.FirstEventAt, m3.LastEventAt, wantT3)
 	}
 }
 
@@ -175,6 +77,25 @@ func TestStore_SessionMetrics_IncludesModelsAndSpan(t *testing.T) {
 	}
 	if m.Models["claude-sonnet-4-6"] != 12000 || m.Models["claude-opus-4-6"] != 38000 {
 		t.Errorf("Models = %v, want sonnet=12000 opus=38000", m.Models)
+	}
+
+	if m.InputTokens != 600 || m.OutputTokens != 400 || m.CacheReadTokens != 600 || m.CacheWriteTokens != 0 {
+		t.Errorf("tokens = %+v, want in 600, out 400, cache read 600, cache write 0", m)
+	}
+
+	// SQLite's default datetime format parses too, and other sessions stay out.
+	if _, err := s.DB().Exec(`
+		INSERT INTO cost_events (id, session_id, timestamp, model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, cost_microdollars)
+		VALUES ('e3', 'sess-b', '2025-11-10 12:00:00', 'claude-sonnet-4-6', 100, 50, 100, 0, 4000)`); err != nil {
+		t.Fatalf("insert sqlite-format event: %v", err)
+	}
+	b, err := s.SessionMetrics("sess-b")
+	if err != nil {
+		t.Fatalf("SessionMetrics(sess-b): %v", err)
+	}
+	if want := time.Date(2025, 11, 10, 12, 0, 0, 0, time.UTC); !b.FirstEventAt.Equal(want) || b.EventCount != 1 {
+		t.Errorf("sess-b = %+v, want one event at %v", b, want)
 	}
 
 	empty, err := s.SessionMetrics("no-events")

@@ -12,7 +12,7 @@ import { useDesktopLayout } from './phoneLayout.js'
 import { useLazyComponent } from './lazyModule.js'
 import { installViewportInsets } from './viewportInsets.js'
 import { ToastContainer } from './Toast.js'
-import { ATTENTION_LABELS, attentionCount, needsYou, sessionAttention } from './sessionAttention.js'
+import { ATTENTION_LABELS, attentionCount, sessionAttention } from './sessionAttention.js'
 import { PHONE_FILTERS, filterLabel, statusMatches, searchMatches, remoteSessionKey, parseRemoteSessionKey } from './phoneList.js'
 
 export const REMOTE_POLL_MS = 15000
@@ -101,7 +101,7 @@ function RemoteSection({ remote, open, onToggle, filtering, matches, onOpen }) {
   const shown = unavailable ? [] : sessions.filter(matches)
   if (filtering && !shown.length) return null
   const expanded = filtering || open
-  const needs = unavailable ? 0 : sessions.filter(needsYou).length
+  const needs = unavailable ? 0 : sessions.filter(s => sessionAttention(s)).length
   const state = !remote.online ? 'Offline' : remote.stale ? 'Stale' : ''
   return html`<section class="phone-group phone-remote" data-remote=${remote.name} aria-label=${'Remote ' + remote.name}>
     <button type="button" class="phone-group-heading" aria-expanded=${expanded} disabled=${filtering} onClick=${onToggle}>

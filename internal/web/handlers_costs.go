@@ -1,84 +1,18 @@
 package web
 
 import (
-	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
-	"github.com/asheshgoplani/agent-deck/internal/recall"
-	"github.com/asheshgoplani/agent-deck/internal/session"
 )
-
-type batchSessionMetric struct {
-	CostUSD      float64 `json:"cost_usd"`
-	Tokens       int64   `json:"tokens"`
-	CacheHitRate float64 `json:"cache_hit_rate"`
-	Events       int     `json:"events"`
-}
-
-type sessionActivity struct {
-	Turns      int `json:"turns"`
-	ToolCalls  int `json:"tool_calls"`
-	Errors     int `json:"errors"`
-	Interrupts int `json:"interrupts"`
-	Compacts   int `json:"compacts"`
-}
-
-func defaultLoadSessionActivity(sessionID string) *sessionActivity {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return nil
-	}
-	if cfg, _ := session.LoadUserConfig(); cfg == nil || !cfg.Recall.GetEnabled() {
-		return nil
-	}
-	dbPath, err := recall.DBPath()
-	if err != nil {
-		return nil
-	}
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil
-	}
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(1)")
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = db.Close() }()
-
-	var (
-		act   sessionActivity
-		count int
-	)
-	err = db.QueryRow(`
-		SELECT COALESCE(SUM(turns), 0),
-			COALESCE(SUM(tool_calls), 0),
-			COALESCE(SUM(errors), 0),
-			COALESCE(SUM(interrupts), 0),
-			COALESCE(SUM(compacts), 0),
-			COUNT(*)
-		FROM session
-		WHERE deck_id = ?`, sessionID).Scan(
-		&act.Turns,
-		&act.ToolCalls,
-		&act.Errors,
-		&act.Interrupts,
-		&act.Compacts,
-		&count,
-	)
-	if err != nil || count == 0 {
-		return nil
-	}
-	return &act
-}
 
 func (s *Server) handleCostsSummary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -115,19 +49,14 @@ func (s *Server) handleCostsSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	todayTokens := today.TotalInputTokens + today.TotalOutputTokens + today.TotalCacheReadTokens + today.TotalCacheWriteTokens
-	todayCacheHitRate := costs.CacheHitRate(today.TotalInputTokens, today.TotalCacheReadTokens, today.TotalCacheWriteTokens)
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"today_usd":            microToUSD(today.TotalCostMicrodollars),
-		"week_usd":             microToUSD(week.TotalCostMicrodollars),
-		"month_usd":            microToUSD(month.TotalCostMicrodollars),
-		"projected_usd":        microToUSD(projected),
-		"today_events":         today.EventCount,
-		"week_events":          week.EventCount,
-		"month_events":         month.EventCount,
-		"today_tokens":         todayTokens,
-		"today_cache_hit_rate": todayCacheHitRate,
+		"today_usd":     microToUSD(today.TotalCostMicrodollars),
+		"week_usd":      microToUSD(week.TotalCostMicrodollars),
+		"month_usd":     microToUSD(month.TotalCostMicrodollars),
+		"projected_usd": microToUSD(projected),
+		"today_events":  today.EventCount,
+		"week_events":   week.EventCount,
+		"month_events":  month.EventCount,
 	})
 }
 
@@ -493,7 +422,7 @@ func (s *Server) handleCostsSessionDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	metrics, err := s.costStore.SessionMetrics(sessionID)
+	summary, err := s.costStore.TotalBySession(sessionID)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to query session")
 		return
@@ -509,10 +438,11 @@ func (s *Server) handleCostsSessionDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	childrenCostMicro, childrenCount, rollupErr := s.costStore.SessionSubtreeRollup(sessionID)
-	if rollupErr != nil {
-		childrenCostMicro = 0
-		childrenCount = 0
+	// Get model breakdown for this session
+	models, err := s.costStore.CostByModelForSession(sessionID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to query session model costs")
+		return
 	}
 
 	type dailyEntry struct {
@@ -527,38 +457,22 @@ func (s *Server) handleCostsSessionDetail(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	modelResult := make(map[string]float64, len(metrics.Models))
-	for model, micro := range metrics.Models {
+	modelResult := make(map[string]float64, len(models))
+	for model, micro := range models {
 		modelResult[model] = microToUSD(micro)
 	}
 
-	resp := map[string]any{
-		"session_id":        sessionID,
-		"cost_usd":          microToUSD(metrics.CostMicrodollars),
-		"input_tokens":      metrics.InputTokens,
-		"output_tokens":     metrics.OutputTokens,
-		"cache_read":        metrics.CacheReadTokens,
-		"cache_write":       metrics.CacheWriteTokens,
-		"events":            metrics.EventCount,
-		"daily":             dailyResult,
-		"models":            modelResult,
-		"cache_hit_rate":    metrics.CacheHitRate(),
-		"children_cost_usd": microToUSD(childrenCostMicro),
-		"children_count":    childrenCount,
-	}
-	if !metrics.FirstEventAt.IsZero() {
-		resp["first_event_at"] = metrics.FirstEventAt.UTC().Format(time.RFC3339)
-	}
-	if !metrics.LastEventAt.IsZero() {
-		resp["last_event_at"] = metrics.LastEventAt.UTC().Format(time.RFC3339)
-	}
-	if s.sessionActivityLoader != nil {
-		if act := s.sessionActivityLoader(sessionID); act != nil {
-			resp["activity"] = act
-		}
-	}
-
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":    sessionID,
+		"cost_usd":      microToUSD(summary.TotalCostMicrodollars),
+		"input_tokens":  summary.TotalInputTokens,
+		"output_tokens": summary.TotalOutputTokens,
+		"cache_read":    summary.TotalCacheReadTokens,
+		"cache_write":   summary.TotalCacheWriteTokens,
+		"events":        summary.EventCount,
+		"daily":         dailyResult,
+		"models":        modelResult,
+	})
 }
 
 // handleCostsBatch dispatches GET /api/costs/batch and POST /api/costs/batch.
@@ -584,28 +498,18 @@ func (s *Server) handleCostsBatchGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.costStore == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"costs":   map[string]float64{},
-			"metrics": map[string]batchSessionMetric{},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"costs": map[string]float64{}})
 		return
 	}
 
 	rawIDs := r.URL.Query().Get("ids")
 	if rawIDs == "" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"costs":   map[string]float64{},
-			"metrics": map[string]batchSessionMetric{},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"costs": map[string]float64{}})
 		return
 	}
 
 	ids := strings.Split(rawIDs, ",")
-	sessionCosts, metrics := s.computeBatchCosts(ids)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"costs":   sessionCosts,
-		"metrics": metrics,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"costs": s.computeBatchCosts(ids)})
 }
 
 // handleCostsBatchPOST is the PERF-I successor to the GET handler. Accepts
@@ -618,10 +522,7 @@ func (s *Server) handleCostsBatchPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.costStore == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"costs":   map[string]float64{},
-			"metrics": map[string]batchSessionMetric{},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"costs": map[string]float64{}})
 		return
 	}
 
@@ -633,41 +534,30 @@ func (s *Server) handleCostsBatchPOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.IDs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"costs":   map[string]float64{},
-			"metrics": map[string]batchSessionMetric{},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"costs": map[string]float64{}})
 		return
 	}
-	sessionCosts, metrics := s.computeBatchCosts(req.IDs)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"costs":   sessionCosts,
-		"metrics": metrics,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"costs": s.computeBatchCosts(req.IDs)})
 }
 
-func (s *Server) computeBatchCosts(ids []string) (map[string]float64, map[string]batchSessionMetric) {
+func (s *Server) computeBatchCosts(ids []string) map[string]float64 {
 	const maxBatch = 200
 	if len(ids) > maxBatch {
 		ids = ids[:maxBatch]
 	}
-	batch, err := s.costStore.BatchSessionMetrics(ids)
-	if err != nil {
-		return map[string]float64{}, map[string]batchSessionMetric{}
-	}
-	sessionCosts := make(map[string]float64, len(batch))
-	metrics := make(map[string]batchSessionMetric, len(batch))
-	for id, m := range batch {
-		usd := microToUSD(m.CostMicrodollars)
-		sessionCosts[id] = usd
-		metrics[id] = batchSessionMetric{
-			CostUSD:      usd,
-			Tokens:       m.TotalTokens(),
-			CacheHitRate: m.CacheHitRate(),
-			Events:       m.EventCount,
+	sessionCosts := make(map[string]float64, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
 		}
+		summary, err := s.costStore.TotalBySession(id)
+		if err != nil {
+			continue
+		}
+		sessionCosts[id] = microToUSD(summary.TotalCostMicrodollars)
 	}
-	return sessionCosts, metrics
+	return sessionCosts
 }
 
 func microToUSD(microdollars int64) float64 {
