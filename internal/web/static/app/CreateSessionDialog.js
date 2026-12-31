@@ -59,8 +59,8 @@ function buildRemoteModelCatalog(catalog, fallbackCatalog) {
   return merged
 }
 
-// groupPicker lets the user choose the group in the dialog. onCreated
-// gets (sessionId, groupPath, remoteName, tool).
+// groupPicker lets the user choose the group in the dialog (the phone layout,
+// where no group is selected first). onCreated gets (sessionId, groupPath, remoteName, tool).
 export function CreateSessionDialog({ groupPicker = false, remotes: providedRemotes, onCreated } = {}) {
   const open = createSessionDialogSignal.value
   const ctx = open || { groupPath: '', groupName: '', defaultPath: '', tool: '', modelId: '', remoteName: '' }
@@ -93,15 +93,6 @@ export function CreateSessionDialog({ groupPicker = false, remotes: providedRemo
   const [autoPath, setAutoPath] = useState('')
 
   const remoteControlEnabled = remoteControlEnabledSignal.value
-
-  // Persona folders from GET /api/personas; picking one fills the name and
-  // working dir, so a persona launches with one click plus Create.
-  const [personas, setPersonas] = useState([])
-  useEffect(() => {
-    apiFetch('GET', '/api/personas', undefined, { quiet: true })
-      .then(data => setPersonas(data.personas || []))
-      .catch(() => setPersonas([]))
-  }, [])
 
   // Load configured remotes when opened without a caller-supplied list.
   useEffect(() => {
@@ -274,12 +265,6 @@ export function CreateSessionDialog({ groupPicker = false, remotes: providedRemo
     }
   }
 
-  function selectPersona(persona) {
-    setTitle(persona.name)
-    setPath(persona.path)
-    setDirectoryCreation(null)
-  }
-
   function selectTool(nextTool) {
     setUserPickedTool(true)
     setTool(nextTool)
@@ -400,18 +385,6 @@ export function CreateSessionDialog({ groupPicker = false, remotes: providedRemo
                   <div class="ro-value" data-testid="create-session-group">${ctx.groupName}</div>
                 </div>
               `}
-          ${!isRemote && personas.length > 0 && html`
-            <div class="field">
-              <label>PERSONA</label>
-              <div class="seg-row" style="flex-wrap: wrap; width: auto;" data-testid="create-session-personas">
-                ${personas.map(p => html`
-                  <button type="button" key=${p.name} title=${p.path}
-                          class=${`seg-btn ${path === p.path ? 'on' : ''}`}
-                          onClick=${() => selectPersona(p)}>${p.name}</button>
-                `)}
-              </div>
-            </div>
-          `}
           <div class="field">
             <label>NAME</label>
             <input autofocus required value=${title} onInput=${e => setTitle(e.target.value)} placeholder="session-name"/>

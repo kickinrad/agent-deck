@@ -78,11 +78,10 @@ beforeEach(() => {
   selectedIdSignal.value = null
   sessionsLoadedSignal.value = true
   sessionsSignal.value = [
-    group('work', 4),
+    group('work', 3),
     session('Builder', 'work', { status: 'running' }),
-    session('Helper', 'work', { status: 'waiting', parentSessionId: 'Builder', reportTargetId: 'Builder', stop: { reason: 'asking' } }, 2),
-    session('Picker', 'work', { status: 'waiting', stop: { reason: 'blocked' } }),
-    session('Asker', 'work', { status: 'running', stop: { reason: 'asking' } }),
+    session('Helper', 'work', { status: 'waiting', parentSessionId: 'Builder' }, 2),
+    session('Picker', 'work', { status: 'waiting', substate: 'interactive-menu' }),
     group('work/api'),
     session('Crashed', 'work/api', { status: 'error' }),
     group('ops'),
@@ -102,11 +101,9 @@ it('lists groups and sessions with status and needs-you labels', () => {
   mount()
   const work = container.querySelector('[data-group-path="work"]')
   expect(within(work).getByRole('button', { name: /^work/ })).toHaveAttribute('aria-expanded', 'true')
-  expect(within(work).getByText('2 need you')).toBeInTheDocument()
+  expect(within(work).getByText('3 need you')).toBeInTheDocument()
   expect(within(row('Builder')).getByText('running')).toBeInTheDocument()
-  // A child's ask goes to its parent, not to the owner.
-  expect(within(row('Helper')).getByText('waiting')).toBeInTheDocument()
-  expect(within(row('Asker')).getByText('Waiting for you')).toBeInTheDocument()
+  expect(within(row('Helper')).getByText('Waiting for you')).toBeInTheDocument()
   expect(within(row('Picker')).getByText('Needs decision')).toBeInTheDocument()
   expect(within(row('Crashed')).getByText('Error')).toBeInTheDocument()
   expect(row('Helper')).toHaveAttribute('data-nested', 'true')
@@ -237,15 +234,15 @@ it('filters sessions by title or group with search and restores the tree when cl
   fireEvent.input(search(), { target: { value: 'nothing-here' } })
   expect(await screen.findByText(/No matching sessions/)).toBeInTheDocument()
   fireEvent.keyDown(search(), { key: 'Escape' })
-  await waitFor(() => expect(shownIds()).toEqual(['Builder', 'Helper', 'Picker', 'Asker', 'Crashed', 'Box']))
+  await waitFor(() => expect(shownIds()).toEqual(['Builder', 'Helper', 'Picker', 'Crashed', 'Box']))
   expect(row('Helper')).toHaveAttribute('data-nested', 'true')
 })
 
 it.each([
-  ['Running', ['Builder', 'Asker']],
+  ['Running', ['Builder']],
   ['Waiting for input', ['Helper', 'Picker']],
-  ['Needs attention', ['Picker', 'Asker', 'Crashed']],
-  ['All', ['Builder', 'Helper', 'Picker', 'Asker', 'Crashed', 'Box']],
+  ['Needs attention', ['Helper', 'Picker', 'Crashed']],
+  ['All', ['Builder', 'Helper', 'Picker', 'Crashed', 'Box']],
 ])('shows only %s sessions with that status filter', async (name, ids) => {
   mount()
   if (name === 'All') chooseFilter('Running')
@@ -273,7 +270,7 @@ it('opens the filter menu on the checked item, closes it with Escape and returns
 const fleet = () => ({ remotes: [
   { name: 'gpu', online: true, sessions: [
     { id: 'r1', title: 'train', tool: 'claude', status: 'running', group: 'ml' },
-    { id: 'r2', title: 'eval', tool: 'codex', status: 'waiting', group: 'ml', stop: { reason: 'asking' } },
+    { id: 'r2', title: 'eval', tool: 'codex', status: 'waiting', group: 'ml' },
     { id: 'r3', title: 'old', tool: 'claude', status: 'idle', archived: true },
   ] },
   { name: 'nas', online: false, issue: 'ssh timeout', sessions: [] },
