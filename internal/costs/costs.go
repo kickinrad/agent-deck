@@ -63,11 +63,6 @@ type SessionMetrics struct {
 	Models           map[string]int64
 }
 
-// TotalTokens returns the sum of input, output, cache read, and cache write tokens.
-func (m SessionMetrics) TotalTokens() int64 {
-	return m.InputTokens + m.OutputTokens + m.CacheReadTokens + m.CacheWriteTokens
-}
-
 // CacheHitRate returns the cache hit rate for the session's token totals.
 func (m SessionMetrics) CacheHitRate() float64 {
 	return CacheHitRate(m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens)
